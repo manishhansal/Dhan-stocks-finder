@@ -42,7 +42,7 @@ from .states import CooldownState, LivePositionStatus, OptionQuality, PaperOutco
 # ─── hard-coded defaults (overridable in PaperTrader.__init__) ───────────────────
 STARTING_CAPITAL  = 75_000.0
 PROFIT_TARGET_RS  = 1_500.0   # lowered: more achievable intraday (was Rs 2,000)
-LOSS_LIMIT_RS     = 5_000.0   # max per-lot loss budget — matches signal sizing (risk_per_trade=5000)
+LOSS_LIMIT_RS     =   500.0   # max per-lot loss budget — hybrid stop caps loss at Rs 500/trade
 TRAIL_STEP_RS     =   300.0   # Rs per trailing ratchet step (was Rs 250, raised to match new TP)
 MAX_POSITIONS     = 3
 
@@ -355,6 +355,9 @@ class PaperTrader:
 
     def _update_pending(self, now: pd.Timestamp, active: dict) -> None:
         """Track signals that qualify but have no option yet. Enter immediately when option arrives."""
+        if now.time() >= self.cfg.last_entry:
+            self._pending.clear()   # no new entries after last_entry — just manage open positions
+            return
         open_keys = self._open_keys
         to_remove = []
         for key, first_seen in list(self._pending.items()):
@@ -447,17 +450,24 @@ class PaperTrader:
             self.closed.append(pos)
             self.positions.remove(pos)
 
-            # 5-bar stop cooldown: prevent re-entry for 25 min after a stop-out
+            # ── cooldown: prevent re-entering the same signal too soon after any exit ──
             if status == PaperOutcome.STOP_HIT:
-                cooldown_bars = 5
+                # 25 min after stop-out: momentum fully reversed
                 self._stop_cooldown_until[pos.key] = (
-                    now + pd.Timedelta(minutes=self.cfg.interval_min * cooldown_bars)
+                    now + pd.Timedelta(minutes=self.cfg.interval_min * 5)
                 )
-            # 3-bar trail cooldown: momentum has reversed — wait 15 min before re-entering
             elif status == PaperOutcome.TRAIL_STOP:
+                # 15 min after trail-stop: trend exhausted
                 self._stop_cooldown_until[pos.key] = (
                     now + pd.Timedelta(minutes=self.cfg.interval_min * 3)
                 )
+            elif status in (PaperOutcome.TARGET_HIT, PaperOutcome.TRAIL_WEAK_EXIT):
+                # 15 min after profitable exit: prevents the SAME contract being
+                # re-entered 2-4× in a minute (GODREJCP x3, KAYNES x4 today)
+                self._stop_cooldown_until[pos.key] = (
+                    now + pd.Timedelta(minutes=15)
+                )
+            # MARKET_CLOSE: session over, no re-entry needed
 
             emoji = {
                 PaperOutcome.TARGET_HIT      : "🎯",
@@ -546,29 +556,21 @@ class PaperTrader:
         return result
 
     def _is_viable(self, opt: dict) -> bool:
-        """Check whether a 1-lot option trade is viable.
-
-        KEY FIX: uses the SIGNAL's delta-adjusted stop (opt['stop']).
-        Old code used loss_limit_rs/lot = Rs 500/lot → 1-3% stop, hit in 1 tick.
-        Signal's stop = entry − min(delta×underlying_risk, entry×35%) → 10-25%.
+        """Hybrid stop guarantees max loss <= LOSS_LIMIT_RS = Rs 500.
+        Signal quality checked via MIN_STOP_PCT on the signal stop.
+        Hybrid stop = max(signal_stop, entry - Rs500/lot).
         """
         lot      = opt["lot"]
         entry_px = opt["entry"]
         sig_stop  = opt.get("stop", entry_px * 0.85)
-        stop_pu   = entry_px - sig_stop                 # signal's stop distance per unit
+        stop_pu   = entry_px - sig_stop
         spread_rs = (opt.get("spread_pct", 0) / 100) * entry_px
-        actual_loss_per_lot = max(0.0, stop_pu * lot)
-
-        # 1. No penny options
-        if entry_px < MIN_ENTRY_PX:                                       return False
-        # 2. Signal's stop must be ≥ MIN_STOP_PCT % of entry (not a 1-tick stop)
-        if stop_pu <= 0 or stop_pu / entry_px * 100 < MIN_STOP_PCT:      return False
-        # 3. 1-lot actual loss must fit in paper budget
-        if actual_loss_per_lot > self.loss_limit_rs:                      return False
-        # 4. Stop wider than spread
-        if spread_rs > 0 and stop_pu < spread_rs:                        return False
+        budget_stop_pu = self.loss_limit_rs / lot
+        hybrid_stop_pu = min(stop_pu, budget_stop_pu)
+        if entry_px < MIN_ENTRY_PX:                                 return False
+        if stop_pu <= 0 or stop_pu / entry_px * 100 < MIN_STOP_PCT: return False
+        if spread_rs > 0 and hybrid_stop_pu < spread_rs:           return False
         return True
-
     def _open(self, sig, now: pd.Timestamp) -> None:
         opt      = sig.option
         lot      = opt["lot"]
@@ -588,10 +590,13 @@ class PaperTrader:
             profit_target_rs=self.profit_target_rs,
             loss_limit_rs=self.loss_limit_rs,
             profit_target_px=round(entry_px + self.profit_target_rs / lot, 2),
-            # ── KEY FIX: use the signal's delta-adjusted stop, not entry − 500/lot ──
-            # entry − 500/lot gave a 1-3 % stop that could be hit by one tick.
-            # opt["stop"] is calculated as entry − (delta × underlying_risk), typically 10-25 %.
-            stop_px=round(opt.get("stop", entry_px * 0.85), 2),
+            # ── HYBRID STOP: tighter of (signal's delta-stop, budget-capped stop) ──
+            # Guarantees max loss ≤ LOSS_LIMIT_RS regardless of option size.
+            #   signal_stop  = opt["stop"]  (delta × underlying_risk → 10-25% of premium)
+            #   budget_stop  = entry − LOSS_LIMIT_RS/lot  (Rs 500 max loss per trade)
+            # max() picks whichever is CLOSER to entry = SMALLER potential loss.
+            stop_px=round(max(opt.get("stop", entry_px * 0.85),
+                              entry_px - self.loss_limit_rs / lot), 2),
             trail_step_rs=self.trail_step_rs,
             rank=sig.rank,
             quality=str(sig.opt_quality),

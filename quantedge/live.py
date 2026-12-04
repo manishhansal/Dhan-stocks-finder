@@ -831,7 +831,10 @@ def run_live(client: DhanClient, universe: list[FnoStock], cfg: Config, out_dir:
     # ─────────────────────────────────────────────────────────────────────────────
 
     last_hb = None
-    end = until or now.normalize() + pd.Timedelta(hours=cfg.last_entry.hour, minutes=cfg.last_entry.minute)
+    # Run until opt_hard_exit (15:15) so paper positions are managed right up to close.
+    # No new signals after cfg.last_entry (14:45) — _try_open_positions returns early then.
+    end = until or now.normalize() + pd.Timedelta(hours=cfg.opt_hard_exit.hour,
+                                                   minutes=cfg.opt_hard_exit.minute)
     while True:
         t0 = time.monotonic()
         now = pd.Timestamp.now(tz=IST)
