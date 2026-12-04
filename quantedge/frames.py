@@ -24,6 +24,31 @@ def fetch_frame(client: DhanClient, st: FnoStock, cfg: Config, now: pd.Timestamp
     return merge_proxy(spot, proxy)
 
 
+def fetch_frame_m15(client: DhanClient, st: FnoStock, cfg: Config, now: pd.Timestamp,
+                    frames_m15: dict[str, pd.DataFrame]) -> pd.DataFrame | None:
+    """15-minute candles for trend-alignment context.
+
+    Uses cfg.m15_lookback_days days of history (default 3 days is enough for warm-up).
+    For spot-priced indices (SENSEX), uses the same proxy as the 5m frame but at 15m interval.
+    Returns None on API error so the caller can skip the 15m gate gracefully.
+    """
+    start = (now - timedelta(days=cfg.m15_lookback_days)).replace(
+        hour=9, minute=15, second=0, microsecond=0
+    )
+    s, e = start.to_pydatetime().replace(tzinfo=None), now.to_pydatetime().replace(tzinfo=None)
+    try:
+        if st.spot_id is None:
+            return client.intraday(st.fut_security_id, st.fut_segment, st.fut_instrument, 15, s, e, oi=False)
+        spot = client.intraday(st.spot_id, "IDX_I", "INDEX", 15, s, e, oi=False)
+        proxy_m15 = frames_m15.get(st.proxy_symbol or "")
+        if proxy_m15 is None:
+            # Build a minimal proxy-compatible frame: only close matters for EMA trend
+            return spot[["open", "high", "low", "close"]].assign(volume=0, oi=0) if not spot.empty else None
+        return merge_proxy(spot, proxy_m15)
+    except Exception:
+        return None
+
+
 def merge_proxy(spot: pd.DataFrame, proxy: pd.DataFrame | None) -> pd.DataFrame:
     """Index OHLC + proxy future volume/OI on matching bar times. Bars without a proxy bar are dropped."""
     if spot is None or spot.empty or proxy is None or proxy.empty:

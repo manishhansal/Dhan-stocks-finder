@@ -51,13 +51,17 @@ class Ctx:
     last_bar_high: float
     base: Candidate | None      # the regular 5m-candle analysis (None before the first bar of the day)
     vwap_proxy: float = 0.0     # spot-priced index only: today's average typical price (index has no VWAP)
+    # 15-minute timeframe trend direction (populated when use_15m_filter is True)
+    # +1 = uptrend (fast EMA > slow EMA), -1 = downtrend, 0 = flat or not available
+    trend_15m: float = 0.0
 
 
 def _slot(ts: pd.Timestamp) -> int:
     return int((ts.hour * 60 + ts.minute - SESSION_MIN) // 5)
 
 
-def build_ctx(stock: FnoStock, df: pd.DataFrame, cfg: Config, now: pd.Timestamp) -> Ctx | None:
+def build_ctx(stock: FnoStock, df: pd.DataFrame, cfg: Config, now: pd.Timestamp,
+              df15: pd.DataFrame | None = None) -> Ctx | None:
     if df is None or df.empty:
         return None
     bar = pd.Timedelta(minutes=cfg.interval_min)
@@ -89,11 +93,28 @@ def build_ctx(stock: FnoStock, df: pd.DataFrame, cfg: Config, now: pd.Timestamp)
     oi = df.oi.astype(float)
     oi_sd = float(oi.pct_change().replace([np.inf, -np.inf], np.nan).std()) if oi.notna().sum() > 10 else 0.0
     base = analyze(stock, df, cfg, now) if not t.empty else None
+
+    # ── 15-minute trend alignment ────────────────────────────────────────────
+    # Compute trend_15m: +1 if 15m fast EMA > slow EMA (uptrend), -1 if below.
+    # Requires at least slow_period completed 15-minute bars; 0 if unavailable.
+    trend_15m = 0.0
+    if cfg.use_15m_filter and df15 is not None and not df15.empty:
+        bar15 = pd.Timedelta(minutes=15)
+        mins15 = df15.index.hour * 60 + df15.index.minute
+        d15 = df15[(df15.index + bar15 <= now) & (mins15 >= SESSION_MIN) & (mins15 <= LAST_BAR_MIN)]
+        if len(d15) >= cfg.m15_ema_slow + 1:
+            ef15 = d15.close.ewm(span=cfg.m15_ema_fast, adjust=False).mean()
+            es15 = d15.close.ewm(span=cfg.m15_ema_slow, adjust=False).mean()
+            diff = float(ef15.iloc[-1] - es15.iloc[-1])
+            if abs(diff) > 0:
+                trend_15m = 1.0 if diff > 0 else -1.0
+
     return Ctx(atr=atr, prev_close=float(prev.close.iloc[-1]), rate=rate, cum=cum,
                oi_sd=oi_sd if oi_sd > 0 else 0.0,
                last_bar_low=float(t.low.iloc[-1]) if not t.empty else math.nan,
                last_bar_high=float(t.high.iloc[-1]) if not t.empty else math.nan, base=base,
-               vwap_proxy=float(((t.high + t.low + t.close) / 3).mean()) if stock.spot_id and not t.empty else 0.0)
+               vwap_proxy=float(((t.high + t.low + t.close) / 3).mean()) if stock.spot_id and not t.empty else 0.0,
+               trend_15m=trend_15m)
 
 
 def expected_volume(ctx: Ctx, t0: pd.Timestamp, t1: pd.Timestamp) -> float:
@@ -262,6 +283,11 @@ def evaluate(ctx: Ctx, snaps: deque, q: Quote, side: str, cfg: Config, now: pd.T
             f.append(f"5m context {b.composite:+.0f} < {min_ctx:.0f}")
         if s * b.scores.get("oi", 0.0) < -cfg.min_oi_score:
             f.append(f"5m OI against ({b.oi_state})")
+        # 15-minute trend alignment gate
+        # Only applied when use_15m_filter is True AND the 15m trend is non-zero
+        # (zero means insufficient 15m history — benefit of doubt given)
+        if cfg.use_15m_filter and ctx.trend_15m != 0.0 and s * ctx.trend_15m < 0:
+            f.append(f"15m trend {'down' if ctx.trend_15m < 0 else 'up'} — against {side}")
     if activity < cfg.live_min_activity:
         f.append(f"activity {activity:.0f} < {cfg.live_min_activity:.0f}")
     return Eval(side, not f, f, activity, comps, vel, vel1, burst, rvol, oi_chg * 100, oi_state,
@@ -372,11 +398,12 @@ def mood_adjust(ev: Eval, rs: float, mood: Mood | None, cfg: Config) -> tuple[fl
 # ----------------------------------------------------------------------------------- engine
 class LiveEngine:
     def __init__(self, client: DhanClient, universe: list[FnoStock], cfg: Config, out_dir: Path,
-                 notify=None, log=print):
+                 notify=None, log=print, feed=None):
         self.client, self.cfg, self.out_dir = client, cfg, out_dir
         self.universe = universe
         self.by_sym = {u.symbol: u for u in universe}
         self.frames: dict[str, pd.DataFrame] = {}
+        self.frames_m15: dict[str, pd.DataFrame] = {}  # 15-minute candles for trend alignment
         self.ctx: dict[str, Ctx] = {}
         self.snaps: dict[str, deque] = {u.symbol: deque() for u in universe}
         self.streak: dict[tuple, int] = {}
@@ -395,7 +422,8 @@ class LiveEngine:
         self.index_watch: dict[str, dict] = {}
         self.last_shown: tuple = ()
         self.last_file_at: pd.Timestamp | None = None
-        self.stats = {"polls": 0, "quote_errors": 0, "candle_refreshed": 0}
+        self.stats = {"polls": 0, "quote_errors": 0, "candle_refreshed": 0,
+                      "ws_polls": 0, "rest_polls": 0}
         self.notify = notify or (lambda m: None)
         self.log = log
         # paper-position priority option IDs: security_id → segment
@@ -403,19 +431,27 @@ class LiveEngine:
         self.paper_option_ids: dict[str, str] = {}
         # LTP results for paper_option_ids, populated in ingest()
         self.paper_ltp: dict[str, float] = {}
+        # Feed health: last time a valid quote was received per instrument symbol
+        self._last_valid_quote: dict[str, pd.Timestamp] = {}
+        # Optional WebSocket feed (set by run_live when ws_enabled=True)
+        self._feed = feed   # DhanFeed | None
+        # Track subscribed option IDs to avoid re-subscribing on every poll
+        self._subscribed_opts: set[tuple[str, str]] = set()
 
     # -- candles ------------------------------------------------------------------------------
     def _fetch_frame(self, st: FnoStock, now: pd.Timestamp) -> None:
         df = fetch_frame(self.client, st, self.cfg, now, self.frames)
         self.frames[st.symbol] = df
-        c = build_ctx(st, df, self.cfg, now)
+        # Fetch 15-minute candles for trend alignment context (uses separate cache dict)
+        df15: pd.DataFrame | None = None
+        if self.cfg.use_15m_filter:
+            from .frames import fetch_frame_m15
+            df15 = fetch_frame_m15(self.client, st, self.cfg, now, self.frames_m15)
+            if df15 is not None and not df15.empty:
+                self.frames_m15[st.symbol] = df15
+        c = build_ctx(st, df, self.cfg, now, df15=df15)
         if c is not None:
             self.ctx[st.symbol] = c
-            # keep the UT Bot trailing stop values for the last bar so the live gate
-            # can read the same state as the candle-based gate_fails
-            if c.base is not None:
-                # ut_long and ut_short are already in base.feats (computed in signals.analyze)
-                pass
         self.stats["candle_refreshed"] += 1
 
     def full_load(self, now: pd.Timestamp) -> None:
@@ -472,6 +508,17 @@ class LiveEngine:
 
     # -- quotes -------------------------------------------------------------------------------
     def poll(self, now: pd.Timestamp) -> bool:
+        # ── P0 priority: use WebSocket feed if connected and fresh ────────────
+        if (self._feed is not None
+                and self._feed.is_connected()
+                and self._feed.age_s() < self.cfg.ws_stale_s):
+            data = self._feed.snapshot()
+            self.ingest(data, now)
+            self.stats["ws_polls"] += 1
+            return True
+
+        # ── Fallback: REST quote API ─────────────────────────────────────────
+        # Build the per-segment request dict (same as before)
         req: dict[str, set] = {"IDX_I": {int(self.cfg.nifty_id), int(self.cfg.banknifty_id), int(self.cfg.vix_id)}}
         for u in self.universe:
             if u.spot_id:
@@ -496,6 +543,7 @@ class LiveEngine:
             print(f"  ! quote: {e}", file=sys.stderr)
             return False
         self.ingest(data, now)
+        self.stats["rest_polls"] += 1
         return True
 
     def ingest(self, data: dict, now: pd.Timestamp) -> None:
@@ -506,6 +554,7 @@ class LiveEngine:
             if q is None:
                 continue
             self.quotes[u.symbol] = q
+            self._last_valid_quote[u.symbol] = now      # feed health: track last valid quote time
             buf = self.snaps[u.symbol]
             buf.append((now, q.ltp, q.volume, q.oi))
             while buf and buf[0][0] < keep:
@@ -647,6 +696,10 @@ class LiveEngine:
                     sig = LiveSignal(side=ev.side, stock=u, detected=now, entry_px=q.ltp,
                                      plan=underlying_plan(ev.side, q.ltp, ctx, self.snaps[u.symbol], now, cfg), ev=ev)
                 self.active[key] = sig
+                # Critical fix: a prior "no liquid strike" should not permanently block a stock.
+                # Remove it from dropped so attach_options re-attempts a fresh option lookup
+                # when liquidity improves later in the session.
+                self.dropped.pop(u.symbol, None)
             s = 1.0 if ev.side == "LONG" else -1.0
             sig.ev, sig.mood_adj, sig.rel_strength, sig.last_pass = ev, adj, rs, now
             sig.base_composite = ctx.base.composite if ctx.base else 0.0
@@ -694,6 +747,12 @@ class LiveEngine:
                 continue
             sig.option, sig.chain = opt, chain_view(data, sig.side, self.ctx[sig.stock.symbol].atr, self.cfg)
             sig.option_ltp = opt["ltp"]
+            # Subscribe new option to the WebSocket feed so it gets streaming LTPs
+            if self._feed is not None and opt.get("security_id") is not None:
+                new_sub = (opt.get("segment", "NSE_FNO"), str(opt["security_id"]))
+                if new_sub not in self._subscribed_opts:
+                    self._subscribed_opts.add(new_sub)
+                    self._feed.add_subscriptions({new_sub})
 
     def top(self) -> dict[str, list[LiveSignal]]:
         out = {}
@@ -722,15 +781,30 @@ class LiveEngine:
                     "future_plan": sig.plan, "option": sig.option, "chain_oi": sig.chain}
 
         m = self.mood
+        # Compute feed health: how many instruments have stale quotes
+        stale_syms = [
+            u.symbol for u in self.universe
+            if u.symbol in self._last_valid_quote
+            and (now - self._last_valid_quote[u.symbol]).total_seconds() > 20.0
+        ]
+        no_quote_syms = [u.symbol for u in self.universe if u.symbol not in self._last_valid_quote]
         return {"asof": now.strftime("%Y-%m-%d %H:%M:%S"), "engine": "live", "scanned": len(self.universe),
                 "usable": len(self.ctx), "skipped": len(self.universe) - len(self.ctx), "errors": self.stats["quote_errors"],
                 "options_enabled": True, "no_option_reason": dict(self.dropped),
+                "feed_health": {
+                    "stale_count": len(stale_syms),
+                    "no_quote_count": len(no_quote_syms),
+                    "stale_symbols": stale_syms[:10],   # cap to avoid oversized JSON
+                    "healthy": len(stale_syms) == 0,
+                },
                 "mood": None if m is None else {**vars(m), "comps": {k: round(v, 1) for k, v in m.comps.items()}},
                 "LONG": [pick(s) for s in top["LONG"]], "SHORT": [pick(s) for s in top["SHORT"]],
                 "INDEX": [pick(s) for s in top.get("INDEX", [])],
                 "index_watch": [{k: v for k, v in w.items() if k != "_t"} for w in self.index_watch.values()],
                 "recent": [pick(s) | {"ended": s.ended.strftime("%H:%M:%S") if s.ended else None} for s in self.recent],
-                "stats": dict(self.stats), "candle_queue": len(self.queue)}
+                "stats": dict(self.stats), "candle_queue": len(self.queue),
+                "feed_mode": "websocket" if (self._feed and self._feed.is_connected()) else "rest",
+                "feed_age_s": round(self._feed.age_s(), 1) if self._feed else None}
 
     def write(self, now: pd.Timestamp, top: dict) -> bool:
         """Always refresh out/live_state.json; write a signals_* file (for history and the journal) when the
@@ -812,20 +886,56 @@ def run_live(client: DhanClient, universe: list[FnoStock], cfg: Config, out_dir:
              until: pd.Timestamp | None = None) -> int:
     from .papertrader import PaperTrader
 
-    eng = LiveEngine(client, universe, cfg, out_dir, notify=notify)
+    # ── WebSocket feed startup ────────────────────────────────────────────────
+    feed = None
+    if cfg.ws_enabled:
+        try:
+            from .ws_feed import DhanFeed, FeedUnavailableError
+            # Build initial subscription set: all universe instruments
+            initial_subs: set[tuple[str, str]] = set()
+            for u in universe:
+                seg = "IDX_I" if u.spot_id else u.fut_segment
+                sid = u.spot_id if u.spot_id else u.fut_security_id
+                initial_subs.add((seg, str(sid)))
+            # Always include the key indices
+            for sid in (cfg.nifty_id, cfg.banknifty_id, cfg.vix_id):
+                initial_subs.add(("IDX_I", str(sid)))
+            feed = DhanFeed(
+                client_id=client.s.headers["client-id"],
+                access_token=client.s.headers["access-token"],
+                log=print,
+            )
+            feed.start(initial_subs)
+            print(f"  ✓ DhanFeed started: subscribing {len(initial_subs)} instruments via WebSocket", flush=True)
+        except (ImportError, Exception) as e:
+            print(f"  ! WebSocket feed unavailable ({e}); falling back to REST polling", flush=True)
+            feed = None
+
+    eng = LiveEngine(client, universe, cfg, out_dir, notify=notify, feed=feed)
     now = pd.Timestamp.now(tz=IST)
     print(f"{now:%H:%M:%S} live engine: loading 5m candle context for {len(universe)} stocks...", flush=True)
     eng.full_load(now)
     print(f"{pd.Timestamp.now(tz=IST):%H:%M:%S} live engine ready: context for {len(eng.ctx)} stocks. "
-          f"Polling quotes every {cfg.live_poll_s:g}s.", flush=True)
+          f"{'WebSocket feed active' if feed and feed.is_connected() else 'REST polling every'} {'' if feed and feed.is_connected() else str(cfg.live_poll_s) + 's'}.",
+          flush=True)
 
     # ── paper trader ──────────────────────────────────────────────────────────────
-    paper = PaperTrader(cfg, out_dir)
+    from .papertrader import PaperTrader
+    paper = PaperTrader.load(cfg, out_dir)
+    if paper.positions:
+        # Positions were recovered from a previous session's save file.
+        # Immediately register their option IDs so the first poll fetches their LTPs.
+        eng.paper_option_ids = {
+            str(pos.security_id): getattr(pos, "opt_segment", "NSE_FNO")
+            for pos in paper.positions
+            if pos.is_open and pos.security_id
+        }
     print(
         f"  📋 Paper trader ready:"
-        f"  capital Rs {paper.starting_capital:,.0f}"
+        f"  capital Rs {paper.capital:,.0f}"
         f"  |  target Rs {paper.profit_target_rs:,.0f} / stop Rs {paper.loss_limit_rs:,.0f} per trade"
-        f"  |  max {paper.max_positions} concurrent positions",
+        f"  |  max {paper.max_positions} concurrent positions"
+        + (f"  |  recovered {len(paper.positions)} open position(s)" if paper.positions else ""),
         flush=True,
     )
     # ─────────────────────────────────────────────────────────────────────────────
@@ -854,12 +964,21 @@ def run_live(client: DhanClient, universe: list[FnoStock], cfg: Config, out_dir:
 
             # ── paper trading: check exits, open new positions ────────────────────
             # Before calling on_poll, inject open paper-position option IDs into
-            # eng.paper_option_ids so the NEXT poll always fetches their LTPs.
-            eng.paper_option_ids = {
+            # eng.paper_option_ids so the NEXT REST poll (or WS feed) always fetches their LTPs.
+            new_paper_ids = {
                 str(pos.security_id): getattr(pos, "opt_segment", "NSE_FNO")
                 for pos in paper.positions
                 if pos.is_open and pos.security_id
             }
+            eng.paper_option_ids = new_paper_ids
+            # Subscribe paper position options to the WebSocket feed immediately
+            if feed is not None and new_paper_ids:
+                new_subs = {(seg, sid) for sid, seg in new_paper_ids.items()}
+                already = eng._subscribed_opts
+                to_sub = new_subs - already
+                if to_sub:
+                    feed.add_subscriptions(to_sub)
+                    eng._subscribed_opts.update(to_sub)
             paper.on_poll(now, eng.active, eng.recent, eng.paper_ltp)
             paper.write(now, eng.active, eng.recent)
             # ─────────────────────────────────────────────────────────────────────
