@@ -1,0 +1,375 @@
+"""Explicit state definitions for every state machine in QuantEdge.
+
+Each enum documents its states, the transitions between them, and the
+variables / thresholds that drive those transitions.
+"""
+from __future__ import annotations
+
+from enum import Enum, StrEnum, auto
+
+
+class OIState(StrEnum):
+    """Price × OI quadrant: classic open-interest state read.
+
+    Transition rule (signals._oi_state):
+        |price_chg| < 0.03 % OR |oi_chg| < 0.05 %  → NEUTRAL
+        price ↑, OI ↑  → LONG_BUILDUP      (fresh longs entering)
+        price ↑, OI ↓  → SHORT_COVERING    (shorts exiting, weaker signal)
+        price ↓, OI ↑  → SHORT_BUILDUP     (fresh shorts entering)
+        price ↓, OI ↓  → LONG_UNWINDING    (longs exiting)
+
+    String values match the original literals so JSON output and CSV journals
+    are unchanged.  BULL_STATES / BEAR_STATES in mood.py reference these members.
+    """
+
+    NEUTRAL = "NEUTRAL"
+    LONG_BUILDUP = "LONG BUILDUP"
+    SHORT_COVERING = "SHORT COVERING"
+    SHORT_BUILDUP = "SHORT BUILDUP"
+    LONG_UNWINDING = "LONG UNWINDING"
+
+
+class MoodLabel(StrEnum):
+    """Discrete market mood derived from the continuous mood score.
+
+    Transition thresholds (Config):
+        |score| < mood_neutral_band (25)              → NEUTRAL
+        mood_neutral_band ≤ |score| < mood_strong (50) → BULLISH / BEARISH
+        |score| ≥ mood_strong                          → STRONG_BULLISH / STRONG_BEARISH
+
+    Behaviour per state (mood.apply_mood):
+        NEUTRAL       – no ranking change; both sides scored on own merit
+        BULLISH       – aligned signals boosted; counter-trend signals penalised
+        BEARISH       – mirror of BULLISH
+        STRONG_BULLISH – counter-trend signals also face extra composite and RS gates
+        STRONG_BEARISH – mirror of STRONG_BULLISH
+    """
+
+    NEUTRAL = "NEUTRAL"
+    BULLISH = "BULLISH"
+    BEARISH = "BEARISH"
+    STRONG_BULLISH = "STRONG BULLISH"
+    STRONG_BEARISH = "STRONG BEARISH"
+
+
+class SessionPhase(Enum):
+    """Intraday session phase for a candidate stock.
+
+    Transition (signals.analyze):
+        n_bars < cfg.early_bars  → EARLY   (stricter composite, RVOL, EMA replacement gates)
+        n_bars ≥ cfg.early_bars  → NORMAL  (standard gates)
+
+    Phase can only advance EARLY → NORMAL within a session.  It is re-evaluated
+    on every scan from the live bar count, so a stock that opens with thin early
+    data will automatically graduate to NORMAL once enough bars have printed.
+    """
+
+    EARLY = "early"
+    NORMAL = "normal"
+
+
+class TradeOutcome(StrEnum):
+    """Terminal result of a simulated option trade (tracker.simulate).
+
+    Transition graph:
+        AWAITING_FILL ──► NO_FILL        (entry not hit within fill_bars)
+                      └─► FULL_POSITION
+                               ├──► STOP          (stop hit, full position)
+                               ├──► TIME_STOP     (T1 not reached in opt_time_stop_bars)
+                               ├──► END_OF_DAY    (session cutoff, full position)
+                               └──► HALF_POSITION (T1 hit, half booked, stop → entry)
+                                        ├──► T2           (second target hit)
+                                        ├──► T1_BREAKEVEN (stop at entry hit)
+                                        └──► T1_END_OF_DAY (session cutoff, half position)
+
+    Stop always takes priority over same-bar T2 (conservative: cannot observe
+    intrabar order on 5m candles).
+
+    String values match the original literals so CSV journals are unchanged.
+    """
+
+    NO_DATA = "NO DATA"
+    NO_FILL = "NO FILL"
+    SKIPPED = "SKIP"          # premium already at/through the stop when the entry would have filled
+    STOP = "STOP"
+    T1_BREAKEVEN = "T1+BE"
+    T2 = "T2"
+    TIME_STOP = "TIME"
+    END_OF_DAY = "EOD"
+    T1_END_OF_DAY = "T1+EOD"
+
+
+class TradePhase(Enum):
+    """In-flight position state within tracker.simulate.
+
+    AWAITING_FILL → FULL_POSITION → HALF_POSITION → (closed, see TradeOutcome)
+
+    The stop level changes on the FULL_POSITION → HALF_POSITION transition:
+    it moves from the original invalidation stop up to the entry price (break-even).
+    """
+
+    AWAITING_FILL = auto()
+    FULL_POSITION = auto()   # stop at original stop price
+    HALF_POSITION = auto()   # T1 hit: half booked, stop moved to entry
+
+
+class ScannerPhase(Enum):
+    """Phase of the main --auto scan loop in scanner.main.
+
+    WAITING_FOR_PREPARE → READY → SCANNING → END_OF_DAY
+
+    - WAITING_FOR_PREPARE : universe not yet loaded; prepare_session not called
+    - READY               : prepare_session succeeded; waiting for first scannable bar
+    - SCANNING            : at least one successful scan has completed
+    - END_OF_DAY          : session over; end-of-day outcome report in progress
+
+    Transitions:
+        WAITING_FOR_PREPARE ──► READY        (prepare_session returns a universe)
+        READY               ──► SCANNING     (after the first successful scan)
+        SCANNING            ──► END_OF_DAY   (seconds_until_first_scan returns None)
+    """
+
+    WAITING_FOR_PREPARE = auto()
+    READY = auto()
+    SCANNING = auto()
+    END_OF_DAY = auto()
+
+
+class LivePositionStatus(StrEnum):
+    """In-flight position status for a live signal (live.LiveSignal.status).
+
+    Transition graph (live._update_status and live._update_active):
+        ACTIVE  ──► T1_HIT      (option_ltp >= t1)
+        ACTIVE  ──► STOPPED     (option_ltp <= stop)
+        ACTIVE  ──► FADED       (miss >= live_drop_polls; signal no longer qualifies the gates)
+        T1_HIT  ──► T2_HIT      (option_ltp >= t2)
+        T1_HIT  ──► BREAKEVEN   (option_ltp <= entry; T1 booked, remainder stopped at entry)
+        T1_HIT  ──► STOPPED     (option_ltp <= stop — conservative, stop wins before breakeven)
+        T1_HIT  ──► FADED       (miss >= live_drop_polls while half position still open)
+        FADED   ──► ACTIVE      (signal re-qualifies on consecutive polls; original plan kept)
+
+    Terminal states: T2_HIT, STOPPED, BREAKEVEN.
+    FADED is semi-terminal: option prices continue to be tracked and the signal can revive.
+
+    Note: the separate `t1_latch: T1Latch` field on LiveSignal latches permanently when T1 is
+    first hit.  It stays LATCHED even if the status returns to FADED so that _update_status
+    still applies the BREAKEVEN check correctly after a revival.
+
+    String values match the original literals so JSON output and dashboard reads are unchanged.
+    """
+
+    ACTIVE = "ACTIVE"
+    T1_HIT = "T1 HIT"
+    T2_HIT = "T2 HIT"
+    STOPPED = "STOPPED"
+    FADED = "FADED"
+    BREAKEVEN = "BREAKEVEN"
+
+
+class RegimeState(StrEnum):
+    """Intraday market regime from the QuantEdge v0.3 regime detector (signals.analyze).
+
+    Transition rule (priority order; first match wins):
+        ATR_ratio < compress_thr                               → COMPRESSION
+        ATR_ratio > expand_thr                                 → EXPANSION
+        |ZLEMA_slope| > trend_slope_thr AND ER > er_regime_thr → TREND
+        otherwise                                               → RANGE
+
+    Effect on signal generation:
+        COMPRESSION : signal is blocked entirely (ranging market; most time-stops occur here)
+        EXPANSION   : regime-adaptive weights favour momentum + trend engines
+        TREND       : weights favour trend engine most strongly
+        RANGE       : balanced weights across all 7 engines
+
+    Drives the _REGIME_WEIGHTS lookup and stored in Candidate.feats["regime"] for the
+    backtester's gate_fails replay.  String values match the original literals so cached
+    .pkl feature files remain valid.
+    """
+
+    COMPRESSION = "COMPRESSION"
+    EXPANSION = "EXPANSION"
+    TREND = "TREND"
+    RANGE = "RANGE"
+
+
+class SignalConfirmationState(Enum):
+    """Persistence state of a live signal candidate within LiveEngine.
+
+    Two parallel integer counters — streak[(side, symbol)] and miss[(side, symbol)] —
+    drive the transitions on each poll cycle (live.LiveEngine.evaluate_all):
+
+        UNCONFIRMED : streak < live_persist_polls (candidate passes gates but not yet on
+                      enough consecutive polls to be promoted)
+        CONFIRMED   : streak >= live_persist_polls (passes on N consecutive polls;
+                      signal is added to self.active and gets an option plan)
+        DROPPED     : miss >= live_drop_polls (failed gates on M consecutive polls;
+                      signal is removed from self.active and moved to recent as FADED)
+
+    The state is derived on-demand from the counters via LiveEngine._confirmation_state();
+    there is no separate stored state variable.
+    """
+
+    UNCONFIRMED = auto()
+    CONFIRMED = auto()
+    DROPPED = auto()
+
+
+class OptionOIState(StrEnum):
+    """OI dynamics for the specific option contract being traded (option_plan._oi_opt_state).
+
+    This is conceptually distinct from OIState (which describes the underlying future's
+    price × OI quadrant).  Here we describe what the option contract's own OI change
+    implies about institutional positioning in the derivative itself.
+
+    Transition rule (option_plan._oi_opt_state, based on s = +1 for CE, -1 for PE):
+        Buying CE (s > 0):
+            oi_chg < 0  → SHORT_COVERING   (option shorts covering; premium should rise) ✓
+            oi_chg >= 0 → NEW_SHORT_ENTRY  (new option shorts entering; supply rising)   ⚠
+        Buying PE (s < 0):
+            oi_chg > 0  → SHORT_BUILDUP    (put writers building; puts in demand)        ✓
+            oi_chg <= 0 → LONG_UNWINDING   (put longs exiting; premium should fall)      ⚠
+
+    String values use underscore separators to distinguish from OIState (space-separated).
+    NEW_SHORT_ENTRY has no equivalent in OIState; it is option-specific.
+    """
+
+    SHORT_COVERING = "SHORT_COVERING"
+    NEW_SHORT_ENTRY = "NEW_SHORT_ENTRY"
+    SHORT_BUILDUP = "SHORT_BUILDUP"
+    LONG_UNWINDING = "LONG_UNWINDING"
+
+
+class OptionQuality(StrEnum):
+    """Real-time quality label for the live option position (live._opt_live_quality).
+
+    Transition rule (evaluated on each poll after the option VWAP quote is received):
+        option LTP or VWAP not yet available                                 → UNKNOWN
+        option above its session VWAP AND OI unwinding (SHORT_COVERING or
+            SHORT_BUILDUP from OptionOIState)                                → SHORT_COVERING_BLAST
+        option above its session VWAP (OI not in a covering / buildup state) → ABOVE_VWAP
+        option below its session VWAP                                        → BUYER_TRAP
+
+    SHORT_COVERING_BLAST is the highest-conviction entry (Core Value Research / Dhanvaan):
+        price breakout + option premium reclaims session VWAP + OI unwinding means
+        smart money has stopped selling the option down.
+    BUYER_TRAP warns that retail is entering while institutions have already sold.
+
+    UNKNOWN has the empty string value so that `if sig.opt_quality` is falsy before
+    the first quote arrives — consistent with the original default of `""`.
+    """
+
+    UNKNOWN = ""
+    ABOVE_VWAP = "ABOVE_VWAP"
+    SHORT_COVERING_BLAST = "SHORT_COVERING_BLAST"
+    BUYER_TRAP = "⚠BUYER_TRAP"
+
+
+class PaperPhase(StrEnum):
+    """Trade lifecycle phase shared by PaperPosition (live paper trader) and simulate_paper (backtest).
+
+    Transition:
+        ACTIVE  → TRAILING  when the initial profit target is hit while the signal is still strong.
+                             The stop is locked at the target level (guaranteed Rs profit) and a
+                             ratcheting trail begins.  This transition is one-way within a trade.
+
+    Corresponds to the FULL_POSITION → HALF_POSITION transition in TradePhase (candle backtest),
+    but here the target is an absolute Rs amount and the trailing ratchet replaces the fixed T2 exit.
+
+    String values match the internal literals used by both PaperPosition.phase and the
+    simulate_paper() local variable, so no CSV / JSON output changes.
+    """
+
+    ACTIVE   = "ACTIVE"    # normal trade: tracking initial stop and profit target
+    TRAILING = "TRAILING"  # target hit: stop locked, trailing ratchet engaged
+
+
+class PaperOutcome(StrEnum):
+    """Status / terminal result of a paper trade (PaperPosition.status and simulate_paper outcomes).
+
+    Used by both the live PaperPosition and the bar-by-bar simulate_paper() backtest.
+    String values match what is written to the paper journal CSV so existing files remain readable.
+
+    Status graph (PaperPosition):
+        OPEN ──► STOP_HIT        (option LTP ≤ stop_px)
+             ──► TARGET_HIT      (target hit but signal weak; take the profit and exit)
+             ──► TRAIL_STOP      (trailing stop level hit after TRAILING phase activated)
+             ──► TRAIL_WEAK_EXIT (signal weakened during TRAILING; exit at locked level)
+             ──► MARKET_CLOSE    (session end; exit at LTP or trail-stop, whichever is better)
+
+    Backtest-only values (simulate_paper; PaperPosition is never in these states):
+        NO_DATA   – not enough candle history to simulate
+        NO_FILL   – entry limit not hit within fill_bars bars
+    """
+
+    OPEN            = "OPEN"
+    NO_DATA         = "NO_DATA"
+    NO_FILL         = "NO_FILL"
+    STOP_HIT        = "STOP_HIT"
+    TARGET_HIT      = "TARGET_HIT"
+    TRAIL_STOP      = "TRAIL_STOP"
+    TRAIL_WEAK_EXIT = "TRAIL_WEAK_EXIT"
+    MARKET_CLOSE    = "MARKET_CLOSE"
+
+
+class T1Latch(Enum):
+    """Permanent latch tracking whether T1 has ever been crossed on a live signal (LiveSignal.t1_latch).
+
+    Unlike LivePositionStatus (which can revert to FADED on signal loss), this latch is
+    irreversible within a signal's lifetime.  It is used to activate the BREAKEVEN exit
+    check in _update_status() even after a FADED → ACTIVE revival, so a position that
+    has already booked half at T1 always moves the stop to entry when the premium falls
+    back to the fill price.
+
+    Transition:
+        UNSEEN → LATCHED   when option_ltp first reaches or exceeds option["t1"]
+        (no return: the latch never resets within a signal's lifetime)
+    """
+
+    UNSEEN  = auto()   # T1 price has not been crossed yet this signal
+    LATCHED = auto()   # T1 was crossed; permanently set; BREAKEVEN check is now active
+
+
+class PlanState(Enum):
+    """Freshness state of a cached option plan in the scanner's per-(side, symbol) plan memory.
+
+    Transition rule (scanner._plan_state / scanner.scan → attach inner function):
+        memory has no entry for (side, symbol)   → EXPIRED  (new plan needed)
+        now >= held["until"]                      → EXPIRED  (plan window has elapsed)
+        now <  held["until"]                      → HELD     (reuse existing plan)
+
+    When HELD: the original option contract, strike, and trade levels are reused so a
+    re-selection of the same stock during the same time-stop window does not stack a
+    second trade at a new strike.
+    """
+
+    HELD    = auto()   # plan is active; reuse original option and levels
+    EXPIRED = auto()   # plan has elapsed or never existed; fetch a fresh one
+
+
+class CooldownState(Enum):
+    """Stop-cooldown state per (side, symbol) in PaperTrader (see _cooldown_state()).
+
+    After a stop-out or trail-stop, re-entry for the same (side, symbol) is blocked for
+    a fixed number of bars to prevent immediately jumping back into an option that just
+    gapped through its stop.
+
+    Transition:
+        CLEAR   ──► COOLING  (stop-out or trail-stop occurs; cooldown timestamp set)
+        COOLING ──► CLEAR    (now >= _stop_cooldown_until[key]; cooldown has expired)
+    """
+
+    CLEAR   = auto()   # no active cooldown; position may be re-entered
+    COOLING = auto()   # stopped out recently; re-entry blocked until cooldown expires
+
+
+class BarAlignmentState(Enum):
+    """Bar-alignment initialisation state of LiveEngine (read via LiveEngine.bar_alignment_state).
+
+    LiveEngine.round_bar starts as None (UNINITIALIZED) and is set to the current 5-minute bar
+    floor the first time background_refresh() detects a completed bar (TRACKING).  Once in
+    TRACKING state, background_refresh() uses the bar floor to detect new 5-minute boundaries
+    and trigger the candle refresh queue.
+    """
+
+    UNINITIALIZED = auto()   # round_bar is None; no bar boundary has been seen yet
+    TRACKING      = auto()   # round_bar is set to a bar-floor Timestamp; detecting new bars
