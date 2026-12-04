@@ -32,12 +32,29 @@ from __future__ import annotations
 
 import csv
 import json
+import subprocess
 import uuid as _uuid
 from dataclasses import dataclass, field
 from datetime import time as _time
 from pathlib import Path
 
 import pandas as pd
+
+
+# ─── strategy/application version helpers ────────────────────────────────────────
+STRATEGY_VERSION = "v2.0"   # increment when entry/exit logic changes materially
+
+def _git_sha() -> str:
+    """Return the current git commit short SHA (7 chars), or 'unknown' on failure."""
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            capture_output=True, text=True, timeout=3,
+            cwd=Path(__file__).resolve().parent.parent,
+        )
+        return result.stdout.strip() or "unknown"
+    except Exception:
+        return "unknown"
 
 from .config import Config
 from .dhan_client import IST
@@ -71,7 +88,9 @@ MIN_STOP_PCT       = 5.0     # stop must be ≥ 5 % of option entry — prevents
 
 PAPER_JOURNAL_FIELDS = [
     "trade_id",             # unique trade identifier (assigned at open)
-    "date", "entry_time", "exit_time",
+    "date",
+    "strategy_version",     # e.g. "v2.0" — version of entry/exit logic at trade time
+    "entry_time", "exit_time",
     "side", "symbol", "contract",
     "entry_ask_recorded",   # ask price at entry (from option plan); may differ from entry_fill after slippage
     "entry_fill",           # actual simulated fill price (ask + adverse slippage)
@@ -1100,6 +1119,8 @@ class PaperTrader:
 
         return {
             "asof"               : now.strftime("%Y-%m-%d %H:%M:%S"),
+            "strategy_version"   : STRATEGY_VERSION,
+            "git_sha"            : _git_sha(),
             "starting_capital"   : int(self.starting_capital),
             "total_equity_rs"    : _equity,            # capital + deployed = true current equity
             "current_capital"    : _equity,            # kept for backward compat; now = total equity
@@ -1174,6 +1195,7 @@ class PaperTrader:
             rows.append({
                 "trade_id"            : pos.trade_id or f"legacy_{pos.entry_time.strftime('%H%M%S')}_{pos.symbol}",
                 "date"                : today_str,
+                "strategy_version"    : STRATEGY_VERSION,
                 "entry_time"          : pos.entry_time.strftime("%H:%M:%S"),
                 "exit_time"           : pos.exit_time.strftime("%H:%M:%S") if pos.exit_time else "",
                 "side"                : pos.side,

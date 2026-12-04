@@ -934,6 +934,12 @@ def run_live(client: DhanClient, universe: list[FnoStock], cfg: Config, out_dir:
     # ── paper trader ──────────────────────────────────────────────────────────────
     from .papertrader import PaperTrader
     paper = PaperTrader.load(cfg, out_dir)
+    # Reconcile at startup: detect any discrepancy between journal CSV and restored state
+    startup_recon = paper.reconcile(now)
+    if not startup_recon["ok"]:
+        print("  ⚠️  PAPER LEDGER STARTUP ALERT:", file=sys.stderr)
+        for issue in startup_recon["issues"]:
+            print(f"     → {issue}", file=sys.stderr)
     if paper.positions:
         # Positions were recovered from a previous session's save file.
         # Immediately register their option IDs so the first poll fetches their LTPs.

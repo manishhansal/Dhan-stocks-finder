@@ -88,6 +88,12 @@
     <div id="INDEX"></div></section>
   <div id="dropped" class="mut" style="margin:-4px 0 16px"></div>
 
+  <!-- System health panel (Phase E/G) — rendered by renderHealth() -->
+  <section class="card" id="healthcard" style="display:none">
+    <h2>🩺 System Health</h2>
+    <div id="healthcontent"></div>
+  </section>
+
   <!-- Paper trader panel is below — rendered by renderPaper() from out/paper_trades.json -->
 
   <section class="card" id="recentcard" style="display:none"><h2>Recent live signals (no longer highly active) · live premium tracking</h2><div id="recent"></div></section>
@@ -178,14 +184,21 @@ function pickCard(p, side) {
 
 function render(s) {
   $("nodata").style.display = s.has_data ? "none" : "block";
-  if (!s.has_data) { $("asof").textContent = "no scans"; renderPaper(s); renderJournal(s); renderLog(s); return; }
+  if (!s.has_data) { $("asof").textContent = "no scans"; renderPaper(s); renderHealth(s); renderJournal(s); renderLog(s); return; }
   $("asof").textContent = "scan " + s.asof + " IST";
   const age = s.age_min, fr = $("fresh");
   if (age === null || age === undefined) { fr.textContent = "age unknown"; fr.className = "pill"; }
   else if (age < (s.engine === "live" ? 1 : 8)) { fr.textContent = "fresh · " + (age < 1 ? Math.round(age * 60) + " s" : Math.round(age) + " min") + " ago"; fr.className = "pill ok"; }
   else if (age < (s.engine === "live" ? 3 : 20)) { fr.textContent = "delayed · " + Math.round(age) + " min ago"; fr.className = "pill warn"; }
   else { fr.textContent = "stale · " + Math.round(age) + " min ago (scanner idle or market closed)"; fr.className = "pill bad"; }
-  $("scanned").textContent = (s.usable ?? "–") + "/" + (s.scanned ?? "–") + " stocks with context";
+  // Coverage: prefer detailed fields added in Phase E; fall back to legacy scanned/usable
+  const univ  = s.universe_size    ?? s.scanned ?? "–";
+  const rcvd  = s.last_poll_received ?? s.usable ?? "–";
+  const usbl  = s.last_poll_usable  ?? s.usable ?? rcvd;
+  const ctx   = s.ctx_loaded        ?? s.scanned ?? "–";
+  const scanEl = $("scanned");
+  scanEl.textContent = rcvd + "/" + univ + " rcvd  ·  " + ctx + " context";
+  scanEl.className   = (rcvd < univ * 0.5 && univ !== "–") ? "pill warn" : "pill";
   const fh = s.feed_health;
   if (s.engine === "live" && fh) {
     const ePill = $("engine");
@@ -200,7 +213,7 @@ function render(s) {
     $("engine").textContent = s.engine === "live" ? "LIVE engine · quotes every 5 s" : "5-min candle engine";
     $("engine").className = s.engine === "live" ? "pill ok" : "pill";
   }
-  renderRecent(s); renderPaper(s);
+  renderRecent(s); renderPaper(s); renderHealth(s);
 
   const m = s.mood;
   $("moodcard").style.display = m ? "block" : "none";
@@ -269,6 +282,79 @@ function renderJournal(s) {
     j.append(t);
   }
 }
+function renderHealth(s) {
+  const p = s.paper;
+  const card = $("healthcard");
+  const box  = $("healthcontent");
+  if (!p && s.engine !== "live") { card.style.display = "none"; return; }
+  card.style.display = "block";
+  box.replaceChildren();
+
+  const items = [];
+  // Feed health
+  const fh = s.feed_health;
+  if (fh) {
+    const feedOk = fh.healthy && fh.stale_count === 0 && fh.no_quote_count === 0;
+    items.push({ ok: feedOk, label: feedOk
+      ? "Market feed: healthy  ·  " + (s.feed_mode === "websocket" ? "WebSocket" : "REST") + "  ·  age " + f(s.feed_age_s, 1) + "s"
+      : "Market feed: " + fh.stale_count + " stale, " + fh.no_quote_count + " no-quote instruments"
+        + (fh.stale_symbols?.length ? "  ·  stale: " + fh.stale_symbols.join(", ") : "")
+    });
+  }
+
+  // Universe coverage
+  if (s.universe_size) {
+    const univ = s.universe_size, rcvd = s.last_poll_received ?? "?", ctxL = s.ctx_loaded ?? "?";
+    const covOk = rcvd >= univ * 0.9;
+    items.push({ ok: covOk,
+      label: "Coverage: " + rcvd + "/" + univ + " instruments received  ·  " + ctxL + " with candle context"
+    });
+  }
+
+  // Reconciliation
+  if (p) {
+    const recon = p.reconciliation_status || {};
+    items.push({ ok: recon.ok !== false,
+      label: recon.ok === false
+        ? "Ledger: " + (recon.issues || []).join("  ·  ")
+        : "Ledger: reconciled  ·  " + (recon.memory_trade_count ?? "?") + " trades in memory  ·  " + (recon.journal_trade_count ?? "?") + " in journal"
+    });
+  }
+
+  // Open position quote ages
+  if (p && (p.open_positions || []).length > 0) {
+    const stalePos = (p.open_positions || []).filter(pos => (pos.quote_age_s ?? -1) > 30);
+    items.push({ ok: stalePos.length === 0,
+      label: stalePos.length === 0
+        ? "Open position quotes: all fresh"
+        : "Open position quotes: stale for " + stalePos.map(p => p.symbol + " (" + Math.round(p.quote_age_s) + "s)").join(", ")
+    });
+  }
+
+  // Risk breaches
+  if (p) {
+    const breaches = (p.closed_positions || []).filter(pos => parseFloat(pos.risk_breach_rs || 0) > 0);
+    if (breaches.length > 0)
+      items.push({ ok: false,
+        label: "Risk breaches today: " + breaches.length + "  ·  " + breaches.map(pos => pos.symbol + " +" + inr(pos.risk_breach_rs)).join(", ")
+      });
+  }
+
+  // Daily loss limit
+  if (p && p.daily_limit_active)
+    items.push({ ok: false,
+      label: "Daily loss limit reached: " + sinr(p.daily_loss_rs) + " vs limit " + inr(p.daily_loss_limit_rs)
+    });
+
+  if (!items.length) { card.style.display = "none"; return; }
+  items.forEach(item => {
+    const row = h("div", item.ok ? "g" : "r");
+    row.textContent = (item.ok ? "✓ " : "⚠ ") + item.label;
+    row.style.cssText = "padding:3px 0;font-size:12.5px;";
+    box.append(row);
+  });
+}
+
 function renderRecent(s) {
   const rows = s.recent || [], box = $("recent");
   $("recentcard").style.display = rows.length ? "block" : "none";
@@ -304,11 +390,16 @@ function renderPaper(s) {
   const sum = $("papersummary"); sum.replaceChildren();
   const pbar = h("div", "pbar");
 
-  pbar.append(pStat("Starting Capital", inr(p.starting_capital), "sm"));
-  pbar.append(pStat("Available Capital", inr(p.current_capital),
-    p.current_capital < p.starting_capital * 0.8 ? "r sm" : "sm"));
-  if (p.deployed_capital > 0)
-    pbar.append(pStat("Deployed", inr(p.deployed_capital), "y sm"));
+  // Phase B/G: show total equity (capital + deployed) vs available after open positions
+  const equity = p.total_equity_rs ?? p.current_capital;
+  const avail  = p.available_capital ?? p.current_capital;
+  const depl   = p.deployed_capital  ?? 0;
+  const equityCls = equity < p.starting_capital * 0.8 ? "r sm" : "sm";
+  pbar.append(pStat("Total Equity", inr(equity), equityCls));
+  pbar.append(pStat("Available", inr(avail),
+    avail < p.starting_capital * 0.5 ? "r sm" : "sm"));
+  if (depl > 0)
+    pbar.append(pStat("Deployed", inr(depl), "y sm"));
 
   // Gross realised
   const grossCls = p.total_pnl_rs > 0 ? "g" : p.total_pnl_rs < 0 ? "r" : "";
@@ -355,11 +446,27 @@ function renderPaper(s) {
   const st = p.settings || {};
   sum.append(h("div", "pset",
     "target ₹" + (st.profit_target_rs || 1500).toLocaleString("en-IN") + "/trade  ·  " +
-    "stop ₹"   + (st.loss_limit_rs    || 500 ).toLocaleString("en-IN") + "/trade  ·  " +
+    "stop model: " + (st.stop_model || "SIGNAL_DELTA_ADJUSTED") + "  ·  " +
     "trail ₹"  + (st.trail_step_rs    || 300 ).toLocaleString("en-IN") + "/step  ·  " +
     "max " + (st.max_positions || 3) + " concurrent  ·  " +
     "min rank " + (st.min_rank || 55) + "  ·  min RVOL " + (st.min_rvol || 1.2) + "  ·  " +
-    "max daily loss " + (st.max_daily_loss_pct || 5) + "% of capital  ·  no buyer-trap"));
+    "max daily loss " + (st.max_daily_loss_pct || 5) + "% of capital" +
+    (st.entry_slippage_pct > 0 ? "  ·  entry slip " + st.entry_slippage_pct + "%" : "") +
+    (st.exit_slippage_pct  > 0 ? "  ·  exit slip "  + st.exit_slippage_pct  + "%" : "") +
+    "  ·  no buyer-trap"));
+
+  // Phase G: reconciliation status alert
+  const recon = p.reconciliation_status;
+  if (recon && !recon.ok) {
+    const alert = h("div", "r", "⚠ LEDGER MISMATCH: " + (recon.issues || []).join("  ·  "));
+    alert.style.cssText = "padding:6px 10px;border:1px solid var(--r);border-radius:6px;margin-top:8px;font-size:12px;";
+    sum.append(alert);
+  }
+  // Strategy version
+  if (p.strategy_version || p.git_sha) {
+    sum.append(h("div", "mut",
+      "strategy " + (p.strategy_version || "?") + "  ·  commit " + (p.git_sha || "?")));
+  }
 
   // ── open positions ──────────────────────────────────────────────────────────────
   const opBox = $("paperopen"); opBox.replaceChildren();
@@ -367,7 +474,7 @@ function renderPaper(s) {
   if (opens.length) {
     opBox.append(h("div", "mut", "Open positions (" + opens.length + "):"));
     const t = h("table"), hd = h("tr");
-    ["Time", "Side", "Symbol · Contract", "Entry", "LTP", "Target", "Stop / Trail", "Unrealised", "Phase", "Rank"].forEach((x, i) =>
+    ["Time", "Side", "Symbol · Contract", "Entry Ask", "Fill", "LTP", "Target", "Stop / Trail", "Unrealised", "Phase", "Quote Age", "Exec Quality"].forEach((x, i) =>
       hd.append(h("th", i >= 3 ? "n" : "", x)));
     t.append(hd);
     opens.forEach(pos => {
@@ -375,6 +482,7 @@ function renderPaper(s) {
       tr.append(h("td", "", pos.entry_time));
       tr.append(h("td", long ? "g" : "r", pos.side));
       tr.append(h("td", "", pos.symbol + "  " + pos.contract));
+      tr.append(h("td", "n mut", pos.entry_ask_recorded ? f(pos.entry_ask_recorded) : "–"));
       tr.append(h("td", "n", f(pos.entry_px)));
       tr.append(h("td", "n", pos.ltp !== null ? f(pos.ltp) : "–"));
       tr.append(h("td", "n ptarget", f(pos.profit_target_px)));
@@ -385,7 +493,14 @@ function renderPaper(s) {
       const up = pos.unrealised_pnl_rs;
       tr.append(h("td", "n " + cls(up), sinr(up)));
       tr.append(h("td", "", isTrailing ? "🔒 TRAILING" : "ACTIVE"));
-      tr.append(h("td", "n", f(pos.rank, 1)));
+      // Phase E: quote age
+      const qa = pos.quote_age_s;
+      const qaText = (qa === undefined || qa === null || qa < 0) ? "–" : qa > 60 ? Math.round(qa) + "s ⚠" : Math.round(qa) + "s";
+      tr.append(h("td", "n " + (qa > 30 ? "y" : "mut"), qaText));
+      // Phase C: execution quality
+      const eq = pos.execution_quality || "–";
+      const eqCls = eq === "LIVE_BOOK_VALID" ? "g" : eq === "LTP_ONLY" ? "y" : eq.includes("STALE") ? "y" : "";
+      tr.append(h("td", "n " + eqCls, eq));
       t.append(tr);
     });
     opBox.append(t);
@@ -396,10 +511,13 @@ function renderPaper(s) {
   const closed = p.closed_positions || [];
   if (closed.length) {
     const totalNet = closed.reduce((a, x) => a + (x.net_pnl_rs || x.pnl_rs || 0), 0);
-    clBox.append(h("div", "mut",
-      "Closed trades today (" + closed.length + ")  ·  net " + sinr(totalNet) + " after costs:"));
+    const totalBreaches = closed.filter(x => parseFloat(x.risk_breach_rs || 0) > 0).length;
+    let closedHeader = "Closed trades today (" + closed.length + ")  ·  net " + sinr(totalNet) + " after costs";
+    if (totalBreaches > 0)
+      closedHeader += "  ·  ⚠ " + totalBreaches + " risk breach(es)";
+    clBox.append(h("div", totalBreaches > 0 ? "y" : "mut", closedHeader));
     const t = h("table"), hd = h("tr");
-    ["Exit", "Side", "Symbol · Contract", "Entry", "Exit Px", "Gross P&L", "Costs", "Net P&L", "Status"].forEach((x, i) =>
+    ["Exit", "Side", "Symbol · Contract", "Ask", "Fill", "Exit Px", "Max Risk", "Gross P&L", "Costs", "Net P&L", "Breach", "Exec Q", "Status"].forEach((x, i) =>
       hd.append(h("th", i >= 3 ? "n" : "", x)));
     t.append(hd);
     closed.forEach(pos => {
@@ -407,14 +525,25 @@ function renderPaper(s) {
       tr.append(h("td", "", pos.exit_time || "–"));
       tr.append(h("td", long ? "g" : "r", pos.side));
       tr.append(h("td", "", pos.symbol + "  " + pos.contract));
-      tr.append(h("td", "n", f(pos.entry_px)));
-      tr.append(h("td", "n", pos.exit_px !== null ? f(pos.exit_px) : "–"));
+      // Phase C: show ask vs fill separately
+      tr.append(h("td", "n mut", pos.entry_ask_recorded ? f(pos.entry_ask_recorded) : (pos.entry_px ? f(pos.entry_px) : "–")));
+      tr.append(h("td", "n", pos.entry_fill ? f(pos.entry_fill) : (pos.entry_px ? f(pos.entry_px) : "–")));
+      tr.append(h("td", "n", pos.exit_fill ? f(pos.exit_fill) : (pos.exit_px !== null ? f(pos.exit_px) : "–")));
+      // Phase D: max configured risk
+      tr.append(h("td", "n mut", pos.max_risk_rs ? "−" + inr(pos.max_risk_rs) : "–"));
       const gross = pos.pnl_rs || pos.gross_pnl_rs || 0;
       tr.append(h("td", "n " + cls(gross), sinr(gross)));
       const costs = pos.trade_costs_rs || 0;
       tr.append(h("td", "n y", costs > 0 ? "−" + f(costs) : "–"));
       const net = pos.net_pnl_rs !== undefined ? pos.net_pnl_rs : gross;
       tr.append(h("td", "n " + cls(net), sinr(net)));
+      // Phase D: risk breach
+      const breach = parseFloat(pos.risk_breach_rs || 0);
+      tr.append(h("td", "n " + (breach > 0 ? "r" : "mut"), breach > 0 ? "⚠ +" + inr(breach) : "–"));
+      // Phase C: execution quality
+      const eq = pos.execution_quality || "–";
+      const eqCls = eq === "LIVE_BOOK_VALID" ? "g" : eq.includes("STALE") || eq === "LTP_ONLY" ? "y" : "";
+      tr.append(h("td", "n " + eqCls, eq.replace("LIVE_BOOK_", "").replace("_", " ")));
       const st2 = h("td"); st2.append(h("span", "ptag " + pos.status, pos.status)); tr.append(st2);
       t.append(tr);
     });
