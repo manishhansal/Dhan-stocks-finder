@@ -1,0 +1,170 @@
+"""All tunable thresholds in one place. Values are heuristics, not validated for profit."""
+from dataclasses import dataclass
+from datetime import time
+
+
+@dataclass
+class Config:
+    # data
+    interval_min: int = 5
+    lookback_days: int = 6            # calendar days of history (warm-up + prior sessions for RVOL)
+    roll_days: int = 2                # use next-month future when nearest expiry is this close
+    api_interval_s: float = 0.25      # Dhan data API: 5 req/s limit
+    chain_interval_s: float = 3.2     # Dhan option chain: 1 unique req / 3 s
+
+    # session
+    session_open: time = time(9, 15)
+    prep_time: time = time(9, 0)      # unattended job starts here: master, universe, token + feed checks
+    first_signal_bars: int = 1        # scan from the first completed bar (09:20 on 5m)
+    early_bars: int = 6               # below this many bars today, stricter "early session" gates apply
+    early_extra_composite: float = 10.0
+    early_min_rvol: float = 1.5
+    last_entry: time = time(14, 45)
+
+    def first_scan_time(self) -> time:
+        """09:15 + first_signal_bars bars + 8 s for the candle to publish (09:20:08 by default)."""
+        total = self.session_open.hour * 3600 + self.session_open.minute * 60 + self.first_signal_bars * self.interval_min * 60 + 8
+        return time(total // 3600, total % 3600 // 60, total % 60)
+    max_stale_bars: int = 2           # last completed bar must be this fresh
+
+    # liquidity (rupees, over last 12 bars of the future)
+    min_turnover_12bars: float = 3.0e7
+    min_oi: int = 1
+
+    # indicator lengths
+    ema_fast: int = 9
+    ema_slow: int = 21
+    atr_len: int = 14
+    rsi_len: int = 7
+    roc_long: int = 6
+    roc_short: int = 3
+    er_len: int = 12
+    or_bars: int = 3                  # opening range = first 15 min on 5m
+
+    # ZLEMA trend (QuantEdge v0.3 — Zero-Lag EMA, half the lag of plain EMA)
+    zlema_len: int = 34               # Pine default: zLen = 34
+    zlema_slope_bars: int = 5         # bars for ZLEMA slope lookback
+
+    # Liquidity sweeps (QuantEdge v0.3 — stop-hunt + 20-bar structure breaks)
+    liq_len: int = 20                 # prior N-bar high/low for sweep/break detection
+    sweep_min_atr: float = 0.10       # minimum sweep depth in ATR units to count
+
+    # Regime detection (QuantEdge v0.3 — ATR compression/expansion + efficiency ratio)
+    er_len_regime: int = 20           # ER lookback for regime (Pine: erLen = 20)
+    atr_regime_len: int = 30          # ATR baseline (Pine: atrRegLen = 30)
+    compress_thr: float = 0.75        # ATR ratio below this = COMPRESSION (Pine: compressThr)
+    expand_thr: float = 1.25          # ATR ratio above this = EXPANSION  (Pine: expandThr)
+    trend_slope_thr: float = 0.20     # ZLEMA slope threshold for TREND regime (Pine: trendThresh)
+    er_regime_thr: float = 0.25       # ER threshold for TREND regime (Pine: erThresh)
+
+    # UT Bot ATR trailing stop (Super Confluence Engine)
+    ut_multiplier: float = 1.5        # ATR multiplier for the UT Bot trailing stop
+
+    # Engine alignment gate (QuantEdge v0.3 — minAlignedEngines = 4 of 7)
+    min_aligned: int = 4
+
+    # Gate feature flags (all True = all improvements active)
+    use_regime_filter: bool = True    # block COMPRESSION regime signals (ranging market)
+    use_ut_bot: bool = True           # price must be on the right side of UT Bot ATR stop
+    use_min_engines: bool = True      # min_aligned engines must agree with composite
+
+    # hard momentum gates
+    min_roc_atr: float = 0.8          # 6-bar move in ATR units
+    min_rvol_cum: float = 1.2         # cumulative volume vs same time on prior days
+    min_er: float = 0.35              # efficiency ratio (trend cleanliness)
+    max_vwap_dist_atr: float = 6.0    # skip exhausted/extended moves
+    min_oi_score: float = 10.0        # OI must support direction
+    min_composite: float = 55.0
+
+    # composite weights (sum to 1)
+    w_momentum: float = 0.25
+    w_oi: float = 0.20
+    w_structure: float = 0.15
+    w_volume: float = 0.15
+    w_trend: float = 0.13
+    w_vwap: float = 0.12
+
+    # output
+    top_n: int = 3
+    include_indices: bool = True      # NIFTY, BANKNIFTY, SENSEX in their own INDEX block
+    index_top: int = 3                # max index signals shown (they never take stock slots)
+    chain_candidates: int = 6         # per side, sent to option-chain stage
+    chain_max_adj: float = 10.0
+    atm_window: int = 5               # strikes each side of ATM
+
+    # market mood (index trend + breadth + OI bias + VIX)
+    nifty_id: str = "13"
+    banknifty_id: str = "25"
+    vix_id: str = "21"
+    mood_w_index: float = 0.40
+    mood_w_breadth: float = 0.25
+    mood_w_oi: float = 0.20
+    mood_w_vix: float = 0.15
+    mood_neutral_band: float = 25.0   # |mood| below this = NEUTRAL, no ranking change
+    mood_strong: float = 50.0         # |mood| at/above this = STRONG: counter-mood signals face extra gates
+    mood_bonus_max: float = 8.0       # rank points for aligned (+) / counter (-) signals at |mood| = 100
+    mood_counter_rs: float = 1.0      # counter-mood signal needs this much % move vs NIFTY in its direction
+    mood_counter_extra: float = 10.0  # ...and this much extra composite
+
+    # option contract selection / premium plan (buy CE for longs, buy PE for shorts)
+    opt_min_dte: int = 2              # skip expiry-week contracts (gamma/theta blow-up)
+    opt_target_delta: float = 0.55    # slightly ITM: less theta, tracks the underlying
+    opt_strike_window: int = 3        # strikes each side of ATM considered
+    opt_max_spread_pct: float = 3.0   # bid/ask spread, % of mid
+    opt_min_oi_lots: float = 10.0     # option OI >= this many lots
+    opt_min_vol_lots: float = 2.0     # option volume today >= this many lots
+    opt_early_vol_factor: float = 0.25  # volume requirement multiplier while early (< early_bars)
+    opt_max_loss_pct: float = 35.0    # premium stop never wider than this
+    opt_min_rr: float = 0.8           # T1 reward / premium risk, after spread and theta
+    opt_hold_hours: float = 1.5       # expected hold, used for theta drag on targets
+    opt_time_stop_bars: int = 24      # exit if T1 not reached in this many bars (24 x 5m = 2 hours)
+    opt_hard_exit: time = time(15, 15)
+
+    # Option VWAP + OI quality gates (Dhanvaan / Core Value Research)
+    # "Spot breakout + Option below VWAP = Buyer Trap"
+    # "Option reclaims VWAP + OI unwinding = True Short-Covering Blast"
+    opt_vwap_trap_thr: float = 0.02    # skip a CE/PE whose premium is >2% below its session VWAP
+    opt_wall_oi_guard: bool = True     # penalise when OI is RISING at the opposing wall (institutional selling)
+    live_opt_vwap_gate: bool = True    # live engine: flag/downgrade option that is below its own session VWAP
+
+    # live engine (market-quote polling; "highly active" signals)
+    live_poll_s: float = 5.0          # quote poll interval (Dhan quote API allows 1 call/s)
+    live_window_s: int = 180          # momentum / volume / OI measured over the last 3 minutes
+    live_min_vel_atr: float = 0.5     # 3-min move must be at least this many 5m ATRs
+    live_full_vel_atr: float = 1.2    # move that scores full "speed"
+    live_min_burst: float = 2.0       # 3-min volume vs normal for this time of day
+    live_full_burst: float = 5.0
+    live_max_ext_atr: float = 0.3     # must be pressing the day high (long) / low (short)
+    live_min_rvol: float = 1.0        # day volume so far vs normal
+    live_min_context: float = 30.0    # 5m composite must agree at least this much
+    live_min_activity: float = 60.0   # activity score floor ("highly active")
+    live_counter_min_activity: float = 80.0  # counter-mood signals in a STRONG mood need this
+    live_open_min_vel_atr: float = 0.8   # before the first 5m candle closes (no context yet)
+    live_open_min_burst: float = 2.5
+
+    # Index-specific live gate overrides (indices move more gradually than individual stocks)
+    index_live_max_ext_atr: float = 2.5   # index rarely within 0.3 ATR of day extreme (stock gate)
+    index_live_min_vel_atr: float = 0.25  # index 3-min move threshold (half of stock threshold)
+    index_live_min_burst: float = 1.3     # index volume burst (steadier than stocks)
+    index_live_min_context: float = 15.0  # 5m composite context (lower: indices oscillate)
+    index_live_min_rvol: float = 0.7      # day RVOL floor (index futures trade steadily)
+    live_max_trade_age_s: int = 120   # last trade must be this recent
+    live_min_window_turnover: float = 5.0e6   # Rs traded in the window
+    live_persist_polls: int = 2       # gates must pass on this many consecutive polls
+    live_drop_polls: int = 3          # drop a signal after this many failing polls
+    live_chain_per_cycle: int = 3     # option-chain calls per poll — 3 attaches options 3× faster on the opening rush
+    live_recent_min: int = 90         # keep ended signals in "recent" this long
+    live_notify_cooldown_min: int = 30
+
+    # trade plan (on the future). Backtest 2026-10 to 2026-12 (38 sessions): widening the stop 2x, targets at
+    # 1.5R / 3R and a 2-hour time stop improved net R in BOTH the in-sample and out-of-sample halves, for stocks
+    # and indices. The old 1R / 2R / 30-minute plan paid option costs on many small, time-stopped trades.
+    risk_scale: float = 2.0           # stop distance = swing-based risk x this
+    t1_r: float = 1.5                 # T1 at 1.5R (book half, stop to entry)
+    t2_r: float = 3.0                 # T2 at 3R
+    risk_per_trade: float = 5000.0    # Rs you are willing to lose per trade; lots are sized to this
+    charges_per_lot: float = 60.0     # Rs brokerage + taxes per lot, round trip (journal net R)
+    stock_signals: bool = True        # False = index signals only (the only part with positive backtest evidence)
+    stop_atr_buffer: float = 0.25
+    min_risk_atr: float = 0.8
+    max_risk_atr: float = 2.5
