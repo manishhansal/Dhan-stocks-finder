@@ -106,6 +106,34 @@ class Config:
     mood_counter_rs: float = 1.0      # counter-mood signal needs this much % move vs NIFTY in its direction
     mood_counter_extra: float = 10.0  # ...and this much extra composite
 
+    # feed health thresholds
+    feed_stale_warn_s: float = 20.0   # log a warning when no valid quote received for this long
+    feed_stale_block_s: float = 60.0  # block new signal entries if the feed has been silent this long
+
+    # WebSocket feed settings
+    ws_enabled: bool = True           # True = prefer WebSocket feed; False = REST quote polling only
+    ws_stale_s: float = 10.0         # fall back to REST if WebSocket feed is older than this (seconds)
+    ws_fallback_rest: bool = True     # fall back to REST quote when WS is disconnected/stale
+
+    # 15-minute timeframe context
+    use_15m_filter: bool = True       # require 15-minute trend to agree with the signal direction
+    m15_ema_fast: int = 8             # 15m EMA fast period (8 × 15m ≈ 2-hour view)
+    m15_ema_slow: int = 21            # 15m EMA slow period (21 × 15m ≈ 5-hour view)
+    m15_lookback_days: int = 3        # history needed for 15m warm-up
+
+    # paper trading risk management
+    paper_max_daily_loss_pct: float = 6.0  # halt new entries when daily realised loss > this % of starting capital
+                                           # Rs 1000 stop × 3 positions × 1.5 bad streaks = Rs 4,500 ≈ 6% of Rs 75k
+    paper_pending_timeout_s: float = 90.0  # max wait for option data before abandoning a pending entry
+
+    # paper trading transaction costs (Rs per lot round-trip, NSE/BSE equities 2025 schedule)
+    paper_brokerage_rs: float = 20.0        # flat per lot (zero-brokerage model; conservative upper bound)
+    paper_stt_sell_pct: float = 0.0625      # STT 0.0625% of sell-side turnover (options only)
+    paper_exc_charge_pct: float = 0.0503    # NSE exchange transaction charge on combined turnover (%)
+    paper_sebi_pct: float = 0.0001          # SEBI investor protection fund turnover fee (%)
+    paper_gst_pct: float = 18.0             # GST on (brokerage + exchange charge), applied separately
+    paper_stamp_duty_pct: float = 0.003     # Stamp duty on buy-side turnover only
+
     # option contract selection / premium plan (buy CE for longs, buy PE for shorts)
     opt_min_dte: int = 2              # skip expiry-week contracts (gamma/theta blow-up)
     opt_target_delta: float = 0.55    # slightly ITM: less theta, tracks the underlying
@@ -141,6 +169,19 @@ class Config:
     live_counter_min_activity: float = 80.0  # counter-mood signals in a STRONG mood need this
     live_open_min_vel_atr: float = 0.8   # before the first 5m candle closes (no context yet)
     live_open_min_burst: float = 2.5
+
+    # Index-specific candle engine gate overrides
+    # Indices (NIFTY, BANKNIFTY, SENSEX) are structurally different from stocks:
+    #   • Broader basket → smoother price action → lower composite scores
+    #   • Consolidate after moves → lower ER
+    #   • Smaller ROC in ATR units → lower roc_atr
+    #   • Fewer engines align simultaneously → lower min_aligned
+    # These values are set conservatively relative to the OOS +0.211R index backtest.
+    index_min_composite: float = 45.0   # vs 55.0 for stocks
+    index_min_er: float = 0.22          # vs 0.35 for stocks
+    index_min_roc_atr: float = 0.55     # vs 0.80 for stocks
+    index_min_aligned: int = 3          # vs 4 for stocks (3/7 engines sufficient)
+    index_min_oi_score: float = 5.0     # vs 10.0 (index OI changes are smoother)
 
     # Index-specific live gate overrides (indices move more gradually than individual stocks)
     index_live_max_ext_atr: float = 2.5   # index rarely within 0.3 ATR of day extreme (stock gate)
