@@ -1,0 +1,89 @@
+//@version=6
+indicator("QuantEdge v0.4 — Early Momentum", overlay=true, max_labels_count=150)
+// Intrabar early candidates are provisional and may change before bar close.
+// No option-chain OI data is embedded in Pine. See companion Dhan API service.
+
+// Inputs
+fastLen=input.int(8,"Fast EMA",minval=2)
+slowLen=input.int(21,"Slow EMA",minval=3)
+rocLen=input.int(3,"Short ROC",minval=1)
+atrLen=input.int(14,"ATR",minval=2)
+structLen=input.int(8,"Micro-structure window",minval=3)
+volLen=input.int(20,"Volume baseline",minval=2)
+threshold=input.float(40,"Early score threshold",step=1)
+confirmedThreshold=input.float(60,"Confirmed score threshold",step=1)
+showDashboard=input.bool(true,"Dashboard")
+showLevels=input.bool(true,"Show VWAP/EMAs")
+
+clamp(x,lo,hi)=>math.max(lo,math.min(hi,x))
+sdiv(a,b)=>na(b) or b==0?0.0:a/b
+
+// Faster price response and intrabar calculations
+emaFast=ta.ema(close,fastLen)
+emaSlow=ta.ema(close,slowLen)
+atr=ta.atr(atrLen)
+roc=100*sdiv(close-close[rocLen],close[rocLen])
+rocAccel=roc-roc[1]
+rsi=ta.rsi(close,7)-50
+vwap=ta.vwap(hlc3)
+
+// Micro levels exclude current candle
+microHigh=ta.highest(high[1],structLen)
+microLow=ta.lowest(low[1],structLen)
+rangeNow=math.max(high-low,syminfo.mintick)
+bodyPressure=clamp((close-open)/rangeNow,-1,1)
+volAvg=ta.sma(volume,volLen)
+rvol=not na(volAvg) and volAvg>0?volume/volAvg:0.0
+
+// Normalized fast engine scores
+fastTrend=clamp(30*sdiv(emaFast-emaSlow,atr)+20*(close>emaFast?1:close<emaFast?-1:0),-100,100)
+fastMomentum=clamp(4*roc+1.2*rsi+4*rocAccel,-100,100)
+fastStructure=close>microHigh?80:close<microLow?-80:close>emaFast?15:close<emaFast?-15:0
+fastVWAP=na(vwap)?0:clamp(25*(close>vwap?1:close<vwap?-1:0)+20*sdiv(close-vwap,atr),-100,100)
+fastVolume=clamp((rvol-1)*40*bodyPressure,-100,100)
+
+// Lightweight early composite; does not wait for completed higher timeframe candles.
+composite=clamp(0.28*fastTrend+0.30*fastMomentum+0.18*fastStructure+0.14*fastVWAP+0.10*fastVolume,-100,100)
+
+bullBias=composite>=threshold and close>emaFast and (close>vwap or na(vwap))
+bearBias=composite<=-threshold and close<emaFast and (close<vwap or na(vwap))
+// Intrabar micro-breaks and momentum acceleration can trigger provisional markers.
+bullEarly=bullBias and (high>microHigh or rocAccel>0 or fastMomentum>fastMomentum[1])
+bearEarly=bearBias and (low<microLow or rocAccel<0 or fastMomentum<fastMomentum[1])
+bullConfirm=barstate.isconfirmed and composite>=confirmedThreshold and close>microHigh and close>emaFast and (close>vwap or na(vwap)) and rvol>=1
+bearConfirm=barstate.isconfirmed and composite<=-confirmedThreshold and close<microLow and close<emaFast and (close<vwap or na(vwap)) and rvol>=1
+
+plot(showLevels?emaFast:na,"Fast EMA",color=color.aqua,linewidth=2)
+plot(showLevels?emaSlow:na,"Slow EMA",color=color.blue)
+plot(showLevels?vwap:na,"VWAP",color=color.orange,linewidth=2)
+plot(showLevels?microHigh:na,"Micro High",color=color.new(color.green,75),style=plot.style_linebr)
+plot(showLevels?microLow:na,"Micro Low",color=color.new(color.red,75),style=plot.style_linebr)
+
+plotshape(bullEarly and not bullConfirm,title="EARLY CE",text="EARLY CE",style=shape.labelup,location=location.belowbar,color=color.new(color.green,15),textcolor=color.white,size=size.tiny)
+plotshape(bearEarly and not bearConfirm,title="EARLY PE",text="EARLY PE",style=shape.labeldown,location=location.abovebar,color=color.new(color.red,15),textcolor=color.white,size=size.tiny)
+plotshape(bullConfirm,title="Confirmed CE",text="CE CONF",style=shape.labelup,location=location.belowbar,color=color.green,textcolor=color.white)
+plotshape(bearConfirm,title="Confirmed PE",text="PE CONF",style=shape.labeldown,location=location.abovebar,color=color.red,textcolor=color.white)
+
+var table dash=table.new(position.top_right,2,8,border_width=1)
+if barstate.islast and showDashboard
+    table.cell(dash,0,0,"QUANTEDGE v0.4",bgcolor=color.black,text_color=color.white)
+    table.cell(dash,1,0,"EARLY",bgcolor=color.black,text_color=color.white)
+    table.cell(dash,0,1,"Composite")
+    table.cell(dash,1,1,str.tostring(composite,"#.0"),bgcolor=composite>=threshold?color.new(color.green,25):composite<=-threshold?color.new(color.red,25):color.new(color.gray,50))
+    table.cell(dash,0,2,"Fast Trend")
+    table.cell(dash,1,2,str.tostring(fastTrend,"#.0"))
+    table.cell(dash,0,3,"Momentum")
+    table.cell(dash,1,3,str.tostring(fastMomentum,"#.0"))
+    table.cell(dash,0,4,"Structure")
+    table.cell(dash,1,4,str.tostring(fastStructure,"#.0"))
+    table.cell(dash,0,5,"VWAP")
+    table.cell(dash,1,5,str.tostring(fastVWAP,"#.0"))
+    table.cell(dash,0,6,"Rel Volume")
+    table.cell(dash,1,6,str.tostring(rvol,"#.00"))
+    table.cell(dash,0,7,"Live state")
+    table.cell(dash,1,7,bullEarly?"PROVISIONAL CE":bearEarly?"PROVISIONAL PE":"WAIT")
+
+alertcondition(bullEarly,"QuantEdge Provisional CE","QuantEdge provisional bullish candidate (intrabar; may change).")
+alertcondition(bearEarly,"QuantEdge Provisional PE","QuantEdge provisional bearish candidate (intrabar; may change).")
+alertcondition(bullConfirm,"QuantEdge Confirmed CE","QuantEdge bullish confirmation at candle close.")
+alertcondition(bearConfirm,"QuantEdge Confirmed PE","QuantEdge bearish confirmation at candle close.")
