@@ -1,0 +1,21 @@
+# Runtime output & cache
+.cache/
+out/
+logs/
+__pycache__/
+*.pyc
+*.pycache
+
+# Secrets
+.env
+
+# Test / tool caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# macOS
+.DS_Store
+
+# Archives in legacy
+*.zip
