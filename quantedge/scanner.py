@@ -534,14 +534,13 @@ def main(argv: list[str] | None = None) -> int:
                 # Session is over (weekend, or past last_entry).
                 if phase == ScannerPhase.SCANNING:
                     phase = ScannerPhase.END_OF_DAY
-                    # Wait for the last option candles (15:15 hard exit + one more 5m bar), then journal.
-                    end = now.replace(hour=15, minute=35, second=30, microsecond=0)
-                    if now < end:
-                        time.sleep((end - now).total_seconds())
-                    try:
-                        print(tracker.report(client, cfg, OUT_DIR, now.date()), flush=True)
-                    except DhanError as e:
-                        print(f"End-of-day report failed: {e}", file=sys.stderr)
+                    # For the live engine, the session-end report is intentionally omitted.
+                    # The paper journal (paper_trades.json + paper_journal.csv) is written
+                    # continuously throughout the session by the paper trader and is the
+                    # operational record.  Generating a separate end-of-day analysis report
+                    # would consume resources and produce a redundant file.
+                    print(f"{now:%Y-%m-%d %H:%M} IST: trading session ended. "
+                          f"Paper journal available in {OUT_DIR}/paper_journal.csv", flush=True)
                 else:
                     print(f"{now:%Y-%m-%d %H:%M} IST: not a trading weekday or session is over. Exiting.")
                 return 0
