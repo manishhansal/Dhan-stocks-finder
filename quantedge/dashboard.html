@@ -53,6 +53,8 @@
   .ptag.STOP_HIT   { background:#2a0a0a; color:var(--r); border:1px solid var(--r); }
   .ptag.MARKET_CLOSE { background:#1a1f27; color:var(--mut); border:1px solid var(--line); }
   .ptag.OPEN        { background:#0a1a2a; color:var(--b);  border:1px solid var(--b); }
+  .ptag.TRAIL_STOP  { background:#2a2a0a; color:var(--y);  border:1px solid var(--y); }
+  .ptag.TRAIL_WEAK_EXIT { background:#1a2a1a; color:var(--g); border:1px solid var(--g); }
 </style>
 </head>
 <body>
@@ -184,8 +186,20 @@ function render(s) {
   else if (age < (s.engine === "live" ? 3 : 20)) { fr.textContent = "delayed · " + Math.round(age) + " min ago"; fr.className = "pill warn"; }
   else { fr.textContent = "stale · " + Math.round(age) + " min ago (scanner idle or market closed)"; fr.className = "pill bad"; }
   $("scanned").textContent = (s.usable ?? "–") + "/" + (s.scanned ?? "–") + " stocks with context";
-  $("engine").textContent = s.engine === "live" ? "LIVE engine · quotes every 5 s" : "5-min candle engine";
-  $("engine").className = s.engine === "live" ? "pill ok" : "pill";
+  const fh = s.feed_health;
+  if (s.engine === "live" && fh) {
+    const ePill = $("engine");
+    if (!fh.healthy) {
+      ePill.textContent = "LIVE · " + fh.stale_count + " stale instruments";
+      ePill.className = "pill warn";
+    } else {
+      ePill.textContent = "LIVE engine · quotes every 5 s · feed healthy";
+      ePill.className = "pill ok";
+    }
+  } else {
+    $("engine").textContent = s.engine === "live" ? "LIVE engine · quotes every 5 s" : "5-min candle engine";
+    $("engine").className = s.engine === "live" ? "pill ok" : "pill";
+  }
   renderRecent(s); renderPaper(s);
 
   const m = s.mood;
@@ -288,22 +302,55 @@ function renderPaper(s) {
 
   // ── summary bar ────────────────────────────────────────────────────────────────
   const sum = $("papersummary"); sum.replaceChildren();
-
   const pbar = h("div", "pbar");
-  pbar.append(pStat("Capital", inr(p.current_capital), p.current_capital < p.starting_capital * 0.5 ? "r sm" : "sm"));
-  pbar.append(pStat("Deployed", inr(p.deployed_capital), "sm"));
-  const rPnlCls = p.total_pnl_rs > 0 ? "g" : p.total_pnl_rs < 0 ? "r" : "";
-  pbar.append(pStat("Realised P&L", sinr(p.total_pnl_rs), rPnlCls));
+
+  pbar.append(pStat("Starting Capital", inr(p.starting_capital), "sm"));
+  pbar.append(pStat("Available Capital", inr(p.current_capital),
+    p.current_capital < p.starting_capital * 0.8 ? "r sm" : "sm"));
+  if (p.deployed_capital > 0)
+    pbar.append(pStat("Deployed", inr(p.deployed_capital), "y sm"));
+
+  // Gross realised
+  const grossCls = p.total_pnl_rs > 0 ? "g" : p.total_pnl_rs < 0 ? "r" : "";
+  pbar.append(pStat("Gross Realised", sinr(p.total_pnl_rs), grossCls));
+
+  // Costs
+  if (p.total_costs_rs > 0)
+    pbar.append(pStat("Trans. Costs", "−" + inr(p.total_costs_rs), "y sm"));
+
+  // Net realised after costs
+  const netReal = p.net_realised_pnl_rs !== undefined ? p.net_realised_pnl_rs : p.total_pnl_rs;
+  const netCls = netReal > 0 ? "g" : netReal < 0 ? "r" : "";
+  pbar.append(pStat("Net Realised", sinr(netReal), netCls));
+
+  // Unrealised
   if (p.unrealised_pnl_rs !== 0)
     pbar.append(pStat("Unrealised", sinr(p.unrealised_pnl_rs), cls(p.unrealised_pnl_rs)));
-  const netCls = p.net_pnl_rs > 0 ? "g" : p.net_pnl_rs < 0 ? "r" : "";
-  pbar.append(pStat("Net P&L", sinr(p.net_pnl_rs), netCls));
-  pbar.append(pStat("Trades", p.total_trades + " (" + p.wins + "W / " + p.losses + "L)", "sm"));
-  if (p.total_trades > 0)
-    pbar.append(pStat("Win Rate", p.win_rate_pct + "%", p.win_rate_pct > 50 ? "g sm" : "y sm"));
-  if (p.pending_signals > 0)
-    pbar.append(pStat("Pending", p.pending_signals + " (awaiting option)", "y sm"));
+
   sum.append(pbar);
+
+  // ── performance metrics row ────────────────────────────────────────────────────
+  const pbar2 = h("div", "pbar");
+  pbar2.append(pStat("Trades", p.total_trades + " (" + p.wins + "W / " + p.losses + "L)", "sm"));
+  if (p.total_trades > 0) {
+    pbar2.append(pStat("Win Rate", p.win_rate_pct + "%", p.win_rate_pct > 50 ? "g sm" : "y sm"));
+    if (p.avg_win_rs !== undefined && p.avg_win_rs !== 0)
+      pbar2.append(pStat("Avg Win", sinr(p.avg_win_rs), "g sm"));
+    if (p.avg_loss_rs !== undefined && p.avg_loss_rs !== 0)
+      pbar2.append(pStat("Avg Loss", sinr(p.avg_loss_rs), "r sm"));
+    if (p.profit_factor !== null && p.profit_factor !== undefined)
+      pbar2.append(pStat("Profit Factor", f(p.profit_factor), p.profit_factor >= 1.5 ? "g sm" : p.profit_factor >= 1.0 ? "y sm" : "r sm"));
+    if (p.max_drawdown_rs > 0)
+      pbar2.append(pStat("Max Drawdown", "−" + inr(p.max_drawdown_rs), "r sm"));
+  }
+  if (p.pending_signals > 0)
+    pbar2.append(pStat("Pending", p.pending_signals + " (awaiting option)", "y sm"));
+  sum.append(pbar2);
+
+  // ── daily loss limit warning ───────────────────────────────────────────────────
+  if (p.daily_limit_active)
+    sum.append(h("div", "r", "⛔ DAILY LOSS LIMIT REACHED: new entries paused  ·  " +
+      sinr(p.daily_loss_rs) + " loss vs " + inr(p.daily_loss_limit_rs) + " limit"));
 
   const st = p.settings || {};
   sum.append(h("div", "pset",
@@ -312,8 +359,7 @@ function renderPaper(s) {
     "trail ₹"  + (st.trail_step_rs    || 300 ).toLocaleString("en-IN") + "/step  ·  " +
     "max " + (st.max_positions || 3) + " concurrent  ·  " +
     "min rank " + (st.min_rank || 55) + "  ·  min RVOL " + (st.min_rvol || 1.2) + "  ·  " +
-    "min entry ₹" + (st.min_entry_px || 3) + "/unit  ·  " +
-    "min stop " + (st.min_stop_pct || 5) + "% of premium  ·  no buyer-trap"));
+    "max daily loss " + (st.max_daily_loss_pct || 5) + "% of capital  ·  no buyer-trap"));
 
   // ── open positions ──────────────────────────────────────────────────────────────
   const opBox = $("paperopen"); opBox.replaceChildren();
@@ -321,7 +367,7 @@ function renderPaper(s) {
   if (opens.length) {
     opBox.append(h("div", "mut", "Open positions (" + opens.length + "):"));
     const t = h("table"), hd = h("tr");
-    ["Time", "Side", "Symbol · Contract", "Entry", "LTP", "Target (+Rs 2k)", "Stop (−Rs 500)", "Unrealised", "Rank", "Quality"].forEach((x, i) =>
+    ["Time", "Side", "Symbol · Contract", "Entry", "LTP", "Target", "Stop / Trail", "Unrealised", "Phase", "Rank"].forEach((x, i) =>
       hd.append(h("th", i >= 3 ? "n" : "", x)));
     t.append(hd);
     opens.forEach(pos => {
@@ -332,11 +378,14 @@ function renderPaper(s) {
       tr.append(h("td", "n", f(pos.entry_px)));
       tr.append(h("td", "n", pos.ltp !== null ? f(pos.ltp) : "–"));
       tr.append(h("td", "n ptarget", f(pos.profit_target_px)));
-      tr.append(h("td", "n pstop", f(pos.stop_px)));
+      // Show trailing stop if active, otherwise initial stop
+      const isTrailing = pos.phase === "TRAILING";
+      const stopVal = isTrailing ? f(pos.trail_stop_px) + " 🔒" : f(pos.stop_px);
+      tr.append(h("td", "n pstop", stopVal + (isTrailing ? " ₹" + Math.round(pos.locked_pnl_rs || 0).toLocaleString("en-IN") + " locked" : "")));
       const up = pos.unrealised_pnl_rs;
       tr.append(h("td", "n " + cls(up), sinr(up)));
+      tr.append(h("td", "", isTrailing ? "🔒 TRAILING" : "ACTIVE"));
       tr.append(h("td", "n", f(pos.rank, 1)));
-      tr.append(h("td", "", pos.quality || "–"));
       t.append(tr);
     });
     opBox.append(t);
@@ -346,11 +395,11 @@ function renderPaper(s) {
   const clBox = $("paperclosed"); clBox.replaceChildren();
   const closed = p.closed_positions || [];
   if (closed.length) {
-    let totalPnl = closed.reduce((a, x) => a + (x.pnl_rs || 0), 0);
+    const totalNet = closed.reduce((a, x) => a + (x.net_pnl_rs || x.pnl_rs || 0), 0);
     clBox.append(h("div", "mut",
-      "Closed trades today (" + closed.length + ")  ·  total " + sinr(totalPnl) + ":"));
+      "Closed trades today (" + closed.length + ")  ·  net " + sinr(totalNet) + " after costs:"));
     const t = h("table"), hd = h("tr");
-    ["Exit", "Side", "Symbol · Contract", "Entry", "Exit Px", "P&L", "Status"].forEach((x, i) =>
+    ["Exit", "Side", "Symbol · Contract", "Entry", "Exit Px", "Gross P&L", "Costs", "Net P&L", "Status"].forEach((x, i) =>
       hd.append(h("th", i >= 3 ? "n" : "", x)));
     t.append(hd);
     closed.forEach(pos => {
@@ -360,8 +409,12 @@ function renderPaper(s) {
       tr.append(h("td", "", pos.symbol + "  " + pos.contract));
       tr.append(h("td", "n", f(pos.entry_px)));
       tr.append(h("td", "n", pos.exit_px !== null ? f(pos.exit_px) : "–"));
-      const pnl = pos.pnl_rs || 0;
-      tr.append(h("td", "n " + cls(pnl), sinr(pnl)));
+      const gross = pos.pnl_rs || pos.gross_pnl_rs || 0;
+      tr.append(h("td", "n " + cls(gross), sinr(gross)));
+      const costs = pos.trade_costs_rs || 0;
+      tr.append(h("td", "n y", costs > 0 ? "−" + f(costs) : "–"));
+      const net = pos.net_pnl_rs !== undefined ? pos.net_pnl_rs : gross;
+      tr.append(h("td", "n " + cls(net), sinr(net)));
       const st2 = h("td"); st2.append(h("span", "ptag " + pos.status, pos.status)); tr.append(st2);
       t.append(tr);
     });
