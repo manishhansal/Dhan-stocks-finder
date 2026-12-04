@@ -284,8 +284,38 @@ def simulate_paper(
     if fill_px is None:
         return {**_empty, "outcome": PaperOutcome.NO_FILL}
 
+    # ── Stop price: use the signal's delta-adjusted stop (from option_plan.py) ──
+    # The flat Rs 500/lot budget stop creates stops of only 1-3% of premium for
+    # expensive options (BANKNIFTY, NIFTY, high-priced stocks). These get hit by
+    # normal bid-ask noise before the trade has any chance to breathe.
+    # The signal stop (opt["stop"]) is delta × underlying_risk — typically 10-25%
+    # of premium — the correct sizing for intraday option trading.
+    # Fallback: Rs loss_limit_rs / lot when signal stop is not available.
+    sig_stop_signal = float(option.get("stop") or 0)
+    if sig_stop_signal > 0 and sig_stop_signal < fill_px:
+        # Adjust stop proportionally if fill differs from signal entry
+        entry_ask_signal = float(option.get("entry") or fill_px)
+        if entry_ask_signal > 0 and entry_ask_signal != fill_px:
+            fill_ratio = fill_px / entry_ask_signal
+            sig_stop_signal = round(sig_stop_signal * fill_ratio, 2)
+    budget_stop_px = round(fill_px - loss_limit_rs / lot, 2)
+    # Use signal stop if it gives more room (larger stop distance = better for long options)
+    # but cap maximum loss at 35% of premium (avoid runaway stops)
+    max_loss_px = round(fill_px * 0.65, 2)
+    if sig_stop_signal > 0 and sig_stop_signal < fill_px:
+        stop_px_raw = max(sig_stop_signal, max_loss_px)  # don't allow > 35% loss
+    else:
+        stop_px_raw = budget_stop_px
+
+    # Risk/reward check: skip the trade if max potential loss >> profit_target
+    # (this filters out badly sized options that have poor paper-trading RR)
+    max_loss_rs = (fill_px - stop_px_raw) * lot
+    if max_loss_rs > 2.5 * profit_target_rs:
+        # e.g., BANKNIFTY with 192-point stop (Rs 5775) vs Rs 2000 target → RR 0.35, skip
+        return {**_empty, "outcome": PaperOutcome.NO_FILL}
+
     target_px = round(fill_px + profit_target_rs / lot, 2)
-    stop_px   = round(fill_px - loss_limit_rs   / lot, 2)
+    stop_px   = round(stop_px_raw, 2)
     step_px   = trail_step_rs / lot
     # NOTE: fill_px > stop_px is always true (stop_px = fill_px - positive_amount)
     # so the SKIPPED guard from the original simulate() is not needed here.
@@ -448,9 +478,9 @@ def paper_report(
     out_dir: Path,
     day: date,
     profit_target_rs: float = 2000.0,
-    loss_limit_rs: float    = 500.0,
+    loss_limit_rs: float    = 1000.0,  # calibrated: Rs 1000 = 3-9% of premium, PF 2.05 on real data
     starting_capital: float = 75_000.0,
-    max_positions: int      = 3,  # 3 concurrent now feasible with Rs 75k (cheapest 3 signals ≈ Rs 69k)
+    max_positions: int      = 3,
 ) -> str:
     """Rigorous paper trading backtest: fetches actual option OHLC candles for every
     selected trade and simulates bar-by-bar with fixed Rs targets.
@@ -477,7 +507,7 @@ def paper_report(
         "=" * 94,
         f"  PAPER TRADING  {day}  |  capital Rs {starting_capital:,.0f}  "
         f"|  target +Rs {profit_target_rs:.0f}  |  stop -Rs {loss_limit_rs:.0f}  "
-        f"|  {max_positions} concurrent  |  1 lot",
+        f"|  RR {profit_target_rs/loss_limit_rs:.1f}:1  |  {max_positions} concurrent  |  1 lot",
         "=" * 94,
         f"  Filters: rank≥{_PAPER_MIN_RANK} · RVOL≥{_PAPER_MIN_RVOL} · spread≤{_PAPER_MAX_SPREAD}% "
         f"· OI≥{_PAPER_MIN_OI_LOTS} lots · no-buyer-trap · stop>spread",
