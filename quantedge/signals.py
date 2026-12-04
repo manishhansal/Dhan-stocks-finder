@@ -379,7 +379,7 @@ def analyze(stock: FnoStock, df: pd.DataFrame, cfg: Config, now: pd.Timestamp) -
     }
 
     for side, s in (("LONG", 1.0), ("SHORT", -1.0)):
-        f = gate_fails(cand.feats, side, cfg, str(oi_state))
+        f = gate_fails(cand.feats, side, cfg, str(oi_state), is_index=stock.is_index)
         (cand.fails_long if s > 0 else cand.fails_short).extend(f)
         lows, highs = t.low.iloc[-6:].min(), t.high.iloc[-6:].max()
         swing = float(lows if s > 0 else highs)
@@ -393,24 +393,43 @@ def analyze(stock: FnoStock, df: pd.DataFrame, cfg: Config, now: pd.Timestamp) -
     return cand
 
 
-def gate_fails(g: dict, side: str, cfg: Config, oi_state: str = "") -> list[str]:
+def gate_fails(g: dict, side: str, cfg: Config, oi_state: str = "",
+               is_index: bool = False) -> list[str]:
     """Hard "highly profitable, highly active" gates.
 
     Shared by analyze() and the backtester so both use identical rules.
     Five layers, in order of importance:
-      1. Core momentum gates (unchanged)
-      2. Regime filter (QuantEdge v0.3) — blocks COMPRESSION
+      1. Core momentum gates (stock vs index thresholds)
+      2. Regime filter (QuantEdge v0.3) — blocks COMPRESSION (relaxed for indices)
       3. Engine alignment (QuantEdge v0.3 minAlignedEngines)
       4. UT Bot state (Super Confluence) — right side of ATR trailing stop
       5. ZLEMA trend alignment (replaces EMA9/21)
+
+    is_index: when True, uses index-specific relaxed thresholds — indices are
+    structurally smoother / lower composite than individual stocks.
+    See Config.index_min_composite, index_min_er, index_min_roc_atr, etc.
     """
     s = 1.0 if side == "LONG" else -1.0
     early = bool(g["early"])
     composite, vwap_dist, roc6, er = g["composite"], g["vwap_dist"], g["roc6"], g["er"]
     f: list[str] = []
 
-    # ---- core gates (unchanged) ----
-    min_comp = cfg.min_composite + (cfg.early_extra_composite if early else 0.0)
+    # ---- Select thresholds: index vs stock ----
+    if is_index:
+        min_composite_base = cfg.index_min_composite
+        min_er_thr         = cfg.index_min_er
+        min_roc            = cfg.index_min_roc_atr
+        min_oi_sc          = cfg.index_min_oi_score
+        min_aligned_req    = cfg.index_min_aligned
+    else:
+        min_composite_base = cfg.min_composite
+        min_er_thr         = cfg.min_er
+        min_roc            = cfg.min_roc_atr
+        min_oi_sc          = cfg.min_oi_score
+        min_aligned_req    = cfg.min_aligned
+
+    # ---- core gates ----
+    min_comp = min_composite_base + (cfg.early_extra_composite if early else 0.0)
     min_rvol = max(cfg.min_rvol_cum, cfg.early_min_rvol) if early else cfg.min_rvol_cum
     if s * composite < min_comp:
         f.append(f"composite {composite:+.0f}" + (" (early: stricter)" if early else ""))
@@ -422,36 +441,37 @@ def gate_fails(g: dict, side: str, cfg: Config, oi_state: str = "") -> list[str]
         if s * g["px_day"] <= 0:
             f.append("against the opening gap / prior close")
     else:
-        # ZLEMA alignment replaces EMA9/21 (less lag, more precise entry)
-        # Falls back to ema_diff when zlema_slope is not in cached feats (backward compat)
         zlema_v = g.get("zlema_slope", g.get("ema_diff", 0.0))
         if s * zlema_v <= 0:
             f.append("ZLEMA trend not aligned")
-    if s * roc6 < cfg.min_roc_atr:
+    if s * roc6 < min_roc:
         f.append(f"6-bar move {roc6:+.2f} ATR")
     if g["rvol"] < min_rvol:
         f.append(f"RVOL {g['rvol']:.2f}")
-    if g["n"] >= 3 and er < cfg.min_er:
+    if g["n"] >= 3 and er < min_er_thr:
         f.append(f"choppy ER {er:.2f}")
-    if s * g["oi_score"] < cfg.min_oi_score:
-        f.append(f"OI score {s * g['oi_score']:+.0f} < {cfg.min_oi_score:.0f} ({oi_state}, weak vs its own history)")
+    if s * g["oi_score"] < min_oi_sc:
+        f.append(f"OI score {s * g['oi_score']:+.0f} < {min_oi_sc:.0f} ({oi_state}, weak vs its own history)")
     if g["turnover"] < g["min_turnover"]:
         f.append("illiquid")
 
     # ---- NEW GATE 1: Regime filter — block COMPRESSION (QuantEdge v0.3) ----
-    # Compression = ranging market; most time-stopped signals occur here.
     if cfg.use_regime_filter and g.get("regime") == RegimeState.COMPRESSION:
-        f.append(f"COMPRESSION regime (ATR ratio {g.get('atr_ratio', 0):.2f} < {cfg.compress_thr}): skip ranging signal")
+        if not is_index:
+            f.append(f"COMPRESSION regime (ATR ratio {g.get('atr_ratio', 0):.2f} < {cfg.compress_thr}): skip ranging signal")
+        else:
+            # Indices: allow COMPRESSION only when composite is comfortably above threshold
+            # (a moderate trending day can pass even as ATR contracts slightly post-surge)
+            if s * composite < min_composite_base + 10.0:
+                f.append(f"COMPRESSION regime: index composite {composite:+.0f} not strong enough to continue")
 
-    # ---- NEW GATE 2: Minimum engine alignment (QuantEdge v0.3 minAlignedEngines = 4) ----
+    # ---- NEW GATE 2: Minimum engine alignment ----
     if cfg.use_min_engines:
-        aligned = int(g.get("aligned_count", 7))  # 7 = safe default for old cached feats
-        if aligned < cfg.min_aligned:
-            f.append(f"only {aligned}/7 engines aligned (need {cfg.min_aligned} for high-quality signal)")
+        aligned = int(g.get("aligned_count", 7))
+        if aligned < min_aligned_req:
+            f.append(f"only {aligned}/7 engines aligned (need {min_aligned_req} for high-quality signal)")
 
-    # ---- NEW GATE 3: UT Bot ATR trailing stop (Super Confluence Engine) ----
-    # Price must be on the right side of the ATR trailing stop.
-    # Default True when the key is absent (backward compat with old cached feats).
+    # ---- NEW GATE 3: UT Bot ATR trailing stop ----
     if cfg.use_ut_bot and not early:
         if s > 0 and not bool(g.get("ut_long", True)):
             f.append("UT Bot: price below ATR trailing stop (not in bull state)")
