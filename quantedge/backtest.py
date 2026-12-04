@@ -1,0 +1,416 @@
+"""Walk-forward backtest of the 5-minute candle engine on Dhan history.
+
+    python -m quantedge.backtest --download        # fetch ~60 days of 5m futures + index candles (about 2 min)
+    python -m quantedge.backtest                    # replay features (cached) and compare rule variants
+
+How it works
+1. Every instrument's own production scoring (signals.analyze) is replayed at every 5-minute scan time of every
+   session, using only data available at that moment. The raw gate inputs are cached, so rule variants are applied
+   afterwards with the same gate function production uses (signals.gate_fails).
+2. Mood is recomputed from the replayed candidates and indices (smoothed 0.5/0.3/0.2 as in production).
+3. Each pick is filled at the OPEN of the next bar (not at the signal close), with the plan's stop and targets,
+   and exited by the variant's exit rule. Results are in R on the underlying future.
+4. Option costs are not in the price data, so a flat cost per trade (default 0.15R: spread at exit, brokerage,
+   taxes, theta) is deducted. The option plan is built so that 1R on the underlying is about 1R on the premium.
+5. Sessions are split chronologically: variants are compared on the first 60% (in-sample) and judged on the
+   last 40% (out-of-sample). Only out-of-sample results should be trusted.
+
+Limits: the December contract was the next-month future before ~25 Nov 2026, so its volume and OI were thinner
+than the near-month contract the live scanner uses. The live (quote) engine cannot be replayed from candles.
+"""
+from __future__ import annotations
+
+import argparse
+import math
+import os
+import pickle
+import sys
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass, field, replace
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pandas as pd
+
+from .config import Config
+from .dhan_client import IST
+from .frames import merge_proxy
+from .mood import apply_mood, compute_mood
+from .signals import analyze, gate_fails
+from .universe import FnoStock, build_universe
+
+ROOT = Path(__file__).resolve().parent.parent
+CACHE = ROOT / ".cache" / "bt"
+
+
+# ------------------------------------------------------------------------------------------------- data
+def download(days: int = 60) -> Path:
+    from .scanner import ENV_PATH, _load_dotenv
+    from .dhan_client import DhanClient
+    _load_dotenv(ENV_PATH)
+    cfg = Config()
+    client = DhanClient(os.environ["DHAN_CLIENT_ID"], os.environ["DHAN_ACCESS_TOKEN"], cfg.api_interval_s)
+    today = date.today()
+    uni = build_universe(today, cfg.roll_days)
+    s = (datetime.now() - timedelta(days=days)).replace(hour=9, minute=15, second=0, microsecond=0)
+    e = datetime.now()
+    frames: dict[str, pd.DataFrame] = {}
+    for i, st in enumerate(uni, 1):
+        try:
+            if st.spot_id:
+                spot = client.intraday(st.spot_id, "IDX_I", "INDEX", 5, s, e, oi=False)
+                frames[st.symbol] = merge_proxy(spot, frames.get(st.proxy_symbol or ""))
+            else:
+                frames[st.symbol] = client.intraday(st.fut_security_id, st.fut_segment, st.fut_instrument, 5, s, e, oi=True)
+        except Exception as ex:                                   # noqa: BLE001 - keep downloading the rest
+            print(f"  ! {st.symbol}: {ex}", file=sys.stderr)
+        if i % 50 == 0:
+            print(f"  downloaded {i}/{len(uni)}", file=sys.stderr)
+    idx = {k: client.intraday(sid, "IDX_I", "INDEX", 5, s, e, oi=False)
+           for k, sid in (("n", cfg.nifty_id), ("b", cfg.banknifty_id), ("v", cfg.vix_id))}
+    CACHE.mkdir(parents=True, exist_ok=True)
+    path = CACHE / f"data_{today:%Y%m%d}.pkl"
+    with path.open("wb") as fh:
+        pickle.dump({"universe": uni, "frames": frames, "idx": idx, "downloaded": datetime.now()}, fh)
+    print(f"saved {path} ({len(frames)} instruments)")
+    return path
+
+
+def latest_data() -> dict:
+    files = sorted(CACHE.glob("data_*.pkl"))
+    if not files:
+        raise SystemExit("No backtest data. Run: python -m quantedge.backtest --download")
+    with files[-1].open("rb") as fh:
+        return pickle.load(fh)
+
+
+def sessions(frames: dict[str, pd.DataFrame]) -> list[date]:
+    ref = frames.get("NIFTY")
+    if ref is None or ref.empty:
+        ref = max(frames.values(), key=len)
+    mins = ref.index.hour * 60 + ref.index.minute
+    return sorted(set(ref.index[(mins >= 555) & (mins <= 925)].date))
+
+
+def scan_times(d: date, cfg: Config) -> list[pd.Timestamp]:
+    first = pd.Timestamp(d.isoformat(), tz=IST) + pd.Timedelta(hours=9, minutes=20, seconds=8)
+    last = pd.Timestamp(d.isoformat(), tz=IST) + pd.Timedelta(hours=cfg.last_entry.hour, minutes=cfg.last_entry.minute)
+    return list(pd.date_range(first, last, freq=f"{cfg.interval_min}min"))
+
+
+# ------------------------------------------------------------------------------------------------- features
+def _extract_one(args) -> list[dict]:
+    st, df, days, cfg = args
+    cfg = replace(cfg, risk_scale=1.0, t1_r=1.0, t2_r=2.0)      # base plan; variants scale stop and targets
+    out: list[dict] = []
+    if df is None or df.empty:
+        return out
+    dates = df.index.date
+    for d in days:
+        lo = d - timedelta(days=cfg.lookback_days)          # identical window to the live scanner's request
+        w = df[(dates >= lo) & (dates <= d)]
+        if w.empty or not (w.index.date == d).any():
+            continue
+        for t in scan_times(d, cfg):
+            c = analyze(st, w, cfg, t)
+            if c is None:
+                continue
+            out.append({"day": d, "t": t, "sym": st.symbol, "index": st.is_index, "feats": dict(c.feats),
+                        "oi_state": str(c.oi_state), "price_day_pct": c.price_day_pct, "vwap_dist_atr": c.vwap_dist_atr,
+                        "composite": c.composite, "atr": c.atr, "close": c.close,
+                        "plan": {k: dict(v) for k, v in c.plan.items()}})
+    return out
+
+
+def extract(data: dict, cfg: Config, workers: int | None = None) -> pd.DataFrame:
+    frames, uni = data["frames"], data["universe"]
+    sess = sessions(frames)
+    days = sess[3:]                                          # need previous sessions for RVOL / OI baselines
+    key = f"feat_{sess[0]:%Y%m%d}_{sess[-1]:%Y%m%d}_{len(uni)}.pkl"
+    path = CACHE / key
+    if path.exists():
+        return pd.read_pickle(path)
+    jobs = [(st, frames.get(st.symbol), days, cfg) for st in uni]
+    rows: list[dict] = []
+    with ProcessPoolExecutor(max_workers=workers or max(1, (os.cpu_count() or 2) - 1)) as ex:
+        for i, part in enumerate(ex.map(_extract_one, jobs, chunksize=4), 1):
+            rows.extend(part)
+            if i % 40 == 0:
+                print(f"  features {i}/{len(jobs)} instruments", file=sys.stderr)
+    feat = pd.DataFrame(rows)
+    feat.to_pickle(path)
+    return feat
+
+
+# ------------------------------------------------------------------------------------------------- variants
+@dataclass(frozen=True)
+class Variant:
+    name: str
+    cfg_over: dict = field(default_factory=dict)        # Config overrides for the gates
+    time_stop: int = 6                                   # bars without T1 before exiting (0 = none)
+    t1_r: float = 1.0
+    t2_r: float = 2.0
+    trail: bool = False                                  # after T1, trail the stop under/over the last 2 bars
+    be_after_t1: bool = True
+    no_before: str | None = None                         # "HH:MM": no entries before this time
+    no_after: str | None = None                          # "HH:MM": no entries after this time
+    one_per_day: bool = False                            # one trade per stock and side per day
+    mood_align: bool = False                             # skip counter-mood picks when |mood| >= neutral band
+    use_mood: bool = True
+    oi_states: tuple | None = None                       # allowed OI states (None = all)
+    risk_scale: float = 1.0                              # widen the stop (and R unit) by this factor
+    pullback_atr: float = 0.0                            # >0: limit entry this many ATR back from the signal close
+    pullback_bars: int = 6                               # ...valid for this many bars, else no trade
+    max_score: float | None = None                       # skip over-extended signals (exhaustion)
+    blocks: tuple = ("STOCK", "INDEX")
+
+
+def _mood_series(feat: pd.DataFrame, idx: dict, cfg: Config) -> dict:
+    """Raw mood per scan time from the replayed stock candidates, then smoothed 0.5/0.3/0.2 like production."""
+    raw = {}
+    for (d, t), g in feat[~feat["index"]].groupby(["day", "t"]):
+        cands = [SimpleNamespace(price_day_pct=r.price_day_pct, vwap_dist_atr=r.vwap_dist_atr, oi_state=r.oi_state)
+                 for r in g.itertuples()]
+        raw[t] = compute_mood(idx.get("n"), idx.get("b"), idx.get("v"), cands, cfg, t)
+    bar = pd.Timedelta(minutes=cfg.interval_min)
+    out = {}
+    for t, m in raw.items():
+        parts = [(m, 0.5)] + [(raw[t - k * bar], w) for k, w in ((1, 0.3), (2, 0.2)) if (t - k * bar) in raw]
+        score = sum(x.score * w for x, w in parts) / sum(w for _, w in parts)
+        out[t] = SimpleNamespace(score=score, label=m.label, nifty_pct=m.nifty_pct)
+        from .mood import _label
+        out[t].label = _label(score, cfg)
+    return out
+
+
+def _simulate(side: str, fill: float, plan: dict, bars: pd.DataFrame, v: Variant) -> tuple[str, float, int]:
+    s = 1.0 if side == "LONG" else -1.0
+    unit = plan["risk"] * v.risk_scale
+    stop0 = plan["entry"] - s * unit
+    risk = s * (fill - stop0)
+    if risk <= 0:
+        return "SKIP", 0.0, 0                               # opened through the stop: no trade
+    t1 = fill + s * v.t1_r * unit
+    t2 = fill + s * v.t2_r * unit
+    stop, half, booked = stop0, False, 0.0
+    for n, b in enumerate(bars.itertuples()):
+        hi, lo, cl, op = b.high, b.low, b.close, b.open
+        adverse = lo if s > 0 else hi
+        if s * (adverse - stop) <= 0:                       # stop first (conservative)
+            px = min(stop, op) if s > 0 else max(stop, op)
+            pnl = booked + (0.5 if half else 1.0) * s * (px - fill)
+            return ("T1+STOP" if half else "STOP"), pnl / risk, n + 1
+        fav = hi if s > 0 else lo
+        if not half and s * (fav - t1) >= 0:
+            half, booked = True, 0.5 * s * (t1 - fill)
+            if v.be_after_t1:
+                stop = fill
+        if half and s * (fav - t2) >= 0:
+            return "T2", (booked + 0.5 * s * (t2 - fill)) / risk, n + 1
+        if half and v.trail and n >= 1:
+            prev2 = bars.iloc[max(0, n - 1): n + 1]
+            trail = prev2.low.min() if s > 0 else prev2.high.max()
+            stop = max(stop, trail) if s > 0 else min(stop, trail)
+        if not half and v.time_stop and n + 1 >= v.time_stop:
+            return "TIME", s * (cl - fill) / risk, n + 1
+    if bars.empty:
+        return "NO DATA", 0.0, 0
+    cl = bars.close.iloc[-1]
+    pnl = booked + (0.5 if half else 1.0) * s * (cl - fill)
+    return ("T1+EOD" if half else "EOD"), pnl / risk, len(bars)
+
+
+# Option cost model, in underlying-price terms (fraction of the underlying price):
+#   fixed = bid/ask spread paid on entry and exit + brokerage and taxes, converted through delta ~0.55
+#   theta = time decay per hour held, converted through delta
+# Stock options: monthly ATM premium ~2.8% of spot, round-trip spread+charges ~1.3% of premium.
+# Index options: tighter spreads (NIFTY ATM ~0.2%), weekly expiries (faster theta).
+COST = {"STOCK": {"fixed": 0.00066, "theta_hr": 0.00020}, "INDEX": {"fixed": 0.00030, "theta_hr": 0.00025}}
+
+
+def trade_cost_r(block: str, price: float, risk_points: float, bars_held: int, interval_min: int = 5,
+                 scale: float = 1.0) -> float:
+    c = COST[block]
+    hours = bars_held * interval_min / 60
+    return scale * (c["fixed"] + c["theta_hr"] * hours) * price / risk_points if risk_points > 0 else 0.0
+
+
+def run_variant(feat: pd.DataFrame, data: dict, moods: dict, base: Config, v: Variant, top_n: int = 3) -> pd.DataFrame:
+    cfg = replace(base, **v.cfg_over)
+    frames = data["frames"]
+    cut = {}
+    trades = []
+    for d, gd in feat.groupby("day", sort=True):
+        open_until: dict[tuple, pd.Timestamp] = {}
+        taken: set = set()
+        for t, g in gd.groupby("t", sort=True):
+            hhmm = t.strftime("%H:%M")
+            if (v.no_before and hhmm < v.no_before) or (v.no_after and hhmm > v.no_after):
+                continue
+            m = moods.get(t) if v.use_mood else None
+            rows = []
+            for r in g.itertuples():
+                for side in ("LONG", "SHORT"):
+                    if gate_fails(r.feats, side, cfg, r.oi_state):
+                        continue
+                    c = SimpleNamespace(composite=r.composite, price_day_pct=r.price_day_pct, fails_long=[], fails_short=[],
+                                        mood_adj=0.0, rel_strength=0.0, final_score=abs(r.composite))
+                    if m is not None:
+                        apply_mood([c], m, cfg)
+                        if (c.fails_long if side == "LONG" else c.fails_short):
+                            continue
+                        if v.mood_align and abs(m.score) >= cfg.mood_neutral_band and (m.score > 0) != (side == "LONG"):
+                            continue
+                    if v.oi_states and r.oi_state not in v.oi_states:
+                        continue
+                    if v.max_score is not None and c.final_score > v.max_score:
+                        continue
+                    rows.append((c.final_score, side, r))
+            for side in ("LONG", "SHORT"):
+                for blk in v.blocks:
+                    pool = sorted((x for x in rows if x[1] == side and r_is(x[2], blk)), key=lambda x: x[0], reverse=True)
+                    for score, _, r in pool[: (top_n if blk == "STOCK" else 1)]:
+                        key = (side, r.sym)
+                        if key in taken and v.one_per_day:
+                            continue
+                        if key in open_until and open_until[key] > t:
+                            continue
+                        df = frames[r.sym]
+                        if r.sym not in cut:
+                            cut[r.sym] = df
+                        day_bars = df[(df.index.date == d)]
+                        bars = day_bars[(day_bars.index >= t - pd.Timedelta(seconds=8))
+                                        & (day_bars.index < pd.Timestamp(d.isoformat(), tz=IST)
+                                           + pd.Timedelta(hours=base.opt_hard_exit.hour, minutes=base.opt_hard_exit.minute))]
+                        if bars.empty:
+                            continue
+                        s_ = 1.0 if side == "LONG" else -1.0
+                        if v.pullback_atr > 0:
+                            limit = r.plan[side]["entry"] - s_ * v.pullback_atr * r.atr
+                            hit = None
+                            for k in range(min(v.pullback_bars, len(bars))):
+                                b = bars.iloc[k]
+                                if s_ * ((b.low if s_ > 0 else b.high) - limit) <= 0:
+                                    hit = k
+                                    break
+                            if hit is None:
+                                continue
+                            fill = min(limit, float(bars.open.iloc[hit])) if s_ > 0 else max(limit, float(bars.open.iloc[hit]))
+                            bars = bars.iloc[hit:]
+                        else:
+                            fill = float(bars.open.iloc[0])
+                        outcome, rr, held = _simulate(side, fill, r.plan[side], bars, v)
+                        if outcome == "SKIP":
+                            continue
+                        risk_pts = s_ * (fill - (r.plan[side]["entry"] - s_ * r.plan[side]["risk"] * v.risk_scale))
+                        # how long the trade stays open (to block stacking a second position)
+                        n_open = len(bars) if outcome in ("EOD", "T1+EOD") else min(len(bars), max(1, v.time_stop or len(bars)))
+                        open_until[key] = bars.index[min(len(bars) - 1, n_open - 1)] + pd.Timedelta(minutes=5)
+                        taken.add(key)
+                        trades.append({"day": d, "t": t, "side": side, "sym": r.sym, "block": blk, "outcome": outcome,
+                                       "r": rr, "oi_state": r.oi_state, "early": bool(r.feats["early"]),
+                                       "mood": m.score if m is not None else 0.0, "score": score, "held": held,
+                                       "risk_pct": risk_pts / fill * 100,
+                                       "cost_r": trade_cost_r(blk, fill, risk_pts, held, base.interval_min)})
+    return pd.DataFrame(trades)
+
+
+def r_is(r, blk: str) -> bool:
+    return bool(r.index) == (blk == "INDEX")
+
+
+def summarize(tr: pd.DataFrame, cost: float, split_day: date) -> dict:
+    if tr.empty:
+        return {"n": 0}
+    tr = tr.assign(net=tr.r - tr.cost_r * cost)
+    res = {}
+    for name, part in (("IS", tr[tr.day < split_day]), ("OOS", tr[tr.day >= split_day]), ("ALL", tr)):
+        if part.empty:
+            res[name] = None
+            continue
+        wins, losses = part.net[part.net > 0].sum(), -part.net[part.net < 0].sum()
+        daily = part.groupby("day").net.sum()
+        res[name] = {"n": len(part), "per_day": len(part) / part.day.nunique(), "win": (part.net > 0).mean(),
+                     "gross": part.r.mean(), "net": part.net.mean(), "pf": wins / losses if losses else math.inf,
+                     "total": part.net.sum(), "green_days": (daily > 0).mean(),
+                     "t": part.net.mean() / (part.net.std(ddof=1) / math.sqrt(len(part))) if len(part) > 2 else 0.0}
+    return res
+
+
+def production_variant(cfg: Config) -> Variant:
+    """The exit model the scanner uses now (from Config), so the backtest always tests what runs live."""
+    return Variant("PROD current production rules", time_stop=cfg.opt_time_stop_bars, t1_r=cfg.t1_r, t2_r=cfg.t2_r,
+                   risk_scale=cfg.risk_scale, blocks=("STOCK", "INDEX") if cfg.stock_signals else ("INDEX",))
+
+
+VARIANTS = [
+    production_variant(Config()),
+    replace(production_variant(Config()), name="PROD-I production rules, indices only", blocks=("INDEX",)),
+    replace(production_variant(Config()), name="PROD-S production rules, stocks only", blocks=("STOCK",)),
+    Variant("A  old rules (1R/2R, 30-min time stop)"),
+    Variant("E  T1 1.5R / T2 3R, time 12", time_stop=12, t1_r=1.5, t2_r=3.0),
+    # pre-registered grid: entry x stop width x exit, all with exhaustion cap off/on
+    *[Variant(f"{tag}{i}", time_stop=ts, t1_r=t1, t2_r=t2, risk_scale=rs, pullback_atr=pb)
+      for tag, pb in (("P", 0.5), ("N", 0.0))
+      for i, (rs, t1, t2, ts) in enumerate(((1.0, 1.5, 3.0, 12), (1.5, 1.5, 3.0, 12), (2.0, 1.5, 3.0, 24),
+                                            (1.5, 2.0, 4.0, 0)), 1)],
+    Variant("X  P2 + no score > 80", time_stop=12, t1_r=1.5, t2_r=3.0, risk_scale=1.5, pullback_atr=0.5, max_score=80.0),
+    Variant("Y  P2 indices only", time_stop=12, t1_r=1.5, t2_r=3.0, risk_scale=1.5, pullback_atr=0.5, blocks=("INDEX",)),
+]
+
+
+def report(results: list[tuple[Variant, dict]], cost: float, split_day: date, n_days: tuple[int, int]) -> str:
+    lines = [f"cost model x{cost:.1f} | in-sample {n_days[0]} sessions | out-of-sample {n_days[1]} sessions "
+             f"(from {split_day})", "",
+             f"{'variant':<36} {'IS n':>5} {'IS net':>7} {'IS PF':>6} | {'OOS n':>5} {'/day':>5} {'win':>5} {'gross':>6} "
+             f"{'net':>6} {'PF':>5} {'tot R':>6} {'green':>6} {'t':>5}"]
+    for v, res in results:
+        a, b = res.get("IS"), res.get("OOS")
+        if not a or not b:
+            lines.append(f"{v.name:<36} (no trades)")
+            continue
+        lines.append(f"{v.name:<36} {a['n']:>5} {a['net']:>+7.3f} {a['pf']:>6.2f} | {b['n']:>5} {b['per_day']:>5.1f} "
+                     f"{b['win']:>5.0%} {b['gross']:>+6.3f} {b['net']:>+6.3f} {b['pf']:>5.2f} {b['total']:>+6.1f} "
+                     f"{b['green_days']:>6.0%} {b['t']:>5.2f}")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="quantedge.backtest")
+    ap.add_argument("--download", action="store_true", help="fetch history from Dhan first")
+    ap.add_argument("--days", type=int, default=60)
+    ap.add_argument("--cost", type=float, default=1.0,
+                    help="multiplier on the option cost model (1.0 = estimate; 1.5 = pessimistic)")
+    ap.add_argument("--split", type=float, default=0.6, help="fraction of sessions used as in-sample")
+    ap.add_argument("--variants", default="", help="comma list of variant letters (default all)")
+    ap.add_argument("--save", type=Path, help="write the trades of every variant to this CSV")
+    a = ap.parse_args(argv)
+    if a.download:
+        download(a.days)
+    data = latest_data()
+    cfg = Config()
+    print("extracting features (cached after the first run)...", file=sys.stderr, flush=True)
+    feat = extract(data, cfg)
+    moods = _mood_series(feat, data["idx"], cfg)
+    days = sorted(feat.day.unique())
+    split_day = days[int(len(days) * a.split)]
+    n_days = (sum(d < split_day for d in days), sum(d >= split_day for d in days))
+    pick = {x.strip().upper() for x in a.variants.split(",") if x.strip()}
+    results, all_trades = [], []
+    for v in VARIANTS:
+        if pick and v.name.split()[0] not in pick:
+            continue
+        tr = run_variant(feat, data, moods, cfg, v)
+        results.append((v, summarize(tr, a.cost, split_day)))
+        all_trades.append(tr.assign(variant=v.name))
+        print(f"  ran {v.name}", file=sys.stderr, flush=True)
+    print(report(results, a.cost, split_day, n_days))
+    if a.save:
+        pd.concat(all_trades).to_csv(a.save, index=False)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
