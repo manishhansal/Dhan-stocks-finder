@@ -3,13 +3,13 @@
 A fully autonomous intraday system that scans all 221 NSE F&O instruments (218 stocks + NIFTY + BANKNIFTY + SENSEX) using **only Dhan APIs**, shows the **top 3 stock longs**, **top 3 stock shorts**, and **up to 3 index signals** every 5 seconds, and runs a **paper trader** that automatically enters and trails the best signals with real option premium tracking.
 
 **What it does**
-- Polls Dhan's live quote API every 5 seconds for all instruments
+- Connects to Dhan's WebSocket feed (v2 binary protocol) for sub-second quote updates; falls back to REST poll every 5 seconds if the feed is stale
 - Signals appear within 10 seconds of a qualifying move (not 5-7 minutes late)
 - Each signal comes with the exact option to buy: contract, entry limit, stop loss, take profit Rs 1,500, trailing stop, lot size, and cost
-- Paper trader auto-enters qualifying signals, tracks live option premiums, and trails profits
+- Paper trader auto-enters qualifying signals, tracks live option premiums, and trails profits — with restart recovery and daily loss cap
 - Local dashboard at `http://127.0.0.1:8080` refreshes every 5 seconds showing all of this
 - Fully read-only: no orders are ever placed
-- 87 offline unit tests cover all major components
+- 190 offline unit tests cover all major components
 
 **Honest disclaimer**: over 38 sessions of backtesting, stock option signals averaged −0.04R after costs. Only index signals showed positive returns (small sample). Do not trade with real money until the paper trader journals prove consistent profitability. See section 12.
 
@@ -46,13 +46,20 @@ A fully autonomous intraday system that scans all 221 NSE F&O instruments (218 s
                  ┌────────────────────────────────────────────────────┐
                  │                  DHAN APIS (read-only)             │
                  │  /marketfeed/quote  /charts/intraday  /optionchain │
-                 └────────────────────────────────────────────────────┘
-                                        │
-                 ┌──────────────────────▼─────────────────────────────┐
+                 │  wss://api-feed.dhan.co  (WebSocket v2 binary)     │
+                 └───────────────────┬────────────────────────────────┘
+                                     │
+                 ┌───────────────────▼──────────────────────────────────┐
+                 │            WS FEED  (ws_feed.py)                     │
+                 │  binary ticker/quote/full packets  auto-reconnect     │
+                 │  REST fallback when stale (ws_stale_s = 10 s)        │
+                 └───────────────────┬──────────────────────────────────┘
+                                     │
+                 ┌───────────────────▼─────────────────────────────────┐
                  │                LIVE ENGINE  (live.py)               │
                  │  polls 221 instruments every 5 s                   │
                  │  builds 3-min snap buffer per instrument            │
-                 │  refreshes 5m candle context in background          │
+                 │  refreshes 5m + 15m candle context in background   │
                  └──┬──────────────────────────────────────────┬──────┘
                     │                                          │
          ┌──────────▼──────────┐                   ┌──────────▼──────────┐
@@ -60,7 +67,8 @@ A fully autonomous intraday system that scans all 221 NSE F&O instruments (218 s
          │  7 engines scored   │                   │  (papertrader.py)   │
          │  regime-adaptive    │                   │  auto-enters signals│
          │  3 layers of gates  │                   │  Rs 1,500 TP + trail│
-         │  mood adjustment    │                   │  live LTP via quote │
+         │  15m trend filter   │                   │  restart recovery   │
+         │  mood adjustment    │                   │  daily loss cap 6%  │
          └──────────┬──────────┘                   └──────────┬──────────┘
                     │                                          │
          ┌──────────▼──────────────────────────────────────────▼──────────┐
@@ -72,17 +80,17 @@ A fully autonomous intraday system that scans all 221 NSE F&O instruments (218 s
                  ┌─────────────────────▼─────────────────────┐
                  │          DASHBOARD  (dashboard.py)         │
                  │  http://127.0.0.1:8080  refreshes 5 s     │
-                 │  mood · signals · paper P&L · journal       │
+                 │  mood · signals · paper P&L · feed health  │
                  └────────────────────────────────────────────┘
 ```
 
 **Data flow every 5 seconds:**
-1. `LiveEngine.poll()` calls `/marketfeed/quote` for all 221 futures + tracked option IDs in one request (~0.3 s)
+1. **Quote call** — `poll()` uses `feed.snapshot()` when the WebSocket is connected and fresh (age < `ws_stale_s = 10 s`). Falls back to `POST /v2/marketfeed/quote` when WS is stale or disconnected. Either path covers all 221 futures + tracked option IDs in one shot (~0.3 s for REST).
 2. Each stock/index is evaluated across 7 scoring engines using 3 minutes of live snapshots
-3. Signals that pass all gates appear in the top-3 lists
-4. `attach_options()` calls `/optionchain` for the 3 best new signals (3 chain calls per poll = 3× faster than before)
+3. Signals that pass all gates (including 15m trend filter) appear in the top-3 lists
+4. `attach_options()` calls `/optionchain` for the 3 best new signals (3 chain calls per poll = 3× faster than before); new option IDs are immediately subscribed to the WS feed
 5. The paper trader gets priority LTP updates for all open positions via the same quote call
-6. `out/live_state.json` is atomically written every poll
+6. `out/live_state.json` is atomically written every poll (includes `feed_mode` and `feed_age_s`)
 7. The dashboard reads it every 5 seconds
 
 ---
@@ -92,18 +100,19 @@ A fully autonomous intraday system that scans all 221 NSE F&O instruments (218 s
 ```
 dhan-stocks-finder/
 ├── README.md                   this file
-├── requirements.txt            pandas, numpy, requests
+├── requirements.txt            pandas, numpy, requests, websockets, certifi
 ├── .env                        Dhan credentials (never commit)
 ├── .env.example                template
 │
 ├── quantedge/                  all application code
 │   ├── config.py               every threshold and weight in one place
-│   ├── signals.py              7 scoring engines, regime detection, gates
-│   ├── live.py                 live quote-polling engine + LiveSignal lifecycle
-│   ├── papertrader.py          paper trading: auto-entry, trailing stop, journal
+│   ├── signals.py              7 scoring engines, regime detection, gates (is_index support)
+│   ├── live.py                 live engine: WS-first polling, 15m context, feed health
+│   ├── ws_feed.py              Dhan WebSocket v2 binary feed with auto-reconnect
+│   ├── papertrader.py          paper trading: auto-entry, trailing stop, restart recovery
 │   ├── mood.py                 market mood (index + breadth + OI bias + VIX)
 │   ├── universe.py             F&O stock list + NIFTY/BANKNIFTY/SENSEX universe
-│   ├── frames.py               5m candle fetch (SENSEX: index price + NIFTY proxy)
+│   ├── frames.py               5m + 15m candle fetch (SENSEX: index price + NIFTY proxy)
 │   ├── option_plan.py          option contract selection and premium plan
 │   ├── optionchain.py          chain OI context: PCR, walls, wall-OI-rising
 │   ├── scanner.py              candle scan engine, CLI, --auto loop
@@ -112,13 +121,28 @@ dhan-stocks-finder/
 │   ├── dhan_client.py          rate-limited Dhan API client
 │   ├── dashboard.py            local HTTP server for the dashboard
 │   ├── dashboard.html          the dashboard page
-│   └── states.py               enums (OIState, PaperPhase, LivePositionStatus…)
+│   └── states.py               enums (OIState, PaperPhase, PaperOutcome, LivePositionStatus,
+│                               FeedState, PollMode, UTBotState, AuthRetryState, CooldownState…)
 │
 ├── tests/
 │   ├── test_quantedge.py       signal scoring, gates, mood, options, dashboard (46 tests)
 │   ├── test_live.py            live engine gates, options, indices, paper (20 tests)
 │   ├── test_indices.py         index universe, SENSEX proxy, chain segments (9 tests)
-│   └── test_rules_v3.py        v3 rule changes: wider stops, sizing, tracker (12 tests)
+│   ├── test_rules_v3.py        v3 rule changes: wider stops, sizing, tracker (12 tests)
+│   ├── test_paper_trading.py   transaction costs, stop execution, trailing, restart (42 tests)
+│   ├── test_blockers.py        WebSocket feed, backtest quality, negative-expectancy (42 tests)
+│   ├── test_index_gates.py     index-specific thresholds, COMPRESSION handling (19 tests)
+│   ├── test_ws_live.py         WS snapshot → live poll integration (127 tests)
+│   │
+│   │   ── diagnostic / calibration scripts (not part of the test suite) ──
+│   ├── analyse_live_vs_simulation.py
+│   ├── analyse_today_paper.py
+│   ├── check_live_output.py
+│   ├── check_today_signals.py
+│   ├── diagnose_index_signals.py
+│   ├── diagnose_paper_stops.py
+│   ├── optimal_stop_analysis.py
+│   └── sweep_stop_loss.py
 │
 ├── scripts/
 │   └── autostart.sh            launchd install/uninstall for scanner and dashboard
@@ -175,7 +199,7 @@ DHAN_ACCESS_TOKEN=eyJ0eXAi...
 
 ### 3.5 Verify
 ```bash
-python3 -m unittest discover -s tests          # 87 tests, no network needed
+python3 -m unittest discover -s tests          # 190 tests, no network needed
 python3 -m quantedge --probe RELIANCE          # live API check
 ```
 
@@ -189,7 +213,7 @@ python3 -m quantedge --probe RELIANCE          # live API check
 
 **What happens automatically:**
 - 09:00: job starts, loads 221-instrument candle context (~70 s), verifies token and OI feed, sends "Ready" notification
-- 09:15: live engine starts polling quotes every 5 seconds
+- 09:15: live engine starts polling quotes every 5 seconds; WebSocket feed connects in parallel
 - ~09:18: first possible signals (need 3 minutes of live history to build the snap buffer)
 - 14:45: no new signals
 - ~15:35 (candle engine only): outcome report written to `out/journal.csv`
@@ -207,17 +231,20 @@ open http://127.0.0.1:8080               # dashboard
 | Command | What it does |
 |---|---|
 | `python3 -m quantedge --live` | Run the live engine now until 14:45 |
-| `python3 -m quantedge --auto` | Full unattended day: prep at 09:00, live engine, report at 15:35 |
+| `python3 -m quantedge --auto` | Full unattended day: prep at 09:00, live engine, paper_journal.csv at session end |
 | `python3 -m quantedge --asof "2026-12-01 11:30" --explain` | Replay a past moment (candle scan, no option plan) |
 | `python3 -m quantedge --asof "..." --no-chain` | Replay without option chain |
 | `python3 -m quantedge --probe RELIANCE` | Check live API response shapes |
 | `python3 -m quantedge --report [YYYY-MM-DD]` | Score saved picks against option candles |
+| `python3 -m quantedge --paper-report [YYYY-MM-DD]` | Paper trader performance report for a date |
 | `python3 -m quantedge.dashboard` | Start the dashboard at http://127.0.0.1:8080 |
 | `python3 -m quantedge.backtest --download` | Fetch ~60 days of candles for backtesting |
 | `python3 -m quantedge.backtest` | Run all variant comparisons |
+| `python3 -m quantedge.backtest --explain-costs` | Detailed cost breakdown by block/time/OI state |
+| `python3 -m quantedge.backtest --quality-check` | Flag instruments with sparse or missing data |
 
 **All flags:**
-`--top N`, `--interval {1,5,15,25,60}`, `--no-chain`, `--no-mood`, `--watch`, `--force`, `--explain`, `--symbols A,B`, `--refresh-master`, `--save`, `--auto`, `--live`, `--engine {live,candle}`, `--report`, `--notify`, `--probe`
+`--top N`, `--interval {1,5,15,25,60}`, `--no-chain`, `--no-mood`, `--watch`, `--force`, `--explain`, `--symbols A,B`, `--refresh-master`, `--save`, `--auto`, `--live`, `--engine {live,candle}`, `--report`, `--paper-report`, `--notify`, `--probe`
 
 ---
 
@@ -226,19 +253,36 @@ open http://127.0.0.1:8080               # dashboard
 The live engine is the default mode (`--auto` and `--live`). It eliminates the 5-7 minute lag of the candle scan.
 
 ### Polling loop (every 5 seconds)
-1. **Quote call** — one `POST /v2/marketfeed/quote` returns all 221 futures + all tracked option IDs + paper position option IDs. Response in ~0.3 s.
+1. **Quote source** — `poll()` checks whether the WebSocket feed has a fresh snapshot (age < `ws_stale_s = 10 s`). If yes, it uses `feed.snapshot()` for all 221 instruments. If the feed is stale or disconnected, it falls back to `POST /v2/marketfeed/quote`. Either way, all futures + tracked option IDs + paper position option IDs are covered in one shot.
 2. **Snap buffer** — each instrument keeps a rolling 12-minute buffer of `(time, ltp, volume, oi)` snapshots.
-3. **Evaluate all** — each instrument is scored for LONG and SHORT using the 3-minute window.
-4. **Confirmation** — a signal must pass all gates on **2 consecutive polls** (~10 s) before appearing.
-5. **Option attachment** — `live_chain_per_cycle=3` chain calls per poll. Options attach to new signals within 5-15 seconds instead of the old 20-30 seconds.
-6. **Paper trader** — runs in the same poll cycle. Priority LTP: open paper positions' option IDs are always in the quote request so their premiums update every 5 seconds even after the signal fades from the live engine.
-7. **Write** — `out/live_state.json` is written atomically every poll.
+3. **15m trend context** — a background task fetches 15-minute candles (`frames.fetch_frame_m15()`). An EMA 8/21 crossover computes `Ctx.trend_15m`: +1 uptrend, −1 downtrend, 0 unavailable. When `use_15m_filter = True`, a signal direction must agree with the 15m trend.
+4. **Evaluate all** — each instrument is scored for LONG and SHORT using the 3-minute window.
+5. **Confirmation** — a signal must pass all gates on **2 consecutive polls** (~10 s) before appearing.
+6. **Option attachment** — `live_chain_per_cycle=3` chain calls per poll. Options attach to new signals within 5-15 seconds instead of the old 20-30 seconds. New option IDs are immediately subscribed to the WS feed.
+7. **Paper trader** — runs in the same poll cycle. Priority LTP: open paper positions' option IDs are always in the quote request so their premiums update every 5 seconds even after the signal fades from the live engine.
+8. **Feed health** — `_last_valid_quote[symbol]` is updated each poll. `no_quote_count` and `healthy` flag are tracked per instrument. `feed_mode` (`websocket`/`rest`) and `feed_age_s` are written to `live_state.json`.
+9. **Write** — `out/live_state.json` is written atomically every poll.
+
+### WebSocket feed (ws_feed.py)
+The Dhan v2 WebSocket feed (`wss://api-feed.dhan.co?version=2&token={}&clientId={}&authType=2`) delivers binary packets in little-endian format:
+
+| Type | Bytes | Contents |
+|---|---|---|
+| 2 Ticker | 16 | LTP + LTT |
+| 4 Quote | 50 | LTP + OHLC + volume |
+| 8 Full | 162 | LTP + OHLC + volume + OI + depth |
+| 50 Disconnect | — | Server disconnect (raises ConnectionError) |
+
+All instruments are subscribed with Full (RequestCode=21) so OI is always available. Auto-reconnect uses exponential backoff (2 s → 60 s). `snapshot()` is an O(n) copy protected by a threading lock — safe to call from the main poll thread.
+
+### 15m trend context
+`frames.fetch_frame_m15()` fetches 3 days of 15-minute candles via `DhanClient.intraday()`. `build_ctx()` computes an EMA crossover (fast=8, slow=21) to populate `Ctx.trend_15m`. The gate rejects signals where the 15m trend disagrees with the signal direction. Disable with `use_15m_filter = False` in config.
 
 ### Lifecycle of a live signal
 ```
 Snap buffer builds (3 min)
         ↓
-Passes all 3-layer gates on 2+ polls
+Passes all 3-layer gates + 15m trend filter on 2+ polls
         ↓
 Option chain called → option plan computed
         ↓
@@ -273,7 +317,7 @@ Each stock and index is scored from -100 to +100 on 7 independent engines. The c
 **Regime detection** (from QuantEdge v0.3 Pine indicator):
 - **ATR ratio** = current ATR / 30-bar average ATR
 - **Efficiency ratio** = net move / total path length over 20 bars
-- COMPRESSION (ATR ratio < 0.75): ranging market → signal is **blocked**
+- COMPRESSION (ATR ratio < 0.75): ranging market → signal is **blocked** (stocks) or allowed for strong composites (indices)
 - EXPANSION (ATR ratio > 1.25): volatile trending → weights shift to momentum+trend
 - TREND (slope > 0.20 AND ER > 0.25): clean trend → highest trend weight
 - RANGE: balanced weights
@@ -289,24 +333,28 @@ Each stock and index is scored from -100 to +100 on 7 independent engines. The c
 
 A stock shows up only when every gate passes. Gates are evaluated in this order:
 
-**Layer 1 — Core momentum (unchanged)**
-| Gate | Default | Failure message |
-|---|---|---|
-| Composite ≥ min | ≥ 55 | `composite +48` |
-| Correct side of VWAP | price above/below | `wrong side of VWAP` |
-| Not overextended | within 6 ATR | `extended from VWAP` |
-| 6-bar move | ≥ 0.8 ATR | `6-bar move +0.31 ATR` |
-| Relative volume | ≥ 1.2 | `RVOL 0.85` |
-| Efficiency ratio | ≥ 0.35 (after 3+ bars) | `choppy ER 0.21` |
-| OI score | ≥ 10 in direction | `OI score +4 < 10` |
-| Turnover | ≥ Rs 3 Cr / 12 bars | `illiquid` |
+**Layer 1 — Core momentum**
 
-**Layer 2 — New high-quality gates (from Pine indicators)**
+Stocks use the standard thresholds. Indices (NIFTY/BANKNIFTY/SENSEX) use relaxed thresholds — see the index-specific row at the bottom.
+
+| Gate | Stocks | Indices | Failure message |
+|---|---|---|---|
+| Composite ≥ min | ≥ 55 | ≥ 45 | `composite +48` |
+| Correct side of VWAP | price above/below | price above/below | `wrong side of VWAP` |
+| Not overextended | within 6 ATR | within 6 ATR | `extended from VWAP` |
+| 6-bar move | ≥ 0.8 ATR | ≥ 0.55 ATR | `6-bar move +0.31 ATR` |
+| Relative volume | ≥ 1.2 | ≥ 0.7 | `RVOL 0.85` |
+| Efficiency ratio | ≥ 0.35 (after 3+ bars) | ≥ 0.22 | `choppy ER 0.21` |
+| OI score | ≥ 10 in direction | ≥ 5 | `OI score +4 < 10` |
+| Turnover | ≥ Rs 3 Cr / 12 bars | ≥ Rs 3 Cr / 12 bars | `illiquid` |
+| Engine alignment | ≥ 4/7 engines agree | ≥ 3/7 | `only 2 engines agree` |
+
+**Layer 2 — High-quality gates (from Pine indicators)**
 | Gate | Threshold | Why |
 |---|---|---|
-| Regime filter | COMPRESSION blocked | Ranging markets cause most time-stopped signals |
-| Min engine alignment | ≥ 4 of 7 engines agree | Forces confluence; kills noisy edge-case signals |
+| Regime filter | COMPRESSION blocked (stocks); allowed for strong composites (indices) | Ranging markets cause most time-stopped signals |
 | UT Bot state | Price on right side of ATR stop | Better entry timing than EMA crossover |
+| 15m trend filter | Signal direction must match 15m EMA 8/21 crossover | Avoids counter-trend entries on intraday moves |
 
 **Layer 3 — Live engine specific gates (3-min window)**
 | Gate | Stocks | Indices |
@@ -317,6 +365,8 @@ A stock shows up only when every gate passes. Gates are evaluated in this order:
 | VWAP side | correct | correct |
 | Last trade age | < 2 min | < 2 min |
 | Confirmation polls | ≥ 2 consecutive | ≥ 2 consecutive |
+| Day RVOL | ≥ 1.2 | ≥ 0.7 |
+| 5m composite context | — | ≥ 15 |
 
 Indices use separate (more relaxed) thresholds because they move more gradually and are rarely within 0.3 ATR of their day extreme.
 
@@ -379,14 +429,14 @@ After a signal clears all gates, the option chain is called to pick the contract
 | Level | Computation |
 |---|---|
 | **Entry** | Limit order at the ask |
-| **Stop loss** | Uses the signal's own delta-adjusted stop (`opt["stop"]` from option_plan) — typically 10-25% of premium. See root-cause fix note below. |
+| **Stop loss** | Uses the signal's own delta-adjusted stop (`opt["stop"]` from option_plan) — typically 10-25% of premium. |
 | **Target 1 (T1)** | Underlying moves 1.5R in your favour, converted through delta + gamma, minus theta drag for 1.5 hours |
 | **Target 2 (T2)** | Underlying moves 3R, same conversion |
-| **Sizing** | `lots = floor(risk_per_trade / actual_1_lot_loss)`. Every trade risks approximately Rs 5,000 |
+| **Sizing** | `lots = floor(risk_per_trade / actual_1_lot_loss)`. Every trade risks approximately Rs 1,000 |
 | **Quality check** | T1 reward/risk ≥ 0.8 after spread and theta. If not achievable, signal is dropped |
 
-**Root-cause fix for stop loss (4 Dec 2026):**
-Before this fix, the stop was computed as `entry − LOSS_LIMIT / lot` = Rs 500 / lot. For large-lot options (ASTRAL lot=425), that gave Rs 1.18/unit stop on a Rs 41 option = **2.9% stop** — hit in one market tick. The fix uses `opt["stop"]` which is computed by the option plan as `entry − delta × underlying_risk` — a delta-adjusted, meaningful 10-25% stop.
+**Root-cause fix for stop loss:**
+Before this fix, the stop was computed as `entry − LOSS_LIMIT / lot` = Rs 500 / lot. For large-lot options (ASTRAL lot=425), that gave Rs 1.18/unit stop on a Rs 41 option = **2.9% stop** — hit in one market tick. The fix uses `opt["stop"]` which is computed by the option plan as `entry − delta × underlying_risk` — a delta-adjusted, meaningful 10-25% stop. The loss budget per trade is now Rs 1,000 (calibrated against real data: Rs 1,000 gave PF 2.05 vs Rs 500 at PF 1.72).
 
 ---
 
@@ -397,13 +447,16 @@ The paper trader runs alongside the live engine in the same poll cycle, automati
 ### How it works
 
 **Entry:** Every poll, the paper trader checks all signals in `eng.active`:
-- Must pass: rank ≥ 55, RVOL ≥ 1.2, spread ≤ 3%, OI ≥ 10 lots, entry ≥ Rs 3/unit, stop ≥ 5% of premium, actual 1-lot loss ≤ Rs 5,000, not a buyer trap
+- Must pass: rank ≥ 55, RVOL ≥ 1.2, spread ≤ 3%, OI ≥ 10 lots, entry ≥ Rs 3/unit, stop ≥ 5% of premium, actual 1-lot loss ≤ Rs 1,000, not a buyer trap
 - Sorts by quality: SHORT_COVERING_BLAST gets +20 rank boost
 - Opens up to 3 concurrent positions
+- New entries are halted if the daily realised loss exceeds `paper_max_daily_loss_pct = 6%` of starting capital (~Rs 4,500 on Rs 75,000 capital)
 
-**Pending queue:** When a qualifying signal has no option yet (option chain call pending), it is added to a pending queue. The moment the option arrives, it enters immediately — this was the main fix for missing opening signals.
+**Pending queue:** When a qualifying signal has no option yet (option chain call pending), it is added to a pending queue. The moment the option arrives, it enters immediately — this was the main fix for missing opening signals. Pending entries time out after `paper_pending_timeout_s = 90 s`.
 
 **Priority LTP fetch:** Before every quote poll, all open paper position option security IDs are injected into the quote request. Their LTPs update every 5 seconds even after the signal fades from the live engine's active list.
+
+**Restart recovery:** On startup, `PaperTrader.load()` reads `out/paper_trades.json` and restores any open positions from a previous session. This means a process crash or token refresh does not lose active trades.
 
 **Take profit and trailing stop (Rs 1,500 TP):**
 
@@ -439,9 +492,10 @@ Entry → Phase: ACTIVE
 |---|---|
 | `entry_px ≥ Rs 3/unit` | No penny options — they can gap past the stop in one tick |
 | `stop ≥ 5% of entry` | Signal's delta-adjusted stop must be meaningful, not inside noise |
-| `1-lot actual loss ≤ Rs 5,000` | Lot must fit in the paper budget |
+| `1-lot actual loss ≤ Rs 1,000` | Lot must fit in the paper budget |
 | `stop > bid-ask spread` | Stop must clear the spread |
 | Not a buyer trap | Option must not be below its own session VWAP |
+| Daily loss cap | No new entries after daily realised loss > 6% of starting capital |
 
 ### Paper trader log output examples
 
@@ -466,8 +520,10 @@ Entry → Phase: ACTIVE
 
 `out/paper_trades.json` — live state, written every poll:
 - Capital, deployed, realised, unrealised, net P&L
-- Open positions with LTP, phase, unrealised P&L
-- Closed positions with P&L and trail history
+- Gross realised, transaction costs, net realised shown separately
+- Performance row: profit factor, avg win Rs, avg loss Rs, max drawdown Rs
+- Open positions with LTP, phase, unrealised P&L, `daily_limit_active` flag
+- Closed positions with gross P&L, costs, and net P&L columns
 
 `out/paper_journal.csv` — permanent record:
 - One row per closed trade, including trail_count, locked_pnl_rs, running_capital
@@ -481,6 +537,8 @@ Entry → Phase: ACTIVE
 python3 -m quantedge.backtest --download        # ~60 days of 5m candles (~2 min)
 python3 -m quantedge.backtest                   # run all variants, compare
 python3 -m quantedge.backtest --variants PROD,PROD-I,PROD-S
+python3 -m quantedge.backtest --explain-costs   # cost breakdown: spread, theta, time-of-day, OI state
+python3 -m quantedge.backtest --quality-check   # flag instruments with no data, NaN OI, or < 5 bars/day
 ```
 
 Walk-forward on 38 sessions (Oct–Dec 2026): first 60% in-sample, last 40% out-of-sample. Entries at next-bar open. Option costs modelled per trade (spread + charges + theta).
@@ -500,6 +558,7 @@ Walk-forward on 38 sessions (Oct–Dec 2026): first 60% in-sample, last 40% out-
 3. The current rules (wider stop ×2, targets 1.5R/3R, 2-hour time stop) improved net R by +65% vs the old rules. This was consistent in both in-sample and out-of-sample.
 4. Mood alignment, minimum alignment gate, and regime filter all helped reduce signals but did not create an edge.
 5. `stock_signals = False` in `config.py` runs index-only. Recommended until paper trader journals show consistent profitability.
+6. `--explain-costs` breaks down cost drag by block (STOCK/INDEX), time of entry (09:xx best, 14:xx worst), OI state (SHORT_COVERING +0.17R; LONG_BUILDUP −0.13R), and early vs normal session.
 
 ---
 
@@ -516,7 +575,7 @@ python3 -m quantedge.dashboard                # foreground
 
 ### What you see
 
-**Header:** last scan time, freshness badge (green < 1 min, amber < 3 min, red stale), instruments scored, engine type badge (LIVE / candle).
+**Header:** last scan time, freshness badge (green < 1 min, amber < 3 min, red stale), instruments scored, engine type badge (LIVE / candle). The engine pill also shows the **feed mode** (`websocket` or `rest`) and turns amber with a stale instrument count if the WebSocket feed has stale data.
 
 **Market mood:** Score gauge −100 to +100, NIFTY / BANKNIFTY / VIX values, breadth %, OI bias, component scores. Explanation of which side is favoured.
 
@@ -531,9 +590,16 @@ python3 -m quantedge.dashboard                # foreground
 - Option OI: state, session change, wall OI rising warning, PCR regime
 - Exit rules
 
-**Paper Trader:** Capital bar (starting / current / deployed / realised / unrealised / net), settings, open positions with live LTP and unrealised P&L (phase shows ACTIVE or 🔒TRAIL), closed trades today.
+**Paper Trader:**
+- Capital bar (starting / current / deployed / realised / unrealised / net)
+- Gross realised, transaction costs, and net realised P&L shown separately
+- Performance row: profit factor, avg win Rs, avg loss Rs, max drawdown Rs
+- **Daily loss limit warning** banner when `daily_limit_active = true`
+- Open positions with live LTP and unrealised P&L (phase shows `ACTIVE` or `🔒 TRAIL` with locked Rs amount)
+- Closed positions: gross P&L, costs column, net P&L columns
+- Settings footer: adds `max_daily_loss_pct` display
 
-**Recent live signals:** Signals that stopped qualifying, with live premium tracking and final status (T1 HIT / T2 HIT / STOPPED / FADED / BREAKEVEN).
+**Recent live signals:** Signals that stopped qualifying, with live premium tracking and final status (T1 HIT / T2 HIT / STOPPED / FADED / BREAKEVEN). Trail exits show amber (`TRAIL_STOP`) or green (`TRAIL_WEAK_EXIT`) styling.
 
 **Scan timeline:** Every scan showing mood, longs, shorts, indices.
 
@@ -562,11 +628,12 @@ The scanner job runs `python3 -m quantedge --auto` with `caffeinate` so the Mac 
 |---|---|
 | **09:00** | Load instrument master + universe (221 instruments). Prove token + candle+OI feed. Send "Ready" notification. If token invalid: notify and retry every minute, picks up new token from `.env` automatically. |
 | 09:00–09:15 | Wait in sleep loop (30 s intervals). |
-| **09:15** | Start polling live quotes every 5 seconds. |
+| **09:15** | Start polling live quotes every 5 seconds. WebSocket feed connects in parallel. |
 | ~09:18 | First possible signals (3-min warm-up complete). |
 | 14:45 | No new signals. |
-| ~15:35 (candle engine only) | Write outcome report to `out/journal.csv`. |
-| Session end | Paper trader closes all open positions at current LTP (trailing positions exit at max(LTP, trail_stop)). |
+| Session end | Paper trader closes all open positions at current LTP (trailing positions exit at max(LTP, trail_stop)). Log points to `paper_journal.csv` for the day's record. |
+
+**Note:** `--auto --engine live` no longer runs `tracker.report()` at session end. The paper journal (`paper_trades.json` + `paper_journal.csv`) is the operational record and is written continuously. Use `--paper-report` for on-demand analysis.
 
 **Requirements:** You are logged in. Clock is on IST. `.env` has today's token. Mac is awake or wakes by 09:00.
 
@@ -587,11 +654,15 @@ tail -f logs/quantedge.log logs/quantedge.err.log     # both together
 | `09:01 Ready: 221 F&O stocks, Dhan token and candle+OI feed OK.` | Prep succeeded |
 | `09:15:01 live engine ready: context for 221 stocks. Polling every 5s.` | Live engine started |
 | `📋 Paper trader ready: capital Rs 75,000...` | Paper trader initialised |
+| `[WS] connected. Subscribed 221 instruments.` | WebSocket feed live |
+| `[WS] stale (12 s) → REST fallback` | Feed health event, REST takes over |
 | `[09:20:08] LIVE MOOD BEARISH (-31) NIFTY -0.38%` | Pick list changed, details follow |
 | `>>> BUY ASTRAL 1260 PE lot 425 ENTRY 41.15 SL 35.82 T1 44.68 T2 48.21` | Live signal shown |
 | `📋 PAPER OPEN SHORT ASTRAL entry 41.15...` | Paper trade entered |
 | `📋 TRAIL STARTED / TRAIL RATCHET ↑` | Trailing stop engaged / ratcheted up |
 | `📋 PAPER STOP_HIT 🛑 / TARGET_HIT 🎯 / TRAIL_STOP 🔒` | Trade exited |
+| `📋 PAPER RECOVERY: restored 1 open position(s) from paper_trades.json` | Restart recovery |
+| `⚠ Daily loss limit active — no new entries` | Daily loss cap (6%) reached |
 | `[10:30:00] live ok | polls 180 | shown 2 | mood BEARISH -32` | Minute heartbeat |
 | `Dhan token invalid or expired. Update in .env (retrying every minute).` | Paste fresh token |
 | `No usable data for 3 consecutive scans...` | Exchange holiday or data outage |
@@ -601,13 +672,13 @@ tail -f logs/quantedge.log logs/quantedge.err.log     # both together
 ## 16. Output files
 
 ### `out/live_state.json`
-Written every poll (~5 s). Dashboard reads this. Contains: asof, mood, LONG/SHORT/INDEX signals, paper trader state, index_watch, recent signals, stats.
+Written every poll (~5 s). Dashboard reads this. Contains: asof, mood, LONG/SHORT/INDEX signals, paper trader state, index_watch, recent signals, stats, `feed_mode`, `feed_age_s`.
 
 ### `out/signals_YYYYMMDD_HHMMSS.json`
 Written when the shown picks change OR once per minute as a heartbeat. Used by the outcome journal and backtester.
 
 ### `out/paper_trades.json`
-Written every poll. Contains: capital summary, open positions (with live LTP and phase), closed positions today, settings.
+Written every poll. Contains: capital summary (gross realised, costs, net realised), performance metrics, open positions (with live LTP and phase), closed positions today, settings, `daily_limit_active` flag.
 
 ### `out/paper_journal.csv`
 Permanent record of every closed paper trade:
@@ -645,6 +716,23 @@ This is flagged as `vol/OI from NIFTY fut` in the dashboard.
 
 All settings are in `quantedge/config.py`. Change one at a time and judge by the paper journal over many sessions.
 
+### WebSocket feed
+| Setting | Default | Effect |
+|---|---|---|
+| `ws_enabled` | `True` | Prefer WebSocket feed; `False` = REST-only |
+| `ws_stale_s` | 10.0 | Fall back to REST if WS snapshot is older than this |
+| `ws_fallback_rest` | `True` | Use REST when WS is disconnected or stale |
+| `feed_stale_warn_s` | 20.0 | Log a warning when no valid quote received for this long |
+| `feed_stale_block_s` | 60.0 | Block new signal entries if feed has been silent this long |
+
+### 15m trend context
+| Setting | Default | Effect |
+|---|---|---|
+| `use_15m_filter` | `True` | Require 15m trend to agree with signal direction |
+| `m15_ema_fast` | 8 | Fast EMA period (8 × 15m ≈ 2-hour view) |
+| `m15_ema_slow` | 21 | Slow EMA period (21 × 15m ≈ 5-hour view) |
+| `m15_lookback_days` | 3 | History needed for 15m warm-up |
+
 ### Live engine
 | Setting | Default | Effect |
 |---|---|---|
@@ -659,6 +747,7 @@ All settings are in `quantedge/config.py`. Change one at a time and judge by the
 | `index_live_min_vel_atr` | 0.25 | 3-min velocity (indices) |
 | `index_live_min_burst` | 1.3 | Volume burst (indices) |
 | `index_live_min_context` | 15.0 | 5m composite context required (indices) |
+| `index_live_min_rvol` | 0.7 | Day RVOL floor (indices) |
 
 ### Signal engines
 | Setting | Default | Effect |
@@ -671,14 +760,23 @@ All settings are in `quantedge/config.py`. Change one at a time and judge by the
 | `trend_slope_thr` | 0.20 | ZLEMA slope threshold for TREND regime |
 | `er_regime_thr` | 0.25 | Efficiency ratio threshold for TREND regime |
 | `ut_multiplier` | 1.5 | ATR multiplier for UT Bot trailing stop |
-| `min_aligned` | 4 | Minimum of 7 engines that must agree |
-| `use_regime_filter` | True | Block COMPRESSION signals |
+| `min_aligned` | 4 | Minimum of 7 engines that must agree (stocks) |
+| `use_regime_filter` | True | Block COMPRESSION signals (stocks) |
 | `use_ut_bot` | True | Require UT Bot state alignment |
 | `use_min_engines` | True | Require `min_aligned` engine agreement |
-| `min_composite` | 55.0 | Minimum composite score |
-| `min_roc_atr` | 0.8 | Minimum 6-bar move in ATR |
-| `min_rvol_cum` | 1.2 | Minimum cumulative RVOL |
-| `min_er` | 0.35 | Minimum efficiency ratio |
+| `min_composite` | 55.0 | Minimum composite score (stocks) |
+| `min_roc_atr` | 0.8 | Minimum 6-bar move in ATR (stocks) |
+| `min_rvol_cum` | 1.2 | Minimum cumulative RVOL (stocks) |
+| `min_er` | 0.35 | Minimum efficiency ratio (stocks) |
+
+### Index-specific gate thresholds
+| Setting | Default | Equivalent stock threshold |
+|---|---|---|
+| `index_min_composite` | 45.0 | 55.0 |
+| `index_min_er` | 0.22 | 0.35 |
+| `index_min_roc_atr` | 0.55 | 0.80 |
+| `index_min_aligned` | 3 | 4 |
+| `index_min_oi_score` | 5.0 | 10.0 |
 
 ### Trade plan
 | Setting | Default | Effect |
@@ -686,7 +784,7 @@ All settings are in `quantedge/config.py`. Change one at a time and judge by the
 | `risk_scale` | 2.0 | Stop distance = swing risk × this |
 | `t1_r` | 1.5 | T1 at 1.5R |
 | `t2_r` | 3.0 | T2 at 3R |
-| `risk_per_trade` | 5000 | Rs per trade for sizing (`lots = budget / max_loss_per_lot`) |
+| `risk_per_trade` | 1000 | Rs per trade for sizing (`lots = budget / max_loss_per_lot`) |
 | `charges_per_lot` | 60 | Rs brokerage+taxes per lot (for journal net R) |
 | `opt_time_stop_bars` | 24 | 24 × 5m = 2-hour time stop |
 | `opt_target_delta` | 0.55 | Preferred option delta (slightly ITM) |
@@ -711,7 +809,7 @@ All settings are in `quantedge/config.py`. Change one at a time and judge by the
 | Constant | Value | Effect |
 |---|---|---|
 | `PROFIT_TARGET_RS` | Rs 1,500 | Take-profit per trade |
-| `LOSS_LIMIT_RS` | Rs 5,000 | Max per-lot loss budget (1 lot must fit in this) |
+| `LOSS_LIMIT_RS` | Rs 1,000 | Max per-lot loss budget (calibrated on real data: PF 2.05) |
 | `TRAIL_STEP_RS` | Rs 300 | Trailing ratchet step after TP hit |
 | `MAX_POSITIONS` | 3 | Max concurrent paper positions |
 | `MIN_RANK` | 55 | Minimum signal rank |
@@ -719,13 +817,15 @@ All settings are in `quantedge/config.py`. Change one at a time and judge by the
 | `MIN_ENTRY_PX` | Rs 3 | No penny options (gap risk) |
 | `MIN_STOP_PCT` | 5% | Signal's stop must be ≥ 5% of option entry |
 | `MAX_SPREAD_PCT` | 3% | Max bid-ask spread |
+| `paper_max_daily_loss_pct` | 6.0% | Halt new entries after daily realised loss > this % of starting capital |
+| `paper_pending_timeout_s` | 90.0 | Max wait for option data before abandoning a pending entry |
 
 ---
 
 ## 19. Tests
 
 ```bash
-python3 -m unittest discover -s tests       # 87 tests, ~1 s, no network
+python3 -m unittest discover -s tests       # 190 tests, ~1.4 s, no network
 ```
 
 | Test file | Coverage |
@@ -734,6 +834,12 @@ python3 -m unittest discover -s tests       # 87 tests, ~1 s, no network
 | `test_live.py` | Live engine gates (velocity, burst, extreme, stall, 5m context), opening rules, short mirroring, strong-mood blocking, two-poll confirmation, top-3 cap, notifications, dropping after fade, live premium tracking (T1 HIT, BREAKEVEN), untradable options, re-qualifying signal (original plan kept), index signals (separate block, SENSEX proxy), wall OI guard |
 | `test_indices.py` | Index entries (IDs, segments, lots, NIFTY before SENSEX), SENSEX proxy merge, composite SENSEX quote, all-segment polling, index chain expiries, premium tracking on BSE |
 | `test_rules_v3.py` | v3 rule changes: wider stops, signal stop as stop_px, sizing, one-trade-per-window deduplication, net R after costs, option quality (buyer trap, OI direction, wall OI rising, PCR classification), scan non-stacking |
+| `test_paper_trading.py` | Transaction costs, entry at executable ask price, capital allocation, stop-loss execution (gap-down model), trailing ratchet never moves down, restart recovery (load/save), duplicate entry prevention, daily loss limit, performance metrics (PF/drawdown/avg win-loss), feed health tracking, pending timeout, market-close exits |
+| `test_blockers.py` | WebSocket segment mapping, packet parsing (Ticker/Quote/Full), disconnect/truncated/text frame handling, snapshot format vs REST, multi-instrument independence; backtest data quality check, sparse-data filter, `explain_negative_expectancy()` output format; live poll WS vs REST integration |
+| `test_index_gates.py` | Config hierarchy (index < stock thresholds), `gate_fails()` `is_index` flag, COMPRESSION blocked for weak indices / allowed for strong, stock unchanged, `analyze()` passes `is_index` automatically, signal count on trending vs flat day |
+| `test_ws_live.py` | WS snapshot → live poll integration, feed state transitions, REST fallback, stale detection |
+
+The `tests/` folder also contains **diagnostic scripts** (`analyse_today_paper.py`, `diagnose_index_signals.py`, `sweep_stop_loss.py`, etc.) that run against real `out/` data for calibration. They are not part of the test suite.
 
 ---
 
@@ -745,8 +851,10 @@ python3 -m unittest discover -s tests       # 87 tests, ~1 s, no network
 | `not a trading weekday or session is over` | Normal after hours. Use `--asof` to replay or `--force` to override |
 | Dashboard badge red (stale) | Scanner not running — `./scripts/autostart.sh status` and check err log |
 | No index signals firing | Indices are more selective (2.5 ATR distance gate). They fire on sharp directional moves, not in ranging/mid-session conditions |
-| Paper trader not trading anything | Check `logs/quantedge.log` for `📋 PAPER` messages. Signals may be failing `MIN_ENTRY_PX=3`, `MIN_STOP_PCT=5%`, or `LOSS_LIMIT_RS=5000` gates |
-| Paper position losing more than Rs 5,000 | Gap-down slippage: option gapped below the stop level before the 5-second poll caught it. This is real slippage, correctly modelled |
+| Paper trader not trading anything | Check `logs/quantedge.log` for `📋 PAPER` messages. Signals may be failing `MIN_ENTRY_PX=3`, `MIN_STOP_PCT=5%`, or `LOSS_LIMIT_RS=1000` gates. Also check for `⚠ Daily loss limit active`. |
+| Paper position losing more than Rs 1,000 | Gap-down slippage: option gapped below the stop level before the 5-second poll caught it. This is real slippage, correctly modelled |
+| Dashboard engine pill amber | WebSocket feed has stale instruments. Check `[WS]` lines in `quantedge.err.log`. REST fallback is active. |
+| `[WS] stale → REST fallback` repeated | Possible network or Dhan WS endpoint issue. Set `ws_enabled = False` in config to stay on REST-only. |
 | `Cannot bind 127.0.0.1:8080` | Old dashboard still running — `lsof -nP -iTCP:8080 \| awk 'NR>1{print $2}' \| xargs kill` |
 | `non-default argument follows default argument` | Old papertrader.py with wrong dataclass field ordering — upgrade to latest code |
 | `tz-naive and tz-aware subtraction` | Old pending queue code — upgrade to latest code |
