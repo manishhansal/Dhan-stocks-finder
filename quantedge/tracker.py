@@ -231,6 +231,7 @@ PAPER_CANDLE_JOURNAL_FIELDS = [
     "pnl_rs", "outcome",
     "trail_count", "locked_pnl_rs",
     "running_pnl_rs", "running_capital",
+    "simulator_id",     # CANDLE_SIM_v1 (distinguishes from live paper journal LIVE_PAPER_v1)
 ]
 
 
@@ -739,6 +740,7 @@ def paper_report(
             "locked_pnl_rs"  : t.get("locked_pnl_rs", 0),
             "running_pnl_rs" : f"{running_pnl:.0f}",
             "running_capital": f"{starting_capital + running_pnl:.0f}",
+            "simulator_id"   : "CANDLE_SIM_v1",
         })
 
     out_dir.mkdir(exist_ok=True)

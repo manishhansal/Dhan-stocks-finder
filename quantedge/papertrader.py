@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import csv
 import json
+import uuid as _uuid
 from dataclasses import dataclass, field
 from datetime import time as _time
 from pathlib import Path
@@ -69,6 +70,7 @@ MIN_ENTRY_PX       = 3.0     # skip options trading < Rs 3/unit (penny options g
 MIN_STOP_PCT       = 5.0     # stop must be ≥ 5 % of option entry — prevents 1-2 tick stop-outs
 
 PAPER_JOURNAL_FIELDS = [
+    "trade_id",         # unique trade identifier (assigned at open)
     "date", "entry_time", "exit_time",
     "side", "symbol", "contract",
     "entry_px", "exit_px", "lot_size", "cost_rs",
@@ -79,6 +81,9 @@ PAPER_JOURNAL_FIELDS = [
     "trail_activated", "trail_count", "locked_pnl_rs",
     "rank", "quality", "rvol", "spread_pct",
     "running_pnl_rs", "running_capital",
+    "max_risk_rs",      # (entry_px - stop_px) × lot_size — ACTUAL configured risk
+    "execution_quality",  # LIVE_QUOTE, SIGNAL_BASED, etc.
+    "simulator_id",     # LIVE_PAPER_v1 (distinguishes from candle journal CANDLE_SIM_v1)
 ]
 
 
@@ -107,6 +112,9 @@ class PaperPosition:
 
     # Exchange segment for the option — used by priority LTP polling
     opt_segment: str = "NSE_FNO"
+
+    # Unique trade identity (assigned at open; immutable; "" for recovered/legacy trades)
+    trade_id: str = ""
 
     # Trailing configuration
     trail_step_rs: float = TRAIL_STEP_RS
@@ -301,9 +309,12 @@ class PaperTrader:
         except (OSError, ValueError):
             return trader
         # Restore running totals
-        trader.capital       = float(state.get("current_capital",    trader.starting_capital))
+        # Prefer available_capital (net of open-position costs, accurate after Step-4 format upgrade).
+        # Fall back to current_capital for old JSON where available_capital didn't exist.
+        trader.capital       = float(state.get("available_capital",
+                                               state.get("current_capital", trader.starting_capital)))
         trader.total_pnl_rs  = float(state.get("total_pnl_rs",       0.0))
-        trader.total_costs_rs= float(state.get("total_costs_rs",     0.0))
+        trader.total_costs_rs = 0.0  # will be summed from journal below; reset to avoid double-counting
         # Restore open positions
         for item in state.get("open_positions", []):
             try:
@@ -348,6 +359,85 @@ class PaperTrader:
                 continue   # skip corrupted entry; better to miss a position than crash
         if trader.positions:
             trader.log(f"  📋 PAPER RECOVERY: restored {len(trader.positions)} open position(s) from {path.name}")
+
+        # Restore today's closed trades from journal CSV so summary() shows correct trade counts
+        # after a restart. Capital and P&L totals are already restored from the JSON above;
+        # we just need self.closed populated for trade-count metrics.
+        journal_path = out_dir / "paper_journal.csv"
+        today_str = pd.Timestamp.now(tz=IST).strftime("%Y-%m-%d")
+        if journal_path.exists():
+            try:
+                with journal_path.open() as jf:
+                    for row in csv.DictReader(jf):
+                        if row.get("date") != today_str:
+                            continue
+                        try:
+                            entry_px   = float(row.get("entry_px", 0) or 0)
+                            exit_px    = float(row.get("exit_px", 0) or 0)
+                            lot        = int(row.get("lot_size", 1) or 1)
+                            cost_rs    = float(row.get("cost_rs", 0) or 0)
+                            # gross_pnl_rs is the new field; pnl_rs is the backward-compat alias
+                            gross_pnl  = float(row.get("gross_pnl_rs") or row.get("pnl_rs") or 0)
+                            trade_cost = float(row.get("trade_costs_rs", 0) or 0)
+                            net_pnl    = float(row.get("net_pnl_rs") or gross_pnl)
+
+                            hms = row.get("entry_time", "09:15:00")
+                            entry_time = pd.Timestamp.now(tz=IST).normalize() + pd.Timedelta(
+                                hours=int(hms[:2]), minutes=int(hms[3:5]), seconds=int(hms[6:8]))
+
+                            exit_hms = row.get("exit_time", "")
+                            if exit_hms:
+                                exit_time = pd.Timestamp.now(tz=IST).normalize() + pd.Timedelta(
+                                    hours=int(exit_hms[:2]), minutes=int(exit_hms[3:5]),
+                                    seconds=int(exit_hms[6:8]))
+                            else:
+                                exit_time = entry_time
+
+                            status_str = row.get("status", "OPEN")
+                            try:
+                                status = PaperOutcome(status_str)
+                            except ValueError:
+                                status = PaperOutcome.MARKET_CLOSE
+
+                            pos = PaperPosition(
+                                side          = row.get("side", "LONG"),
+                                symbol        = row.get("symbol", ""),
+                                contract_name = row.get("contract", ""),
+                                security_id   = "",
+                                entry_time    = entry_time,
+                                entry_px      = entry_px,
+                                lot_size      = lot,
+                                cost_rs       = cost_rs,
+                                profit_target_rs = trader.profit_target_rs,
+                                loss_limit_rs    = trader.loss_limit_rs,
+                                profit_target_px = float(row.get("profit_target_px", 0) or 0) or entry_px,
+                                stop_px          = float(row.get("stop_px", 0) or 0) or entry_px * 0.8,
+                                trail_step_rs    = trader.trail_step_rs,
+                                trade_id         = row.get("trade_id", ""),
+                                rank             = float(row.get("rank", 0) or 0),
+                                quality          = row.get("quality", ""),
+                                rvol             = float(row.get("rvol", 0) or 0),
+                                spread_pct       = float(row.get("spread_pct", 0) or 0),
+                                trail_count      = int(row.get("trail_count", 0) or 0),
+                                locked_pnl_rs    = float(row.get("locked_pnl_rs", 0) or 0),
+                            )
+                            pos.status       = status
+                            pos.exit_px      = exit_px
+                            pos.exit_time    = exit_time
+                            pos.pnl_rs       = gross_pnl
+                            pos.trade_costs_rs = trade_cost
+                            pos.net_pnl_rs   = net_pnl
+                            trader.closed.append(pos)
+                            # Sum costs from journal (may differ from JSON due to rounding)
+                            trader.total_costs_rs += trade_cost
+                        except (ValueError, TypeError, KeyError):
+                            continue   # skip corrupted rows
+            except (OSError, csv.Error):
+                pass  # journal missing or unreadable: use totals from JSON
+
+        if trader.closed:
+            trader.log(f"  📋 PAPER RECOVERY: restored {len(trader.closed)} closed trade(s) from journal for today")
+
         return trader
 
     def _calc_costs_rs(self, entry_px: float, exit_px: float, lot: int, opt_segment: str = "NSE_FNO") -> float:
@@ -709,6 +799,12 @@ class PaperTrader:
         entry_px = opt["entry"]
         cost_rs  = entry_px * lot
 
+        # Generate a unique, human-readable trade ID for ledger tracing
+        trade_id = (
+            f"{now.strftime('%Y%m%d')}_{sig.stock.symbol}_{sig.side[0]}_"
+            f"{now.strftime('%H%M%S')}_{str(_uuid.uuid4())[:8]}"
+        )
+
         pos = PaperPosition(
             side=sig.side,
             symbol=sig.stock.symbol,
@@ -735,6 +831,7 @@ class PaperTrader:
                 ),
                 2,
             ),
+            trade_id=trade_id,
             trail_step_rs=self.trail_step_rs,
             rank=sig.rank,
             quality=str(sig.opt_quality),
@@ -862,6 +959,9 @@ class PaperTrader:
             })
 
         # ── performance metrics ──────────────────────────────────────────────────
+        _deployed = int(sum(p.cost_rs for p in self.positions if p.is_open))
+        _equity   = int(self.capital + _deployed)   # starting_cap + realised_pnl = true equity
+
         net_pnls = [p.net_pnl_rs for p in self.closed]
         win_vals  = [v for v in net_pnls if v > 0]
         loss_vals = [v for v in net_pnls if v <= 0]
@@ -881,9 +981,10 @@ class PaperTrader:
         return {
             "asof"               : now.strftime("%Y-%m-%d %H:%M:%S"),
             "starting_capital"   : int(self.starting_capital),
-            "current_capital"    : int(self.capital),
-            "deployed_capital"   : int(sum(p.cost_rs for p in self.positions if p.is_open)),
-            "available_capital"  : int(self.capital),  # capital already net of deployed
+            "total_equity_rs"    : _equity,            # capital + deployed = true current equity
+            "current_capital"    : _equity,            # kept for backward compat; now = total equity
+            "deployed_capital"   : _deployed,
+            "available_capital"  : int(self.capital),  # capital after open-position cost
             "total_pnl_rs"       : int(self.total_pnl_rs),         # gross realised
             "total_costs_rs"     : round(self.total_costs_rs, 2),
             "net_realised_pnl_rs": int(self.total_pnl_rs - self.total_costs_rs),
@@ -914,6 +1015,8 @@ class PaperTrader:
                 "min_entry_px"       : MIN_ENTRY_PX,
                 "min_stop_pct"       : MIN_STOP_PCT,
                 "max_daily_loss_pct" : self.cfg.paper_max_daily_loss_pct,
+                "stop_model"         : "SIGNAL_DELTA_ADJUSTED",    # stop uses opt['stop'], not loss_limit_rs
+                "daily_loss_limit_rs": round(self._max_daily_loss_rs),
             },
         }
 
@@ -943,6 +1046,7 @@ class PaperTrader:
         for pos in sorted(self.closed, key=lambda p: p.entry_time):
             running_pnl += pos.pnl_rs
             rows.append({
+                "trade_id"        : pos.trade_id or f"legacy_{pos.entry_time.strftime('%H%M%S')}_{pos.symbol}",
                 "date"            : today_str,
                 "entry_time"      : pos.entry_time.strftime("%H:%M:%S"),
                 "exit_time"       : pos.exit_time.strftime("%H:%M:%S") if pos.exit_time else "",
@@ -969,6 +1073,9 @@ class PaperTrader:
                 "spread_pct"      : f"{pos.spread_pct:.2f}",
                 "running_pnl_rs"  : f"{running_pnl:.0f}",
                 "running_capital" : f"{self.starting_capital + running_pnl:.0f}",
+                "max_risk_rs"     : f"{max(0.0, (pos.entry_px - pos.stop_px) * pos.lot_size):.0f}",
+                "execution_quality": "LIVE_QUOTE",
+                "simulator_id"    : "LIVE_PAPER_v1",
             })
 
         with path.open("w", newline="") as f:
@@ -1006,3 +1113,81 @@ class PaperTrader:
             f"  trades {len(self.closed)} ({wins}W / {losses}L)"
             f"{open_str}{pending_str}{daily_limit_str}"
         )
+
+    def reconcile(self, now: pd.Timestamp) -> dict:
+        """Check invariants between in-memory state, journal CSV, and JSON snapshot.
+
+        Returns a dict with:
+          - ok: bool  (True = no discrepancies found)
+          - issues: list of issue descriptions
+          - journal_trade_count: int
+          - memory_trade_count: int
+          - journal_gross_pnl: float
+          - memory_gross_pnl: float
+          - capital_check_delta: float  (should be 0 if starting_capital + total_pnl == self.capital + deployed)
+        """
+        issues: list[str] = []
+
+        # 1. Count today's trades in journal
+        today_str = now.strftime("%Y-%m-%d")
+        journal_path = self.out_dir / "paper_journal.csv"
+        journal_trades: list[dict] = []
+        if journal_path.exists():
+            try:
+                with journal_path.open() as jf:
+                    for row in csv.DictReader(jf):
+                        if row.get("date") == today_str:
+                            journal_trades.append(row)
+            except (OSError, csv.Error):
+                issues.append("WARN: journal CSV unreadable during reconciliation")
+
+        j_count = len(journal_trades)
+        m_count = len(self.closed)
+        if j_count != m_count:
+            issues.append(
+                f"TRADE_COUNT_MISMATCH: journal={j_count} memory={m_count}"
+            )
+
+        # 2. P&L reconciliation
+        j_gross = sum(float(r.get("pnl_rs") or r.get("gross_pnl_rs") or 0) for r in journal_trades)
+        m_gross = sum(p.pnl_rs for p in self.closed)
+        if abs(j_gross - m_gross) > 1.0:   # allow Rs 1 rounding tolerance
+            issues.append(
+                f"PNL_MISMATCH: journal_gross={j_gross:.0f} memory_gross={m_gross:.0f} "
+                f"delta={j_gross - m_gross:.0f}"
+            )
+
+        # 3. Capital invariant: starting_capital + total_pnl_rs == self.capital + deployed_capital
+        deployed = sum(p.cost_rs for p in self.positions if p.is_open)
+        expected_capital = self.starting_capital + self.total_pnl_rs - deployed
+        capital_delta = self.capital - expected_capital
+        if abs(capital_delta) > 1.0:
+            issues.append(
+                f"CAPITAL_INVARIANT_BROKEN: capital={self.capital:.0f} "
+                f"expected={expected_capital:.0f} delta={capital_delta:.0f}"
+            )
+
+        # 4. No duplicate trade IDs among closed trades
+        ids = [p.trade_id for p in self.closed if p.trade_id]
+        if len(ids) != len(set(ids)):
+            from collections import Counter
+            dupes = [tid for tid, cnt in Counter(ids).items() if cnt > 1]
+            issues.append(f"DUPLICATE_TRADE_IDS: {dupes}")
+
+        result = {
+            "ok"                  : len(issues) == 0,
+            "issues"              : issues,
+            "timestamp"           : now.strftime("%Y-%m-%d %H:%M:%S"),
+            "journal_trade_count" : j_count,
+            "memory_trade_count"  : m_count,
+            "journal_gross_pnl"   : round(j_gross, 2),
+            "memory_gross_pnl"    : round(m_gross, 2),
+            "capital_check_delta" : round(capital_delta, 2),
+        }
+
+        if not result["ok"]:
+            self.log(f"  ⚠️  RECONCILIATION ALERT: {len(issues)} issue(s)")
+            for issue in issues:
+                self.log(f"     → {issue}")
+
+        return result

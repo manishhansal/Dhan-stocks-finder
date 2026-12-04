@@ -791,8 +791,17 @@ class LiveEngine:
             and (now - self._last_valid_quote[u.symbol]).total_seconds() > 20.0
         ]
         no_quote_syms = [u.symbol for u in self.universe if u.symbol not in self._last_valid_quote]
-        return {"asof": now.strftime("%Y-%m-%d %H:%M:%S"), "engine": "live", "scanned": len(self.universe),
-                "usable": len(self.ctx), "skipped": len(self.universe) - len(self.ctx), "errors": self.stats["quote_errors"],
+        return {"asof": now.strftime("%Y-%m-%d %H:%M:%S"), "engine": "live",
+                # Detailed coverage metrics (replaces the misleading single 'scanned' counter)
+                "universe_size"       : len(self.universe),
+                "last_poll_received"  : len([u for u in self.universe if u.symbol in self.quotes]),
+                "last_poll_usable"    : sum(1 for q in self.quotes.values() if q.ltp > 0),
+                "ctx_loaded"          : len(self.ctx),
+                # Legacy fields kept for backward compat with dashboards / existing consumers
+                # 'scanned' now = instruments with candle context (truly usable for signals)
+                # 'usable'  now = instruments with a live LTP > 0
+                "scanned": len(self.ctx), "usable": sum(1 for q in self.quotes.values() if q.ltp > 0),
+                "skipped": len(self.universe) - len(self.ctx), "errors": self.stats["quote_errors"],
                 "options_enabled": True, "no_option_reason": dict(self.dropped),
                 "feed_health": {
                     "stale_count": len(stale_syms),
@@ -955,6 +964,10 @@ def run_live(client: DhanClient, universe: list[FnoStock], cfg: Config, out_dir:
             # Close any open paper positions and do a final write before exiting
             paper.close_all(now, eng.active, eng.recent)
             paper.write(now, eng.active, eng.recent)
+            recon = paper.reconcile(now)
+            if not recon["ok"]:
+                for issue in recon["issues"]:
+                    print(f"  ⚠️ LEDGER: {issue}", file=sys.stderr)
             print(paper.render_heartbeat(now, eng.active, eng.recent), flush=True)
             print(f"{now:%H:%M:%S} live engine: reached {end:%H:%M}, stopping new signals.", flush=True)
             return 0
