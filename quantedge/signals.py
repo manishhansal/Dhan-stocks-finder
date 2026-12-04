@@ -1,0 +1,467 @@
+"""Intraday momentum + OI scoring on a stock-future's 5m candles (OI included per bar).
+
+Engines (7 total, regime-adaptive weights):
+  1. Trend        – ZLEMA(34) slope + position  [QuantEdge v0.3 / Pine]
+  2. Momentum     – ROC6 + ROC3 + RSI(7) + acceleration
+  3. Liquidity    – sweep-and-reverse (stop-hunt) + 20-bar structure breaks [QuantEdge v0.3]
+  4. Structure    – opening-range break + day high/low + prior-day high/low
+  5. Volume       – time-of-day relative volume × volume-weighted candle pressure
+  6. OI           – price vs OI z-scored (long buildup, short buildup, etc.)
+  7. VWAP         – session VWAP distance + slope
+
+Regime (QuantEdge v0.3 method) drives the weights and gates one of them:
+  COMPRESSION  → gates the signal (ranging, most time-stops occur here)
+  EXPANSION    → weights toward momentum + trend
+  TREND        → weights toward trend (highest)
+  RANGE        → balanced weights
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import numpy as np
+import pandas as pd
+
+from .config import Config
+from .states import OIState, RegimeState, SessionPhase
+from .universe import FnoStock
+
+
+def clip(x: float, lo: float = -100.0, hi: float = 100.0) -> float:
+    return float(max(lo, min(hi, x)))
+
+
+def _sign(x: float) -> float:
+    return 1.0 if x > 0 else -1.0 if x < 0 else 0.0
+
+
+# ---- helpers for the new engines ----
+
+def _zlema(src: pd.Series, length: int) -> pd.Series:
+    """Zero-Lag EMA: half the phase lag of a plain EMA.
+
+    Pine: zlema(src, len) => ta.ema(2*src - src[floor((len-1)/2)], len)
+    """
+    lag = (length - 1) // 2
+    return (2.0 * src - src.shift(lag).fillna(src)).ewm(span=length, adjust=False).mean()
+
+
+def _ut_trailing_stop(src: np.ndarray, n_loss: np.ndarray) -> np.ndarray:
+    """UT Bot ATR trailing stop (Super Confluence Engine).
+
+    Ratchets up during a bull run, ratchets down during a bear run, flips
+    side when price crosses through.  Pure-Python loop is fast enough for
+    ~400 bars × 221 instruments in the backtester (~0.03 s total).
+    """
+    xts = np.empty_like(src)
+    xts[0] = src[0]
+    for i in range(1, len(src)):
+        p, s, ps, nl = xts[i - 1], src[i], src[i - 1], n_loss[i]
+        if s > p and ps > p:
+            xts[i] = max(p, s - nl)
+        elif s < p and ps < p:
+            xts[i] = min(p, s + nl)
+        elif s > p:
+            xts[i] = s - nl
+        else:
+            xts[i] = s + nl
+    return xts
+
+
+# Regime-adaptive weights for the 7 engines.
+# Order: (trend, momentum, liquidity, structure, volume, oi, vwap)
+_REGIME_WEIGHTS: dict[RegimeState, tuple[float, ...]] = {
+    # Pine QuantEdge v0.3 weights, adapted for 7 engines (MTF replaced by Liquidity)
+    RegimeState.COMPRESSION: (0.12, 0.12, 0.18, 0.18, 0.10, 0.15, 0.15),
+    RegimeState.EXPANSION:   (0.20, 0.18, 0.12, 0.10, 0.15, 0.15, 0.10),
+    RegimeState.TREND:       (0.25, 0.18, 0.12, 0.10, 0.15, 0.10, 0.10),
+    RegimeState.RANGE:       (0.14, 0.14, 0.14, 0.14, 0.12, 0.17, 0.15),
+}
+
+
+@dataclass
+class Candidate:
+    symbol: str
+    lot_size: int
+    eq_security_id: str
+    bar_time: str
+    close: float
+    atr: float
+    composite: float                 # signed, -100..100
+    scores: dict[str, float]
+    oi_state: OIState
+    oi_30m_pct: float
+    oi_day_pct: float
+    price_day_pct: float
+    rvol: float
+    er: float
+    vwap_dist_atr: float
+    turnover_12: float
+    phase: SessionPhase = SessionPhase.EARLY
+    n_bars: int = 0
+    fails_long: list[str] = field(default_factory=list)
+    fails_short: list[str] = field(default_factory=list)
+    plan: dict[str, dict[str, float]] = field(default_factory=dict)
+    chain: dict | None = None
+    option: dict | None = None
+    mood_adj: float = 0.0
+    rel_strength: float = 0.0
+    final_score: float = 0.0
+    feats: dict[str, float] = field(default_factory=dict)
+    held_since: str | None = None
+
+    @property
+    def early(self) -> bool:
+        return self.phase == SessionPhase.EARLY
+
+    def passes(self, side: str) -> bool:
+        return not (self.fails_long if side == "LONG" else self.fails_short)
+
+
+def _oi_component(price_chg: float, z: float) -> float:
+    if abs(price_chg) < 0.0003:
+        return 0.0
+    mag = abs(z)
+    if price_chg > 0:
+        return clip(25 * mag) if z > 0 else clip(10 * mag)
+    return clip(-25 * mag) if z > 0 else clip(-10 * mag)
+
+
+def _oi_state(price_chg: float, oi_chg: float) -> OIState:
+    if abs(price_chg) < 0.0003 or abs(oi_chg) < 0.0005:
+        return OIState.NEUTRAL
+    if price_chg > 0:
+        return OIState.LONG_BUILDUP if oi_chg > 0 else OIState.SHORT_COVERING
+    return OIState.SHORT_BUILDUP if oi_chg > 0 else OIState.LONG_UNWINDING
+
+
+def analyze(stock: FnoStock, df: pd.DataFrame, cfg: Config, now: pd.Timestamp) -> Candidate | None:
+    """Score the last completed bar.  Returns None if data is unusable."""
+    if df is None or df.empty or "oi" not in df:
+        return None
+    bar = pd.Timedelta(minutes=cfg.interval_min)
+    df = df[(df.index + bar) <= now].copy()
+    if df.empty or (now - (df.index[-1] + bar)) > bar * cfg.max_stale_bars:
+        return None
+    df = df[df.volume >= 0]
+
+    day = pd.Series(df.index.date, index=df.index)
+    today = day.iloc[-1]
+    t = df[day == today]
+    prev = df[day != today]
+    if len(t) < cfg.first_signal_bars or prev.empty:
+        return None
+    if df.oi.isna().all() or pd.isna(t.oi.iloc[-1]) or t.oi.iloc[-1] <= 0:
+        return None
+
+    # ---- base series (full history) ----
+    tp = (df.high + df.low + df.close) / 3
+    cumv = df.volume.groupby(day).cumsum().replace(0, np.nan)
+    vwap = (tp * df.volume).groupby(day).cumsum() / cumv
+    pc = df.close.groupby(day).shift(1)
+    tr = pd.concat([df.high - df.low, (df.high - pc).abs(), (df.low - pc).abs()], axis=1).max(axis=1)
+    atr_s = tr.ewm(alpha=1 / cfg.atr_len, adjust=False).mean()
+
+    # Keep EMA9/21 for backward compat (backtester feats cache)
+    ema_f = df.close.ewm(span=cfg.ema_fast, adjust=False).mean()
+    ema_s = df.close.ewm(span=cfg.ema_slow, adjust=False).mean()
+
+    rsi_d = df.close.diff()
+    rsi_up = rsi_d.clip(lower=0).ewm(alpha=1 / cfg.rsi_len, adjust=False).mean()
+    rsi_dn = (-rsi_d.clip(upper=0)).ewm(alpha=1 / cfg.rsi_len, adjust=False).mean()
+    rsi_s = (100 - 100 / (1 + rsi_up / rsi_dn.replace(0, np.nan))).fillna(50.0)
+
+    atr = float(atr_s.iloc[-1])
+    close = float(t.close.iloc[-1])
+    if not atr > 0 or not close > 0:
+        return None
+    n = len(t)
+    early = n < cfg.early_bars
+    phase = SessionPhase.EARLY if early else SessionPhase.NORMAL
+    c = t.close.to_numpy()
+    cf = df.close.to_numpy()
+
+    def kback(k: int) -> float:
+        k = min(k, len(cf) - 1)
+        return float(cf[-1] - cf[-1 - k])
+
+    # ================================================================
+    # ENGINE 1: TREND — ZLEMA(34)  [QuantEdge v0.3]
+    # ================================================================
+    zl = _zlema(df.close, cfg.zlema_len)
+    zlema_slope_val = float((zl - zl.shift(cfg.zlema_slope_bars)).fillna(0).iloc[-1]) / atr
+    zlema_pos = _sign(close - float(zl.iloc[-1]))
+    trend = clip(35.0 * zlema_slope_val + 20.0 * zlema_pos)
+
+    # ================================================================
+    # ENGINE 2: MOMENTUM — ROC + RSI + acceleration
+    # ================================================================
+    roc6 = kback(cfg.roc_long) / atr
+    roc3 = kback(cfg.roc_short) / atr
+    rsi_c = clip((float(rsi_s.iloc[-1]) - 50) * 2.5)
+    roc6_full = (df.close - df.close.shift(cfg.roc_long)) / df.close.shift(cfg.roc_long) * 100
+    roc_accel = float((roc6_full - roc6_full.shift(1)).fillna(0).iloc[-1])
+    momentum = clip(0.5 * roc6 * 30 + 0.3 * roc3 * 40 + 0.2 * rsi_c + 0.1 * roc_accel * 10)
+
+    # ================================================================
+    # ENGINE 3: LIQUIDITY — sweeps + 20-bar structure breaks [QuantEdge v0.3]
+    #   sweep-and-reverse (stop-hunt) = strongest signal (±85)
+    #   clean structure break         = moderate signal (±25)
+    # ================================================================
+    prior_liq_low = df.low.shift(1).rolling(cfg.liq_len).min()
+    prior_liq_high = df.high.shift(1).rolling(cfg.liq_len).max()
+    bull_sweep_now = bool(
+        df.low.iloc[-1] < prior_liq_low.iloc[-1] and
+        df.close.iloc[-1] > prior_liq_low.iloc[-1] and
+        (prior_liq_low.iloc[-1] - df.low.iloc[-1]) >= atr * cfg.sweep_min_atr
+    )
+    bear_sweep_now = bool(
+        df.high.iloc[-1] > prior_liq_high.iloc[-1] and
+        df.close.iloc[-1] < prior_liq_high.iloc[-1] and
+        (df.high.iloc[-1] - prior_liq_high.iloc[-1]) >= atr * cfg.sweep_min_atr
+    )
+    bull_break_liq = bool(close > float(prior_liq_high.iloc[-1]))
+    bear_break_liq = bool(close < float(prior_liq_low.iloc[-1]))
+    liquidity_score = (85.0 if bull_sweep_now else -85.0 if bear_sweep_now else
+                       25.0 if bull_break_liq else -25.0 if bear_break_liq else 0.0)
+
+    # ================================================================
+    # ENGINE 4: STRUCTURE — opening range + day high/low + prior-day high/low
+    # ================================================================
+    vw = float(vwap.iloc[-1])
+    vwap_dist = (close - vw) / atr
+    vwap_slope = float(vwap.iloc[-1] - vwap.iloc[-4]) / atr if n >= 4 else 0.0
+    or_hi = float(t.high.iloc[:cfg.or_bars].max())
+    or_lo = float(t.low.iloc[:cfg.or_bars].min())
+    hh = t.high.cummax().shift(1)
+    ll = t.low.cummin().shift(1)
+    brk_up = bool((t.close > hh).iloc[-3:].any())
+    brk_dn = bool((t.close < ll).iloc[-3:].any())
+    d_hi, d_lo = float(t.high.max()), float(t.low.min())
+    pos = (close - d_lo) / (d_hi - d_lo) if d_hi > d_lo else 0.5
+    pday = prev[prev.index.date == prev.index.date.max()]
+    pdh, pdl = float(pday.high.max()), float(pday.low.min())
+    px_day = close / float(prev.close.iloc[-1]) - 1
+    long_part = (35 * (close > or_hi) + 40 * brk_up + 25 * max(0.0, (pos - 0.5) * 2) + 20 * (close > pdh))
+    short_part = (35 * (close < or_lo) + 40 * brk_dn + 25 * max(0.0, (0.5 - pos) * 2) + 20 * (close < pdl))
+    structure = clip(long_part - short_part)
+
+    # ================================================================
+    # ENGINE 5: VOLUME — RVOL × volume-weighted candle pressure
+    # ================================================================
+    s_er = np.r_[float(t.open.iloc[0]), c]
+    k_er = min(cfg.er_len, len(s_er) - 1)
+    path_er = float(np.abs(np.diff(s_er[-1 - k_er:])).sum())
+    er = abs(float(s_er[-1] - s_er[-1 - k_er])) / path_er if path_er > 0 else 0.0
+
+    last_t = t.index[-1].time()
+    pdays = pd.Series(prev.index.date, index=prev.index)
+    hist_cum = prev[[x <= last_t for x in prev.index.time]].volume.groupby(pdays).sum()
+    hist_cum = hist_cum[hist_cum > 0]
+    rvol_cum = float(t.volume.sum() / hist_cum.mean()) if len(hist_cum) else 0.0
+    slots = set(t.index[-3:].time)
+    hist_burst = prev[[x in slots for x in prev.index.time]].volume.groupby(pdays).sum()
+    hist_burst = hist_burst[hist_burst > 0]
+    rvol_burst = float(t.volume.iloc[-3:].sum() / hist_burst.mean()) if len(hist_burst) else 0.0
+    rvol = 0.6 * rvol_cum + 0.4 * rvol_burst
+    w = t.tail(6)
+    wv = float(w.volume.sum())
+    pressure = float((np.sign(w.close - w.open) * w.volume).sum() / wv) if wv > 0 else 0.0
+    volume = clip(pressure * (40 + 0.6 * clip((rvol - 1) * 50, 0, 100)))
+
+    # ================================================================
+    # ENGINE 6: OI — price vs OI, z-scored against own history
+    # ================================================================
+    oi_now = float(t.oi.iloc[-1])
+    oi_ref = df.oi.iloc[-1 - min(cfg.roc_long, len(df) - 1)]
+    oi_30 = oi_now / float(oi_ref) - 1 if oi_ref and oi_ref > 0 else 0.0
+    px_ref = float(df.close.iloc[-1 - min(cfg.roc_long, len(df) - 1)])
+    px_30 = close / px_ref - 1
+    oi_base = prev.oi.dropna()
+    oi_base = float(oi_base.iloc[-1]) if len(oi_base) else float(t.oi.dropna().iloc[0])
+    oi_day = oi_now / oi_base - 1 if oi_base > 0 else 0.0
+    sd6 = float(df.oi.pct_change(cfg.roc_long).std())
+    if not sd6 > 0:
+        z30 = zday = 0.0
+    else:
+        z30 = float(np.clip(oi_30 / sd6, -4, 4))
+        zday = float(np.clip(oi_day / (sd6 * np.sqrt(max(n, 1) / cfg.roc_long)), -4, 4))
+    oi_score = clip(0.6 * _oi_component(px_30, z30) + 0.4 * _oi_component(px_day, zday))
+    oi_state = _oi_state(px_30, oi_30)
+
+    # ================================================================
+    # ENGINE 7: VWAP — distance + slope
+    # ================================================================
+    vwap_score = clip(25 * _sign(vwap_dist) + 20 * vwap_dist + 40 * vwap_slope)
+
+    # ================================================================
+    # REGIME DETECTION  [QuantEdge v0.3 — 4 states]
+    # ================================================================
+    er_regime_path = abs(df.close.diff()).rolling(cfg.er_len_regime).sum().replace(0.0, np.nan)
+    er_regime_net = abs(df.close - df.close.shift(cfg.er_len_regime))
+    er_regime_val = float((er_regime_net / er_regime_path).fillna(0.0).iloc[-1])
+    atr_avg_r = atr_s.rolling(cfg.atr_regime_len).mean().replace(0.0, np.nan)
+    curr_atr_ratio = float((atr_s / atr_avg_r).fillna(1.0).iloc[-1])
+    curr_slope_abs = abs(zlema_slope_val)
+    _compression = curr_atr_ratio < cfg.compress_thr
+    _expansion = curr_atr_ratio > cfg.expand_thr
+    _trend_flag = curr_slope_abs > cfg.trend_slope_thr and er_regime_val > cfg.er_regime_thr
+    regime = (RegimeState.COMPRESSION if _compression else
+              RegimeState.EXPANSION   if _expansion   else
+              RegimeState.TREND       if _trend_flag  else
+              RegimeState.RANGE)
+
+    # ================================================================
+    # UT BOT ATR TRAILING STOP  [Super Confluence Engine]
+    # ================================================================
+    ut_n_loss = (atr_s * cfg.ut_multiplier).to_numpy()
+    ut_xts = _ut_trailing_stop(df.close.to_numpy(), ut_n_loss)
+    ut_long_state = bool(close > ut_xts[-1])
+    ut_short_state = bool(close < ut_xts[-1])
+
+    # ================================================================
+    # REGIME-ADAPTIVE COMPOSITE (7 engines)
+    # ================================================================
+    wt, wm, wl, ws, wv, wo, wvwap = _REGIME_WEIGHTS[regime]
+    composite = clip(wt * trend + wm * momentum + wl * liquidity_score + ws * structure
+                     + wv * volume + wo * oi_score + wvwap * vwap_score)
+
+    # Aligned count: how many of 7 engines agree with the composite direction
+    s_dir = 1.0 if composite > 0 else -1.0
+    aligned_count = sum([
+        1 if s_dir * trend > 0 else 0,
+        1 if s_dir * momentum > 0 else 0,
+        1 if s_dir * liquidity_score > 0 else 0,
+        1 if s_dir * structure > 0 else 0,
+        1 if s_dir * volume > 0 else 0,
+        1 if s_dir * oi_score > 0 else 0,
+        1 if s_dir * vwap_score > 0 else 0,
+    ])
+
+    scores = {"momentum": momentum, "oi": oi_score, "structure": structure,
+              "volume": volume, "trend": trend, "vwap": vwap_score, "liquidity": liquidity_score}
+
+    turnover = float((t.close * t.volume).tail(12).sum())
+    min_turnover = cfg.min_turnover_12bars * min(n, 12) / 12
+    ema_spread = float(ema_f.iloc[-1] - ema_s.iloc[-1]) / atr
+
+    cand = Candidate(
+        symbol=stock.symbol, lot_size=stock.lot_size, eq_security_id=stock.eq_security_id,
+        bar_time=t.index[-1].strftime("%H:%M"), close=close, atr=atr, composite=composite,
+        scores=scores, oi_state=oi_state, oi_30m_pct=oi_30 * 100, oi_day_pct=oi_day * 100,
+        price_day_pct=px_day * 100, rvol=rvol_cum, er=er, vwap_dist_atr=vwap_dist, turnover_12=turnover,
+        phase=phase, n_bars=n,
+    )
+
+    cand.feats = {
+        # core gates
+        "composite": composite, "vwap_dist": vwap_dist, "px_day": px_day, "rvol": rvol_cum,
+        "er": er, "oi_score": oi_score, "turnover": turnover, "n": n, "early": float(early),
+        "roc6": roc6, "min_turnover": min_turnover,
+        # backward compat (cached backtester feats use this key)
+        "ema_diff": float(ema_f.iloc[-1] - ema_s.iloc[-1]),
+        "ema_spread": ema_spread,
+        # new engine features
+        "zlema_slope": zlema_slope_val,
+        "zlema_above": float(close > float(zl.iloc[-1])),
+        "liquidity_score": liquidity_score,
+        "bull_sweep": float(bull_sweep_now),
+        "bear_sweep": float(bear_sweep_now),
+        # regime detection
+        "regime": regime,
+        "atr_ratio": curr_atr_ratio,
+        "er_regime": er_regime_val,
+        # UT Bot state
+        "ut_long": float(ut_long_state),
+        "ut_short": float(ut_short_state),
+        # engine alignment
+        "aligned_count": float(aligned_count),
+    }
+
+    for side, s in (("LONG", 1.0), ("SHORT", -1.0)):
+        f = gate_fails(cand.feats, side, cfg, str(oi_state))
+        (cand.fails_long if s > 0 else cand.fails_short).extend(f)
+        lows, highs = t.low.iloc[-6:].min(), t.high.iloc[-6:].max()
+        swing = float(lows if s > 0 else highs)
+        risk = abs(close - swing) + cfg.stop_atr_buffer * atr
+        risk = min(max(risk, cfg.min_risk_atr * atr), cfg.max_risk_atr * atr) * cfg.risk_scale
+        cand.plan[side] = {
+            "entry": close, "stop": close - s * risk,
+            "t1": close + s * cfg.t1_r * risk, "t2": close + s * cfg.t2_r * risk, "risk": risk,
+        }
+    cand.final_score = abs(composite)
+    return cand
+
+
+def gate_fails(g: dict, side: str, cfg: Config, oi_state: str = "") -> list[str]:
+    """Hard "highly profitable, highly active" gates.
+
+    Shared by analyze() and the backtester so both use identical rules.
+    Five layers, in order of importance:
+      1. Core momentum gates (unchanged)
+      2. Regime filter (QuantEdge v0.3) — blocks COMPRESSION
+      3. Engine alignment (QuantEdge v0.3 minAlignedEngines)
+      4. UT Bot state (Super Confluence) — right side of ATR trailing stop
+      5. ZLEMA trend alignment (replaces EMA9/21)
+    """
+    s = 1.0 if side == "LONG" else -1.0
+    early = bool(g["early"])
+    composite, vwap_dist, roc6, er = g["composite"], g["vwap_dist"], g["roc6"], g["er"]
+    f: list[str] = []
+
+    # ---- core gates (unchanged) ----
+    min_comp = cfg.min_composite + (cfg.early_extra_composite if early else 0.0)
+    min_rvol = max(cfg.min_rvol_cum, cfg.early_min_rvol) if early else cfg.min_rvol_cum
+    if s * composite < min_comp:
+        f.append(f"composite {composite:+.0f}" + (" (early: stricter)" if early else ""))
+    if s * vwap_dist <= 0:
+        f.append("wrong side of VWAP")
+    if s * vwap_dist > cfg.max_vwap_dist_atr:
+        f.append("extended from VWAP")
+    if early:
+        if s * g["px_day"] <= 0:
+            f.append("against the opening gap / prior close")
+    else:
+        # ZLEMA alignment replaces EMA9/21 (less lag, more precise entry)
+        # Falls back to ema_diff when zlema_slope is not in cached feats (backward compat)
+        zlema_v = g.get("zlema_slope", g.get("ema_diff", 0.0))
+        if s * zlema_v <= 0:
+            f.append("ZLEMA trend not aligned")
+    if s * roc6 < cfg.min_roc_atr:
+        f.append(f"6-bar move {roc6:+.2f} ATR")
+    if g["rvol"] < min_rvol:
+        f.append(f"RVOL {g['rvol']:.2f}")
+    if g["n"] >= 3 and er < cfg.min_er:
+        f.append(f"choppy ER {er:.2f}")
+    if s * g["oi_score"] < cfg.min_oi_score:
+        f.append(f"OI score {s * g['oi_score']:+.0f} < {cfg.min_oi_score:.0f} ({oi_state}, weak vs its own history)")
+    if g["turnover"] < g["min_turnover"]:
+        f.append("illiquid")
+
+    # ---- NEW GATE 1: Regime filter — block COMPRESSION (QuantEdge v0.3) ----
+    # Compression = ranging market; most time-stopped signals occur here.
+    if cfg.use_regime_filter and g.get("regime") == RegimeState.COMPRESSION:
+        f.append(f"COMPRESSION regime (ATR ratio {g.get('atr_ratio', 0):.2f} < {cfg.compress_thr}): skip ranging signal")
+
+    # ---- NEW GATE 2: Minimum engine alignment (QuantEdge v0.3 minAlignedEngines = 4) ----
+    if cfg.use_min_engines:
+        aligned = int(g.get("aligned_count", 7))  # 7 = safe default for old cached feats
+        if aligned < cfg.min_aligned:
+            f.append(f"only {aligned}/7 engines aligned (need {cfg.min_aligned} for high-quality signal)")
+
+    # ---- NEW GATE 3: UT Bot ATR trailing stop (Super Confluence Engine) ----
+    # Price must be on the right side of the ATR trailing stop.
+    # Default True when the key is absent (backward compat with old cached feats).
+    if cfg.use_ut_bot and not early:
+        if s > 0 and not bool(g.get("ut_long", True)):
+            f.append("UT Bot: price below ATR trailing stop (not in bull state)")
+        elif s < 0 and not bool(g.get("ut_short", True)):
+            f.append("UT Bot: price above ATR trailing stop (not in bear state)")
+
+    return f
+
+
+def select_top(cands: list[Candidate], side: str, n: int) -> list[Candidate]:
+    pool = [c for c in cands if c.passes(side)]
+    pool.sort(key=lambda c: c.final_score, reverse=True)
+    return pool[:n]
