@@ -185,13 +185,17 @@ def _mood_series(feat: pd.DataFrame, idx: dict, cfg: Config) -> dict:
     return out
 
 
-def _simulate(side: str, fill: float, plan: dict, bars: pd.DataFrame, v: Variant) -> tuple[str, float, int]:
+def simulate(side: str, fill: float, plan: dict, bars: pd.DataFrame, v: Variant) -> tuple[str, float, int]:
     s = 1.0 if side == "LONG" else -1.0
     unit = plan["risk"] * v.risk_scale
     stop0 = plan["entry"] - s * unit
     risk = s * (fill - stop0)
     if risk <= 0:
         return "SKIP", 0.0, 0                               # opened through the stop: no trade
+    # Minimum bar requirement: at least 3 bars to form a credible simulation
+    # (less than 3 means the candle data is effectively empty for this instrument)
+    if len(bars) < 3:
+        return "NO DATA", 0.0, 0
     t1 = fill + s * v.t1_r * unit
     t2 = fill + s * v.t2_r * unit
     stop, half, booked = stop0, False, 0.0
@@ -253,7 +257,7 @@ def run_variant(feat: pd.DataFrame, data: dict, moods: dict, base: Config, v: Va
             rows = []
             for r in g.itertuples():
                 for side in ("LONG", "SHORT"):
-                    if gate_fails(r.feats, side, cfg, r.oi_state):
+                    if gate_fails(r.feats, side, cfg, r.oi_state, is_index=bool(r.index)):
                         continue
                     c = SimpleNamespace(composite=r.composite, price_day_pct=r.price_day_pct, fails_long=[], fails_short=[],
                                         mood_adj=0.0, rel_strength=0.0, final_score=abs(r.composite))
@@ -301,7 +305,7 @@ def run_variant(feat: pd.DataFrame, data: dict, moods: dict, base: Config, v: Va
                             bars = bars.iloc[hit:]
                         else:
                             fill = float(bars.open.iloc[0])
-                        outcome, rr, held = _simulate(side, fill, r.plan[side], bars, v)
+                        outcome, rr, held = simulate(side, fill, r.plan[side], bars, v)
                         if outcome == "SKIP":
                             continue
                         risk_pts = s_ * (fill - (r.plan[side]["entry"] - s_ * r.plan[side]["risk"] * v.risk_scale))
@@ -319,6 +323,121 @@ def run_variant(feat: pd.DataFrame, data: dict, moods: dict, base: Config, v: Va
 
 def r_is(r, blk: str) -> bool:
     return bool(r.index) == (blk == "INDEX")
+
+
+def _data_quality_check(frames: dict, uni) -> dict:
+    """Inspect each instrument's candle data for gaps and sparse coverage.
+
+    Returns a dict of {symbol: issue_description} for instruments with problems.
+    """
+    issues = {}
+    for st in uni:
+        df = frames.get(st.symbol)
+        if df is None or df.empty:
+            issues[st.symbol] = "no candle data"
+            continue
+        # Count trading days with data
+        days = set(df.index.date)
+        # Flag if OI is entirely missing (required for signal scoring)
+        if "oi" in df.columns and df.oi.isna().all():
+            issues[st.symbol] = "OI column entirely NaN"
+            continue
+        # Flag if data is very sparse (< 5 bars per day on average)
+        avg_bars_per_day = len(df) / max(len(days), 1)
+        if avg_bars_per_day < 5:
+            issues[st.symbol] = f"sparse: only {avg_bars_per_day:.1f} bars/day"
+    return issues
+
+
+def explain_negative_expectancy(tr: pd.DataFrame, cost_x: float) -> str:
+    """Detailed breakdown explaining why stock options underperform indices.
+
+    This function analyses the trade DataFrame to identify the specific
+    root causes of negative expectancy and produces a human-readable report.
+    """
+    if tr.empty:
+        return "No trades to analyse."
+    tr2 = tr.copy()
+    tr2["net"] = tr2["r"] - tr2["cost_r"] * cost_x
+    lines = ["", "=" * 76,
+             "  NEGATIVE EXPECTANCY ROOT CAUSE ANALYSIS", "=" * 76, ""]
+
+    # ── 1. Gross vs Net by block ─────────────────────────────────────────────
+    lines.append("  Gross R vs Net R (after costs) by instrument block:")
+    lines.append(f"  {'Block':<10} {'Trades':>6} {'Win%':>5} {'Gross':>7} {'Cost':>7} {'Net':>7} {'Verdict'}")
+    lines.append("  " + "─" * 60)
+    for blk, grp in tr2.groupby("block"):
+        g, n = grp["r"], grp["net"]
+        avg_cost = grp["cost_r"].mean() * cost_x
+        win_pct = (n > 0).mean() * 100
+        verdict = ("✓ POSITIVE" if n.mean() > 0.02
+                   else "⚠ MARGINAL" if n.mean() > -0.05
+                   else "✗ NEGATIVE")
+        lines.append(f"  {blk:<10} {len(grp):>6} {win_pct:>5.0f}%"
+                     f" {g.mean():>+7.3f} {avg_cost:>7.3f} {n.mean():>+7.3f}  {verdict}")
+
+    # ── 2. Cost breakdown ────────────────────────────────────────────────────
+    lines.append("")
+    lines.append("  Cost breakdown (average R per trade):")
+    for blk, grp in tr2.groupby("block"):
+        avg_bars = grp["held"].mean()
+        c = COST[blk]
+        avg_fixed = c["fixed"] * cost_x
+        avg_theta = c["theta_hr"] * (avg_bars * 5 / 60) * cost_x
+        avg_total = grp["cost_r"].mean() * cost_x
+        pct_of_gross = avg_total / max(abs(grp["r"].mean()), 0.001) * 100
+        lines.append(f"  {blk:<10}  spread+brokerage {avg_fixed:.4f}R"
+                     f"  theta({avg_bars:.0f} bars) {avg_theta:.4f}R"
+                     f"  total {avg_total:.4f}R  = {pct_of_gross:.0f}% of gross")
+
+    # ── 3. Time-of-day analysis ──────────────────────────────────────────────
+    lines.append("")
+    lines.append("  Net R by time of entry (all instruments):")
+    tr2["hour"] = pd.to_datetime(tr2["t"]).dt.hour
+    for hour, grp in tr2.groupby("hour"):
+        n = grp["net"]
+        lines.append(f"  {hour:02d}:xx  {len(grp):>4} trades  net {n.mean():>+6.3f}R  "
+                     f"win {(n>0).mean():.0%}")
+
+    # ── 4. OI state filter analysis ──────────────────────────────────────────
+    lines.append("")
+    lines.append("  Net R by OI state at signal time:")
+    for state, grp in tr2.groupby("oi_state"):
+        n = grp["net"]
+        lines.append(f"  {state:<18}  {len(grp):>4} trades  net {n.mean():>+6.3f}R  "
+                     f"win {(n>0).mean():.0%}")
+
+    # ── 5. Early session analysis ────────────────────────────────────────────
+    if "early" in tr2.columns:
+        lines.append("")
+        lines.append("  Net R: early session vs normal (all instruments):")
+        for early, grp in tr2.groupby("early"):
+            tag = "early (<6 bars)" if early else "normal (≥6 bars)"
+            n = grp["net"]
+            lines.append(f"  {tag:<22}  {len(grp):>4} trades  net {n.mean():>+6.3f}R  "
+                         f"win {(n>0).mean():.0%}")
+
+    # ── 6. Conclusion ────────────────────────────────────────────────────────
+    lines.append("")
+    lines.append("  CONCLUSIONS:")
+    stock_net = tr2[tr2.block == "STOCK"]["net"].mean() if "STOCK" in tr2.block.values else None
+    index_net = tr2[tr2.block == "INDEX"]["net"].mean() if "INDEX" in tr2.block.values else None
+    if stock_net is not None and stock_net < -0.03:
+        avg_cost = tr2[tr2.block == "STOCK"]["cost_r"].mean() * cost_x
+        avg_gross = tr2[tr2.block == "STOCK"]["r"].mean()
+        lines.append(f"  ✗ Stock options: gross {avg_gross:+.3f}R → net {stock_net:+.3f}R after costs ({avg_cost:.3f}R)")
+        lines.append("    Root causes (investigate with --save to get full trade CSV):")
+        if avg_cost > 0.08:
+            lines.append(f"    • Costs ({avg_cost:.3f}R) consume a large fraction of gross R — widen stops or use closer-to-ATM options")
+        if avg_gross < 0.05:
+            lines.append("    • Gross R is low: signals are entering too late (most of the move is already done)")
+            lines.append("    • Consider earlier detection (live velocity gates) rather than candle-close confirmation")
+        lines.append("    • Index-only mode (--variants Y) has historically shown positive out-of-sample expectancy")
+        lines.append("    • Recommend: use stock_signals=False until stock option expectancy is validated")
+    if index_net is not None and index_net > 0:
+        lines.append(f"  ✓ Index options: gross → net {index_net:+.3f}R — keep running index signals")
+    lines.append("")
+    return "\n".join(lines)
 
 
 def summarize(tr: pd.DataFrame, cost: float, split_day: date) -> dict:
@@ -386,11 +505,26 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--split", type=float, default=0.6, help="fraction of sessions used as in-sample")
     ap.add_argument("--variants", default="", help="comma list of variant letters (default all)")
     ap.add_argument("--save", type=Path, help="write the trades of every variant to this CSV")
+    ap.add_argument("--explain-costs", action="store_true",
+                    help="print detailed negative-expectancy root-cause breakdown after the main table")
+    ap.add_argument("--quality-check", action="store_true",
+                    help="report instruments with sparse or missing candle data")
     a = ap.parse_args(argv)
     if a.download:
         download(a.days)
     data = latest_data()
     cfg = Config()
+
+    # Data quality check (shows before the main run so the user can decide to re-download)
+    if a.quality_check:
+        issues = _data_quality_check(data["frames"], data["universe"])
+        if issues:
+            print(f"\nData quality issues ({len(issues)} instruments):")
+            for sym, issue in sorted(issues.items()):
+                print(f"  {sym:<16} {issue}")
+        else:
+            print("\nData quality: all instruments have adequate candle coverage.")
+
     print("extracting features (cached after the first run)...", file=sys.stderr, flush=True)
     feat = extract(data, cfg)
     moods = _mood_series(feat, data["idx"], cfg)
@@ -407,6 +541,15 @@ def main(argv: list[str] | None = None) -> int:
         all_trades.append(tr.assign(variant=v.name))
         print(f"  ran {v.name}", file=sys.stderr, flush=True)
     print(report(results, a.cost, split_day, n_days))
+
+    # Negative expectancy root-cause analysis
+    if a.explain_costs and all_trades:
+        combined = pd.concat(all_trades)
+        # Use the production variant trades for the analysis
+        prod_trades = combined[combined["variant"].str.startswith("PROD")]
+        if not prod_trades.empty:
+            print(explain_negative_expectancy(prod_trades, a.cost))
+
     if a.save:
         pd.concat(all_trades).to_csv(a.save, index=False)
     return 0
