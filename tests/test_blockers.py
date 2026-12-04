@@ -517,6 +517,7 @@ class LiveEngineWsFeedIntegrationTests(unittest.TestCase):
         class MockFeed:
             def is_connected(self): return True
             def age_s(self): return 0.5     # fresh
+            def is_usable(self, stale_s): return self.is_connected() and self.age_s() < stale_s
             def snapshot(self):
                 return {"NSE_FNO": {"1000": {
                     "last_price": 1234.5, "volume": 999_999, "oi": 5_000_000,
@@ -552,6 +553,7 @@ class LiveEngineWsFeedIntegrationTests(unittest.TestCase):
         class StaleFeed:
             def is_connected(self): return True
             def age_s(self): return 999.0   # very stale
+            def is_usable(self, stale_s): return self.is_connected() and self.age_s() < stale_s
             def snapshot(self): raise AssertionError("stale feed snapshot called")
             def add_subscriptions(self, *a): pass
 

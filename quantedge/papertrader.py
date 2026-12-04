@@ -602,7 +602,7 @@ class PaperTrader:
             }.get(status, "✗")
 
             trail_note = ""
-            if pos.phase == "TRAILING" or pos.trail_count > 0 or status in ("TRAIL_STOP", "TRAIL_WEAK_EXIT"):
+            if pos.phase == PaperPhase.TRAILING or pos.trail_count > 0 or status in (PaperOutcome.TRAIL_STOP, PaperOutcome.TRAIL_WEAK_EXIT):
                 trail_note = (
                     f"  [trailed {pos.trail_count}× locked Rs {pos.locked_pnl_rs:,.0f}]"
                 )

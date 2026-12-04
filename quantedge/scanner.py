@@ -20,7 +20,7 @@ from .option_plan import pick_option
 from .frames import fetch_frame
 from .optionchain import chain_view, pick_expiry
 from .signals import Candidate, analyze, select_top
-from .states import PlanState, ScannerPhase
+from .states import PlanState, ScannerPhase, AuthRetryState
 from .universe import FnoStock, build_universe
 
 OUT_DIR = Path(__file__).resolve().parent.parent / "out"
@@ -394,10 +394,15 @@ def prepare_session(client: DhanClient, cfg: Config, symbols: str | None) -> lis
             return uni
         except DhanAuthError as e:
             auth_failures += 1
+            retry_state = (
+                AuthRetryState.FIRST_FAILURE     if auth_failures == 1 else
+                AuthRetryState.PERIODIC_REMINDER if auth_failures % _AUTH_NOTIFY_PERIOD == 0 else
+                AuthRetryState.SILENT_RETRY
+            )
             msg = "Dhan token invalid or expired. Update DHAN_ACCESS_TOKEN in .env (retrying every minute)."
             print(f"{now:%H:%M} {msg} [{e}]", flush=True)
             # Notify on first failure and every 10th to provide periodic reminders without spamming.
-            if auth_failures == 1 or auth_failures % _AUTH_NOTIFY_PERIOD == 0:
+            if retry_state in (AuthRetryState.FIRST_FAILURE, AuthRetryState.PERIODIC_REMINDER):
                 notify(msg)
             time.sleep(60)
             _load_dotenv(ENV_PATH, override=True)

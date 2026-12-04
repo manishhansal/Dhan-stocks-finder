@@ -32,7 +32,7 @@ from .option_plan import pick_option
 from .frames import fetch_frame
 from .optionchain import chain_view, pick_expiry
 from .signals import Candidate, _sign, analyze, clip
-from .states import BarAlignmentState, OIState, LivePositionStatus, OptionOIState, OptionQuality, SignalConfirmationState, T1Latch
+from .states import BarAlignmentState, OIState, LivePositionStatus, OptionOIState, OptionQuality, PollMode, SignalConfirmationState, T1Latch
 from .universe import FnoStock
 
 SESSION_MIN, LAST_BAR_MIN = 9 * 60 + 15, 15 * 60 + 25
@@ -426,6 +426,9 @@ class LiveEngine:
                       "ws_polls": 0, "rest_polls": 0}
         self.notify = notify or (lambda m: None)
         self.log = log
+        # Active quote-fetch mode: WS_ACTIVE when the WebSocket feed is usable, REST_FALLBACK otherwise.
+        # Set on every poll() call so the current mode is always observable.
+        self._poll_mode: PollMode = PollMode.REST_FALLBACK
         # paper-position priority option IDs: security_id → segment
         # Set by run_live before every poll so paper positions always get LTP updates
         self.paper_option_ids: dict[str, str] = {}
@@ -509,15 +512,15 @@ class LiveEngine:
     # -- quotes -------------------------------------------------------------------------------
     def poll(self, now: pd.Timestamp) -> bool:
         # ── P0 priority: use WebSocket feed if connected and fresh ────────────
-        if (self._feed is not None
-                and self._feed.is_connected()
-                and self._feed.age_s() < self.cfg.ws_stale_s):
+        if self._feed is not None and self._feed.is_usable(self.cfg.ws_stale_s):
+            self._poll_mode = PollMode.WS_ACTIVE
             data = self._feed.snapshot()
             self.ingest(data, now)
             self.stats["ws_polls"] += 1
             return True
 
         # ── Fallback: REST quote API ─────────────────────────────────────────
+        self._poll_mode = PollMode.REST_FALLBACK
         # Build the per-segment request dict (same as before)
         req: dict[str, set] = {"IDX_I": {int(self.cfg.nifty_id), int(self.cfg.banknifty_id), int(self.cfg.vix_id)}}
         for u in self.universe:
@@ -803,7 +806,7 @@ class LiveEngine:
                 "index_watch": [{k: v for k, v in w.items() if k != "_t"} for w in self.index_watch.values()],
                 "recent": [pick(s) | {"ended": s.ended.strftime("%H:%M:%S") if s.ended else None} for s in self.recent],
                 "stats": dict(self.stats), "candle_queue": len(self.queue),
-                "feed_mode": "websocket" if (self._feed and self._feed.is_connected()) else "rest",
+                "feed_mode": self._poll_mode,
                 "feed_age_s": round(self._feed.age_s(), 1) if self._feed else None}
 
     def write(self, now: pd.Timestamp, top: dict) -> bool:

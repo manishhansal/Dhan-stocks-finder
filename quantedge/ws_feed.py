@@ -49,6 +49,8 @@ try:
 except ImportError:
     _WEBSOCKETS_AVAILABLE = False
 
+from .states import FeedState
+
 # SSL context using certifi's CA bundle (required on macOS Python installs from python.org)
 import ssl as _ssl
 def _make_ssl_ctx() -> _ssl.SSLContext:
@@ -148,10 +150,13 @@ class DhanFeed:
         self._last_recv_mono: float = 0.0
         self._running = False
         self._thread: threading.Thread | None = None
+        # Current reconnect backoff (seconds); 2.0 initially, doubles on each failure, capped at 60.
+        self._backoff_s: float = 2.0
 
         # Telemetry
         self.stats: dict[str, int | float] = {
             "packets": 0, "errors": 0, "reconnects": 0, "subscribed": 0,
+            "backoff_s": 2.0,
         }
 
     # ── public API ───────────────────────────────────────────────────────────
@@ -182,6 +187,27 @@ class DhanFeed:
         if self._last_recv_mono == 0.0:
             return float("inf")
         return time.monotonic() - self._last_recv_mono
+
+    def feed_state(self, stale_s: float) -> FeedState:
+        """Return the current connection and health state.
+
+        stale_s: seconds without a received packet before the feed is considered STALE.
+        Callers should use this method (or is_usable) rather than assembling the
+        multi-part condition from _running / _connected / age_s() inline.
+        """
+        if not self._running:
+            return FeedState.STOPPED if self._thread is not None else FeedState.NOT_STARTED
+        if not self._connected:
+            return FeedState.CONNECTING
+        return FeedState.LIVE if self.age_s() < stale_s else FeedState.STALE
+
+    def is_usable(self, stale_s: float) -> bool:
+        """Return True when the feed is LIVE (connected and receiving recent packets).
+
+        Equivalent to feed_state(stale_s) == FeedState.LIVE.  Use this in poll()
+        and anywhere the previous three-part inline guard appeared.
+        """
+        return self.feed_state(stale_s) == FeedState.LIVE
 
     def snapshot(self) -> dict[str, dict[str, dict]]:
         """Return a shallow copy of the current quote data.
@@ -223,17 +249,20 @@ class DhanFeed:
         self._loop.run_until_complete(self._connect_loop())
 
     async def _connect_loop(self) -> None:
-        backoff = 2.0
+        self._backoff_s = 2.0
+        self.stats["backoff_s"] = self._backoff_s
         while self._running:
             try:
                 await self._session()
-                backoff = 2.0
+                self._backoff_s = 2.0
+                self.stats["backoff_s"] = self._backoff_s
             except Exception as e:
                 self._connected = False
                 self.stats["errors"] += 1
-                self._log(f"  ! DhanFeed: {type(e).__name__}: {e}. Reconnecting in {backoff:.0f}s…")
-                await asyncio.sleep(min(backoff, 60.0))
-                backoff = min(backoff * 2.0, 60.0)
+                self._log(f"  ! DhanFeed: {type(e).__name__}: {e}. Reconnecting in {self._backoff_s:.0f}s…")
+                await asyncio.sleep(min(self._backoff_s, 60.0))
+                self._backoff_s = min(self._backoff_s * 2.0, 60.0)
+                self.stats["backoff_s"] = self._backoff_s
                 self.stats["reconnects"] += 1
 
     async def _session(self) -> None:

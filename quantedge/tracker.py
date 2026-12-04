@@ -19,10 +19,26 @@ import pandas as pd
 
 from .config import Config
 from .dhan_client import IST, DhanClient, DhanError
-from .states import PaperOutcome, PaperPhase, TradeOutcome, TradePhase
+from .states import PaperOutcome, PaperPhase, TradeOutcome, TradePhase, CooldownState
 
 JOURNAL_FIELDS = ["date", "signal_time", "side", "symbol", "contract", "entry", "stop", "t1", "t2",
                   "outcome", "exit_price", "pnl_r", "pnl_rupees", "cost_r", "net_r", "pnl_budget"]
+
+
+def _cooldown_state_bt(key: tuple, closed_until: dict, now: pd.Timestamp) -> CooldownState:
+    """Re-entry cooldown state for a (side, symbol) key in the bar-by-bar backtest.
+
+    Mirrors PaperTrader._cooldown_state() but operates on paper_report's closed_until
+    dict rather than PaperTrader._stop_cooldown_until.  Using CooldownState here keeps
+    the cooldown semantics consistent across both the live paper trader and the candle
+    backtest instead of leaving the check as an implicit inline dict-membership test.
+
+    COOLING: a stop-out or trail-stop closed this (side, symbol) recently; re-entry blocked.
+    CLEAR:   cooldown has expired or was never set; the slot may be re-entered.
+    """
+    return (CooldownState.COOLING
+            if key in closed_until and now <= closed_until[key]
+            else CooldownState.CLEAR)
 
 
 def load_picks(out_dir: Path, day: date, cfg: Config | None = None) -> list[dict]:
@@ -548,7 +564,7 @@ def paper_report(
             if key in positions:
                 continue
             # re-entry gate: don't reopen until the prior trade's close bar has passed
-            if key in closed_until and ts <= closed_until[key]:
+            if _cooldown_state_bt(key, closed_until, ts) == CooldownState.COOLING:
                 continue
             if sig["cost"] > capital:
                 continue
@@ -601,9 +617,9 @@ def paper_report(
             # close_ts is used for capital-management timing (when to free the slot).
             # exit_ts is the actual exit bar, used in the journal close_time column.
             exit_ts  = close_ts   # actual bar where the trade exited
-            if res["outcome"] == "STOP_HIT":
+            if res["outcome"] == PaperOutcome.STOP_HIT:
                 close_ts = close_ts + pd.Timedelta(minutes=cfg.interval_min * 5)  # 25-min cooldown
-            elif res["outcome"] == "TRAIL_STOP":
+            elif res["outcome"] == PaperOutcome.TRAIL_STOP:
                 close_ts = close_ts + pd.Timedelta(minutes=cfg.interval_min * 3)  # 15-min trail cooldown
             capital -= sig["cost"]
             positions[key] = {

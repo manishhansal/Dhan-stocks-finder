@@ -23,7 +23,7 @@ import numpy as np
 import pandas as pd
 
 from .config import Config
-from .states import OIState, RegimeState, SessionPhase
+from .states import OIState, RegimeState, SessionPhase, UTBotState
 from .universe import FnoStock
 
 
@@ -318,6 +318,10 @@ def analyze(stock: FnoStock, df: pd.DataFrame, cfg: Config, now: pd.Timestamp) -
     ut_xts = _ut_trailing_stop(df.close.to_numpy(), ut_n_loss)
     ut_long_state = bool(close > ut_xts[-1])
     ut_short_state = bool(close < ut_xts[-1])
+    # Single three-state enum, preferred by gate_fails; legacy floats kept for pkl cache compat.
+    ut_state = (UTBotState.BULL if ut_long_state else
+                UTBotState.BEAR if ut_short_state else
+                UTBotState.FLAT)
 
     # ================================================================
     # REGIME-ADAPTIVE COMPOSITE (7 engines)
@@ -371,7 +375,8 @@ def analyze(stock: FnoStock, df: pd.DataFrame, cfg: Config, now: pd.Timestamp) -
         "regime": regime,
         "atr_ratio": curr_atr_ratio,
         "er_regime": er_regime_val,
-        # UT Bot state
+        # UT Bot state — single enum preferred by gate_fails; legacy floats for old pkl compat
+        "ut_state": ut_state,
         "ut_long": float(ut_long_state),
         "ut_short": float(ut_short_state),
         # engine alignment
@@ -473,10 +478,19 @@ def gate_fails(g: dict, side: str, cfg: Config, oi_state: str = "",
 
     # ---- NEW GATE 3: UT Bot ATR trailing stop ----
     if cfg.use_ut_bot and not early:
-        if s > 0 and not bool(g.get("ut_long", True)):
-            f.append("UT Bot: price below ATR trailing stop (not in bull state)")
-        elif s < 0 and not bool(g.get("ut_short", True)):
-            f.append("UT Bot: price above ATR trailing stop (not in bear state)")
+        ut_state = g.get("ut_state")
+        if ut_state is not None:
+            # New feats format: single UTBotState field (new pkl files and live path)
+            if s > 0 and ut_state != UTBotState.BULL:
+                f.append("UT Bot: price below ATR trailing stop (not in bull state)")
+            elif s < 0 and ut_state != UTBotState.BEAR:
+                f.append("UT Bot: price above ATR trailing stop (not in bear state)")
+        else:
+            # Legacy feats format: two separate float flags (old pkl cache files)
+            if s > 0 and not bool(g.get("ut_long", True)):
+                f.append("UT Bot: price below ATR trailing stop (not in bull state)")
+            elif s < 0 and not bool(g.get("ut_short", True)):
+                f.append("UT Bot: price above ATR trailing stop (not in bear state)")
 
     return f
 

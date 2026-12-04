@@ -329,6 +329,101 @@ class T1Latch(Enum):
     LATCHED = auto()   # T1 was crossed; permanently set; BREAKEVEN check is now active
 
 
+class FeedState(Enum):
+    """Connection and health state of DhanFeed (ws_feed.py).
+
+    Three internal primitives — _running, _connected, age_s() — combine to produce
+    this single observable state.  Callers should use feed_state(stale_s) or the
+    convenience method is_usable(stale_s) rather than assembling the condition inline.
+
+    Transition graph:
+        NOT_STARTED ──► CONNECTING   (start() called)
+        CONNECTING  ──► LIVE         (WebSocket handshake succeeds, packet received within stale_s)
+        LIVE        ──► STALE        (age_s() exceeds stale_s; still connected)
+        STALE       ──► LIVE         (fresh packet received)
+        LIVE/STALE  ──► CONNECTING   (connection dropped; reconnect loop running)
+        CONNECTING  ──► STOPPED      (stop() called)
+        LIVE/STALE  ──► STOPPED      (stop() called)
+    """
+
+    NOT_STARTED = auto()   # before start() is called; _thread is None
+    CONNECTING  = auto()   # background thread running, WebSocket not yet established
+    LIVE        = auto()   # connected and receiving packets within the stale threshold
+    STALE       = auto()   # connected but no packet received within the stale threshold
+    STOPPED     = auto()   # after stop() is called; _running is False
+
+
+class PollMode(StrEnum):
+    """Active quote-fetch mode in LiveEngine.poll() (live.py).
+
+    LiveEngine starts in REST_FALLBACK and switches to WS_ACTIVE when the DhanFeed
+    is usable (connected and not stale).  The mode is re-evaluated on every poll
+    via poll() and stored on self._poll_mode so it can be observed in the status
+    JSON and dashboard without reassembling the multi-part condition inline.
+
+    Transition:
+        REST_FALLBACK ──► WS_ACTIVE    (feed.is_usable() becomes True)
+        WS_ACTIVE     ──► REST_FALLBACK (feed disconnects, stales, or is None)
+
+    String values match the original "websocket" / "rest" literals written to
+    live_state.json so existing dashboards and monitoring scripts are unchanged.
+    """
+
+    WS_ACTIVE     = "websocket"
+    REST_FALLBACK = "rest"
+
+
+class UTBotState(StrEnum):
+    """UT Bot ATR trailing-stop direction (signals.py _ut_trailing_stop).
+
+    The UT Bot computes a ratcheting ATR trailing stop.  Price relative to the stop
+    determines whether the instrument is in a bull, bear, or flat (boundary) state.
+    Previously encoded as two separate floats (ut_long, ut_short) in cand.feats;
+    now a single three-state enum, stored as feats["ut_state"].
+
+    Transition rule (signals.analyze, computed every bar):
+        close > ut_xts[-1]  → BULL  (price above trailing stop; long bias)
+        close < ut_xts[-1]  → BEAR  (price below trailing stop; short bias)
+        close == ut_xts[-1] → FLAT  (exact boundary; rare on floating-point prices)
+
+    gate_fails() checks:
+        LONG side: requires BULL (or FLAT with benefit of doubt via legacy fallback)
+        SHORT side: requires BEAR (or FLAT)
+
+    Backward compatibility: feats["ut_long"] and feats["ut_state"] coexist in new
+    pkl files.  gate_fails() prefers ut_state when present and falls back to the
+    legacy ut_long / ut_short floats for pkl files produced before this change.
+    """
+
+    BULL = "BULL"   # price above ATR trailing stop → long bias
+    BEAR = "BEAR"   # price below ATR trailing stop → short bias
+    FLAT = "FLAT"   # price exactly on ATR trailing stop (boundary; rare)
+
+
+class AuthRetryState(Enum):
+    """State of the token-refresh retry loop in scanner.prepare_session.
+
+    prepare_session() loops indefinitely until the Dhan API accepts the token or
+    the trading session ends.  An integer counter tracks how many consecutive
+    DhanAuthError failures have occurred.  This enum makes the notification policy
+    explicit without leaving the semantics implicit in the numeric counter.
+
+    Transition rule (counter → state):
+        counter == 0                      → OK                (no failure yet)
+        counter == 1                      → FIRST_FAILURE     (notify immediately)
+        counter > 1, counter % N != 0    → SILENT_RETRY      (suppress duplicate notifications)
+        counter > 1, counter % N == 0    → PERIODIC_REMINDER (re-notify every N failures)
+
+    N = _AUTH_NOTIFY_PERIOD (10).  FIRST_FAILURE and PERIODIC_REMINDER both trigger
+    a macOS notification; SILENT_RETRY does not.
+    """
+
+    OK                = auto()   # no auth failure yet this session
+    FIRST_FAILURE     = auto()   # first failure; notify the user immediately
+    SILENT_RETRY      = auto()   # retrying without notification (avoid spam)
+    PERIODIC_REMINDER = auto()   # enough retries to send a periodic reminder
+
+
 class PlanState(Enum):
     """Freshness state of a cached option plan in the scanner's per-(side, symbol) plan memory.
 
