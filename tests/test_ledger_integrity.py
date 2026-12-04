@@ -165,7 +165,7 @@ class RestartTradeCountTests(unittest.TestCase):
             "running_capital"  : "76500",
             "simulator_id"     : "LIVE_PAPER_v1",
             "max_risk_rs"      : "2000",
-            "execution_quality": "LIVE_QUOTE",
+            "execution_quality": "LTP_ONLY",
         })
         path = tmp / "paper_journal.csv"
         with path.open("w", newline="") as f:
@@ -468,13 +468,17 @@ class ExecutionQualityTests(unittest.TestCase):
             self.assertEqual(rows[0].get("simulator_id", ""), "LIVE_PAPER_v1")
 
     def test_journal_contains_execution_quality(self):
-        """execution_quality must be LIVE_QUOTE in live paper trader journal."""
+        """execution_quality must be a valid ExecutionQuality enum value in live paper trader journal."""
         with tempfile.TemporaryDirectory() as d:
             tmp = Path(d)
             self._make_closed_trader(tmp)
             with (tmp / "paper_journal.csv").open() as f:
                 rows = list(csv.DictReader(f))
-            self.assertEqual(rows[0].get("execution_quality", ""), "LIVE_QUOTE")
+            from quantedge.states import ExecutionQuality
+            eq = rows[0].get("execution_quality", "")
+            valid_values = {str(v) for v in ExecutionQuality}
+            self.assertIn(eq, valid_values,
+                f"'{eq}' is not a valid ExecutionQuality value; got {valid_values}")
 
 
 # ─── 6. Stop risk disclosure tests ───────────────────────────────────────────

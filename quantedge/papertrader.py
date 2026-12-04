@@ -41,7 +41,7 @@ import pandas as pd
 
 from .config import Config
 from .dhan_client import IST
-from .states import CooldownState, LivePositionStatus, OptionQuality, PaperOutcome, PaperPhase
+from .states import CooldownState, ExecutionQuality, LivePositionStatus, OptionQuality, PaperOutcome, PaperPhase
 
 
 # ─── hard-coded defaults (overridable in PaperTrader.__init__) ───────────────────
@@ -70,20 +70,25 @@ MIN_ENTRY_PX       = 3.0     # skip options trading < Rs 3/unit (penny options g
 MIN_STOP_PCT       = 5.0     # stop must be ≥ 5 % of option entry — prevents 1-2 tick stop-outs
 
 PAPER_JOURNAL_FIELDS = [
-    "trade_id",         # unique trade identifier (assigned at open)
+    "trade_id",             # unique trade identifier (assigned at open)
     "date", "entry_time", "exit_time",
     "side", "symbol", "contract",
-    "entry_px", "exit_px", "lot_size", "cost_rs",
+    "entry_ask_recorded",   # ask price at entry (from option plan); may differ from entry_fill after slippage
+    "entry_fill",           # actual simulated fill price (ask + adverse slippage)
+    "exit_fill",            # actual simulated exit price (bid estimate or stop/trail level)
+    "entry_px", "exit_px",  # backward-compat aliases (= entry_fill, exit_fill)
+    "lot_size", "cost_rs",
     "profit_target_px", "stop_px",
+    "max_risk_rs",          # (entry_fill - stop_px) × lot_size — ACTUAL configured risk
+    "execution_quality",    # ExecutionQuality at entry: LIVE_BOOK_VALID, LTP_ONLY, etc.
+    "simulator_id",         # LIVE_PAPER_v1 (distinguishes from candle journal CANDLE_SIM_v1)
     "gross_pnl_rs", "trade_costs_rs", "net_pnl_rs",
-    "pnl_rs",           # kept for backward compat (= gross_pnl_rs)
+    "pnl_rs",               # kept for backward compat (= gross_pnl_rs)
+    "risk_breach_rs",       # > 0 when actual loss exceeded configured loss_limit_rs
     "status",
     "trail_activated", "trail_count", "locked_pnl_rs",
     "rank", "quality", "rvol", "spread_pct",
     "running_pnl_rs", "running_capital",
-    "max_risk_rs",      # (entry_px - stop_px) × lot_size — ACTUAL configured risk
-    "execution_quality",  # LIVE_QUOTE, SIGNAL_BASED, etc.
-    "simulator_id",     # LIVE_PAPER_v1 (distinguishes from candle journal CANDLE_SIM_v1)
 ]
 
 
@@ -147,6 +152,15 @@ class PaperPosition:
     quality: str = ""
     rvol: float = 0.0
     spread_pct: float = 0.0
+
+    # ── Execution quality tracking ────────────────────────────────────────────────
+    # Recorded at open (entry) time; used for journal and risk analysis.
+    entry_ask_recorded: float = 0.0        # ask price from option plan at entry
+    entry_fill: float = 0.0               # actual fill = ask + adverse slippage
+    exit_fill: float = 0.0                # actual exit fill (bid estimate or stop level)
+    execution_quality: str = ExecutionQuality.LTP_ONLY  # quality at entry
+    quote_age_s_at_entry: float = 0.0     # age of option quote in seconds at entry
+    risk_breach_rs: float = 0.0           # > 0 when actual loss > loss_limit_rs (breach amount)
 
     # ── helpers ──────────────────────────────────────────────────────────────────
     @property
@@ -237,7 +251,11 @@ class PaperPosition:
         self.exit_px   = exit_px
         self.exit_time = exit_time
         self.status    = status
-        self.pnl_rs    = round((exit_px - self.entry_px) * self.lot_size, 2)
+        # Round to nearest integer Rs so that sum(p.pnl_rs) == running_pnl_rs in the
+        # journal.  Using round(..., 2) previously allowed sub-rupee fractions (e.g.
+        # 1498.5) that accumulated into a 1–2 Rs discrepancy vs the integer-formatted
+        # journal column.  Integer rounding is the correct unit for retail P&L.
+        self.pnl_rs    = round((exit_px - self.entry_px) * self.lot_size)
         self.trade_costs_rs = round(trade_costs_rs, 2)
         self.net_pnl_rs = round(self.pnl_rs - trade_costs_rs, 2)
 
@@ -287,6 +305,11 @@ class PaperTrader:
         self._pending: dict[tuple, pd.Timestamp] = {}
         # LTP cache: security_id → latest LTP from any source
         self._extra_ltp: dict[str, float] = {}
+        # Per-instrument option LTP timestamp: security_id → pd.Timestamp of last received quote.
+        # Used to calculate quote_age_s at entry and to block stale-quote entries.
+        self._option_ltp_time: dict[str, pd.Timestamp] = {}
+        # Last reconciliation result (written to JSON for dashboard health display)
+        self._last_recon: dict = {"ok": True, "issues": [], "timestamp": ""}
         # Daily loss limit (Rs): computed from starting_capital × paper_max_daily_loss_pct
         self._max_daily_loss_rs: float = starting_capital * cfg.paper_max_daily_loss_pct / 100.0
 
@@ -481,13 +504,30 @@ class PaperTrader:
     def _open_count(self) -> int:
         return sum(1 for p in self.positions if p.is_open)
 
+    @property
+    def _aggregate_open_risk_rs(self) -> float:
+        """Sum of max_risk_rs across all currently open positions (Phase D gate)."""
+        return sum(
+            max(0.0, (p.entry_px - p.stop_px) * p.lot_size)
+            for p in self.positions if p.is_open
+        )
+
     # ── LTP resolution ───────────────────────────────────────────────────────────
-    def _refresh_ltp_cache(self, active: dict, recent: list) -> None:
+    def _refresh_ltp_cache(self, active: dict, recent: list, now: pd.Timestamp | None = None) -> None:
         for sig in list(active.values()) + recent:
             if sig.option and sig.option_ltp and sig.option_ltp > 0:
                 sid = str(sig.option.get("security_id", ""))
                 if sid:
                     self._ltp_cache[sid] = sig.option_ltp
+                    if now is not None:
+                        self._option_ltp_time[sid] = now
+
+    def _get_quote_age_s(self, security_id: str, now: pd.Timestamp) -> float:
+        """Return age of the last received option quote in seconds (∞ if never seen)."""
+        t = self._option_ltp_time.get(security_id)
+        if t is None:
+            return float("inf")
+        return (now - t).total_seconds()
 
     def _get_option_ltp(
         self, pos: "PaperPosition", active: dict, recent: list
@@ -557,7 +597,10 @@ class PaperTrader:
         ensuring the LTP is always fresh even after the signal fades from active/recent.
         """
         self._extra_ltp = extra_ltp or {}
-        self._refresh_ltp_cache(active, recent)
+        # Track freshness: any security_id arriving via extra_ltp is live right now
+        for sid in self._extra_ltp:
+            self._option_ltp_time[sid] = now
+        self._refresh_ltp_cache(active, recent, now)
         self._update_open_positions(now, active, recent)
         self._update_pending(now, active)
         self._try_open_positions(now, active)
@@ -641,7 +684,10 @@ class PaperTrader:
                     )
                 continue
 
-            # ── determine exit price ──────────────────────────────────────────────
+            # ── Phase C: determine exit price with bid-side slippage ─────────────────
+            # For LTP-based exits (MARKET_CLOSE), the market bid is typically below LTP
+            # by half the spread. Apply configurable adverse exit slippage.
+            exit_slippage_factor = 1.0 - self.cfg.paper_exit_slippage_pct / 100.0
             if status == PaperOutcome.STOP_HIT:
                 exit_px = min(ltp, pos.stop_px)         # gap-down slippage model
             elif status == PaperOutcome.TARGET_HIT:
@@ -654,7 +700,24 @@ class PaperTrader:
                 # Signal weakened — exit at the locked level (books exactly locked profit)
                 exit_px = pos.trail_stop_px
             else:
-                exit_px = ltp                            # MARKET_CLOSE at current LTP
+                # MARKET_CLOSE: apply bid-side slippage to the LTP
+                exit_px = round(ltp * exit_slippage_factor, 2)
+
+            # Phase D: Risk breach detection
+            # If the actual realised loss exceeds the configured loss_limit_rs, record it.
+            actual_pnl = round((exit_px - pos.entry_px) * pos.lot_size)
+            configured_max_loss = pos.loss_limit_rs  # the per-trade loss budget
+            risk_breach = max(0.0, -actual_pnl - configured_max_loss) if actual_pnl < 0 else 0.0
+            if risk_breach > 0:
+                self.log(
+                    f"  ⚠️  RISK BREACH"
+                    f"  {pos.side} {pos.symbol}  actual_loss Rs {-actual_pnl:,.0f}"
+                    f"  > configured Rs {configured_max_loss:,.0f}"
+                    f"  breach Rs {risk_breach:,.0f}"
+                    f"  reason {status}  exit {exit_px:.2f}"
+                )
+            pos.risk_breach_rs = round(risk_breach, 2)
+            pos.exit_fill = exit_px
 
             costs = self._calc_costs_rs(pos.entry_px, exit_px, pos.lot_size, pos.opt_segment)
             pos.close(exit_px, now, status, trade_costs_rs=costs)
@@ -796,8 +859,50 @@ class PaperTrader:
     def _open(self, sig, now: pd.Timestamp) -> None:
         opt      = sig.option
         lot      = opt["lot"]
-        entry_px = opt["entry"]
-        cost_rs  = entry_px * lot
+        entry_ask = opt["entry"]   # ask price from option plan (the ask-side quote)
+
+        # ── Phase C: Realistic entry fill with configurable slippage ─────────────────
+        # Apply adverse slippage above the ask (simulates market impact for a buy order).
+        # Default slippage = 0 (preserves existing test baselines; activate in Config).
+        slippage_rs_pu = entry_ask * self.cfg.paper_entry_slippage_pct / 100.0
+        entry_fill = round(entry_ask + slippage_rs_pu, 2)
+
+        # ── Phase E: Quote freshness check ───────────────────────────────────────────
+        # Determine execution quality and reject stale entries.
+        sid = str(opt.get("security_id", ""))
+        quote_age_s = self._get_quote_age_s(sid, now) if sid else float("inf")
+        spread_pct = opt.get("spread_pct", 0) or 0
+
+        if quote_age_s < float("inf") and quote_age_s <= self.cfg.paper_max_quote_age_s:
+            eq = ExecutionQuality.LIVE_BOOK_VALID
+        elif quote_age_s == float("inf"):
+            # Quote age unknown → came from option plan REST call, not live feed
+            eq = ExecutionQuality.LTP_ONLY
+        else:
+            # Quote age exceeded threshold — still open, but flag as stale
+            eq = ExecutionQuality.LIVE_BOOK_STALE
+            self.log(
+                f"  📋 PAPER ENTRY (stale quote {quote_age_s:.0f}s > {self.cfg.paper_max_quote_age_s:.0f}s)"
+                f"  {sig.side} {sig.stock.symbol}  {opt['name']}"
+                f"  entry {entry_ask:.2f}  — proceeding as LTP_ONLY"
+            )
+
+        cost_rs  = entry_fill * lot
+
+        # ── Phase D: Aggregate risk check ────────────────────────────────────────────
+        # If max_aggregate_risk_rs is configured, verify we don't exceed it.
+        if self.cfg.paper_max_aggregate_risk_rs > 0:
+            new_risk = max(0.0, (entry_fill - opt.get("stop", entry_fill * 0.85)) * lot)
+            current_aggregate = self._aggregate_open_risk_rs
+            if current_aggregate + new_risk > self.cfg.paper_max_aggregate_risk_rs:
+                self.log(
+                    f"  📋 PAPER SKIP (aggregate risk cap)"
+                    f"  {sig.side} {sig.stock.symbol}"
+                    f"  open_risk Rs {current_aggregate:,.0f}"
+                    f"  + new_risk Rs {new_risk:,.0f}"
+                    f"  > cap Rs {self.cfg.paper_max_aggregate_risk_rs:,.0f}"
+                )
+                return
 
         # Generate a unique, human-readable trade ID for ledger tracing
         trade_id = (
@@ -805,38 +910,45 @@ class PaperTrader:
             f"{now.strftime('%H%M%S')}_{str(_uuid.uuid4())[:8]}"
         )
 
+        stop_px = round(
+            max(
+                opt.get("stop", entry_fill * 0.85),   # signal's delta-adjusted stop
+                entry_fill * (1 - self.cfg.opt_max_loss_pct / 100),  # 35% max loss cap
+            ),
+            2,
+        )
+
         pos = PaperPosition(
             side=sig.side,
             symbol=sig.stock.symbol,
             contract_name=opt["name"],
-            security_id=str(opt.get("security_id", "")),
+            security_id=sid,
             opt_segment=opt.get("segment", "NSE_FNO"),
             entry_time=now,
-            entry_px=entry_px,
+            entry_px=entry_fill,          # fill price (ask + slippage) used for P&L
             lot_size=lot,
             cost_rs=cost_rs,
             profit_target_rs=self.profit_target_rs,
             loss_limit_rs=self.loss_limit_rs,
-            profit_target_px=round(entry_px + self.profit_target_rs / lot, 2),
+            profit_target_px=round(entry_fill + self.profit_target_rs / lot, 2),
             # ── SIGNAL-BASED STOP (fix for tight-stop bug) ───────────────────────────
             # Use the option plan's delta-adjusted stop price (opt["stop"]).
             # The flat budget formula (entry - Rs500/lot) creates stops of 1-3% for
             # expensive options — these get hit by bid-ask noise, not by real signals.
             # The signal stop is calibrated to delta × underlying risk (typically 10-25%).
             # Safety cap: never allow a loss > opt_max_loss_pct (35%) of the premium.
-            stop_px=round(
-                max(
-                    opt.get("stop", entry_px * 0.85),  # signal's delta-adjusted stop
-                    entry_px * (1 - self.cfg.opt_max_loss_pct / 100),  # 35% max loss cap
-                ),
-                2,
-            ),
+            stop_px=stop_px,
             trade_id=trade_id,
             trail_step_rs=self.trail_step_rs,
             rank=sig.rank,
             quality=str(sig.opt_quality),
             rvol=round(sig.ev.rvol, 2),
-            spread_pct=round(opt.get("spread_pct", 0), 2),
+            spread_pct=round(spread_pct, 2),
+            # Execution quality fields
+            entry_ask_recorded=entry_ask,
+            entry_fill=entry_fill,
+            execution_quality=str(eq),
+            quote_age_s_at_entry=round(quote_age_s if quote_age_s != float("inf") else -1.0, 1),
         )
         self.capital -= cost_rs
         self.positions.append(pos)
@@ -845,17 +957,18 @@ class PaperTrader:
             OptionQuality.SHORT_COVERING_BLAST: "✓✓ SC BLAST",
             OptionQuality.ABOVE_VWAP:           "✓  ABOVE VWAP",
         }.get(sig.opt_quality, str(sig.opt_quality) or "UNKNOWN")
-        actual_loss = max(0.0, (entry_px - pos.stop_px) * lot)
-        loss_pu_pct = (entry_px - pos.stop_px) / entry_px * 100
+        actual_loss = max(0.0, (entry_fill - pos.stop_px) * lot)
+        loss_pu_pct = (entry_fill - pos.stop_px) / entry_fill * 100 if entry_fill > 0 else 0
 
+        slippage_note = f"  entry_ask {entry_ask:.2f} → fill {entry_fill:.2f}" if entry_fill != entry_ask else ""
         self.log(
             f"  📋 PAPER OPEN"
             f"  {sig.side} {sig.stock.symbol}  {opt['name']}"
-            f"  entry {entry_px:.2f}"
+            f"  entry {entry_fill:.2f}{slippage_note}"
             f"  SL {pos.stop_px:.2f} (−Rs {actual_loss:,.0f} actual · stop {loss_pu_pct:.1f}% of premium)"
             f"  TGT {pos.profit_target_px:.2f} (+Rs {self.profit_target_rs:,.0f})"
             f"  → trail Rs {self.trail_step_rs:,.0f}/step after TGT"
-            f"  lot {lot}  cost Rs {cost_rs:,.0f}  rank {sig.rank:.1f}  {pref}"
+            f"  lot {lot}  cost Rs {cost_rs:,.0f}  rank {sig.rank:.1f}  {pref}  [{eq}]"
             f"  |  capital Rs {self.capital:,.0f}"
         )
 
@@ -867,7 +980,8 @@ class PaperTrader:
         recent: list,
         reason: PaperOutcome = PaperOutcome.MARKET_CLOSE,
     ) -> None:
-        self._refresh_ltp_cache(active, recent)
+        self._refresh_ltp_cache(active, recent, now)
+        exit_slippage_factor = 1.0 - self.cfg.paper_exit_slippage_pct / 100.0
         for pos in list(self.positions):
             if not pos.is_open:
                 continue
@@ -875,8 +989,11 @@ class PaperTrader:
             # For trailing positions at session end: exit at max(ltp, trail_stop)
             if pos.is_trailing:
                 ltp = max(ltp, pos.trail_stop_px)
-            costs = self._calc_costs_rs(pos.entry_px, ltp, pos.lot_size, pos.opt_segment)
-            pos.close(ltp, now, reason, trade_costs_rs=costs)
+            # Apply bid-side exit slippage
+            exit_px = round(ltp * exit_slippage_factor, 2)
+            pos.exit_fill = exit_px
+            costs = self._calc_costs_rs(pos.entry_px, exit_px, pos.lot_size, pos.opt_segment)
+            pos.close(exit_px, now, reason, trade_costs_rs=costs)
             self.capital      += pos.cost_rs + pos.pnl_rs
             self.total_pnl_rs += pos.pnl_rs
             self.total_costs_rs += costs
@@ -917,9 +1034,12 @@ class PaperTrader:
                 "unrealised_pnl_rs": int(upnl),
                 "profit_target_px" : pos.profit_target_px,
                 "stop_px"          : pos.stop_px,
+                "max_risk_rs"      : round(max(0.0, (pos.entry_px - pos.stop_px) * pos.lot_size)),
                 "phase"            : pos.phase,
                 "rank"             : round(pos.rank, 1),
                 "quality"          : pos.quality,
+                "execution_quality": pos.execution_quality,
+                "quote_age_s"      : self._get_quote_age_s(pos.security_id, now) if pos.security_id else -1,
                 "entry_time"       : pos.entry_time.strftime("%H:%M:%S"),
                 # recovery fields — needed by load()
                 "entry_time_iso"   : pos.entry_time.isoformat(),
@@ -1005,18 +1125,24 @@ class PaperTrader:
             "pending_signals"    : len(self._pending),
             "open_positions"     : open_list,
             "closed_positions"   : closed_list,
+            # Phase G: dashboard health — reconciliation status from last reconcile() call
+            "reconciliation_status": self._last_recon,
             "settings": {
-                "profit_target_rs"   : self.profit_target_rs,
-                "loss_limit_rs"      : self.loss_limit_rs,
-                "trail_step_rs"      : self.trail_step_rs,
-                "max_positions"      : self.max_positions,
-                "min_rank"           : MIN_RANK,
-                "min_rvol"           : MIN_RVOL,
-                "min_entry_px"       : MIN_ENTRY_PX,
-                "min_stop_pct"       : MIN_STOP_PCT,
-                "max_daily_loss_pct" : self.cfg.paper_max_daily_loss_pct,
-                "stop_model"         : "SIGNAL_DELTA_ADJUSTED",    # stop uses opt['stop'], not loss_limit_rs
-                "daily_loss_limit_rs": round(self._max_daily_loss_rs),
+                "profit_target_rs"       : self.profit_target_rs,
+                "loss_limit_rs"          : self.loss_limit_rs,
+                "trail_step_rs"          : self.trail_step_rs,
+                "max_positions"          : self.max_positions,
+                "min_rank"               : MIN_RANK,
+                "min_rvol"               : MIN_RVOL,
+                "min_entry_px"           : MIN_ENTRY_PX,
+                "min_stop_pct"           : MIN_STOP_PCT,
+                "max_daily_loss_pct"     : self.cfg.paper_max_daily_loss_pct,
+                "stop_model"             : "SIGNAL_DELTA_ADJUSTED",
+                "daily_loss_limit_rs"    : round(self._max_daily_loss_rs),
+                "entry_slippage_pct"     : self.cfg.paper_entry_slippage_pct,
+                "exit_slippage_pct"      : self.cfg.paper_exit_slippage_pct,
+                "max_quote_age_s"        : self.cfg.paper_max_quote_age_s,
+                "max_aggregate_risk_rs"  : self.cfg.paper_max_aggregate_risk_rs,
             },
         }
 
@@ -1046,35 +1172,42 @@ class PaperTrader:
         for pos in sorted(self.closed, key=lambda p: p.entry_time):
             running_pnl += pos.pnl_rs
             rows.append({
-                "trade_id"        : pos.trade_id or f"legacy_{pos.entry_time.strftime('%H%M%S')}_{pos.symbol}",
-                "date"            : today_str,
-                "entry_time"      : pos.entry_time.strftime("%H:%M:%S"),
-                "exit_time"       : pos.exit_time.strftime("%H:%M:%S") if pos.exit_time else "",
-                "side"            : pos.side,
-                "symbol"          : pos.symbol,
-                "contract"        : pos.contract_name,
-                "entry_px"        : f"{pos.entry_px:.2f}",
-                "exit_px"         : f"{pos.exit_px:.2f}" if pos.exit_px is not None else "",
-                "lot_size"        : pos.lot_size,
-                "cost_rs"         : f"{pos.cost_rs:.0f}",
-                "profit_target_px": f"{pos.profit_target_px:.2f}",
-                "stop_px"         : f"{pos.stop_px:.2f}",
-                "gross_pnl_rs"    : f"{pos.pnl_rs:.0f}",
-                "trade_costs_rs"  : f"{pos.trade_costs_rs:.2f}",
-                "net_pnl_rs"      : f"{pos.net_pnl_rs:.0f}",
-                "pnl_rs"          : f"{pos.pnl_rs:.0f}",   # backward compat
-                "status"          : pos.status,
-                "trail_activated" : "1" if pos.phase == PaperPhase.TRAILING or pos.trail_count > 0 else "0",
-                "trail_count"     : pos.trail_count,
-                "locked_pnl_rs"   : f"{pos.locked_pnl_rs:.0f}",
-                "rank"            : f"{pos.rank:.1f}",
-                "quality"         : pos.quality,
+                "trade_id"            : pos.trade_id or f"legacy_{pos.entry_time.strftime('%H%M%S')}_{pos.symbol}",
+                "date"                : today_str,
+                "entry_time"          : pos.entry_time.strftime("%H:%M:%S"),
+                "exit_time"           : pos.exit_time.strftime("%H:%M:%S") if pos.exit_time else "",
+                "side"                : pos.side,
+                "symbol"              : pos.symbol,
+                "contract"            : pos.contract_name,
+                "entry_ask_recorded"  : f"{pos.entry_ask_recorded:.2f}" if pos.entry_ask_recorded else "",
+                "entry_fill"          : f"{pos.entry_fill:.2f}" if pos.entry_fill else f"{pos.entry_px:.2f}",
+                "exit_fill"           : f"{pos.exit_fill:.2f}" if pos.exit_fill else (f"{pos.exit_px:.2f}" if pos.exit_px else ""),
+                "entry_px"            : f"{pos.entry_px:.2f}",
+                "exit_px"             : f"{pos.exit_px:.2f}" if pos.exit_px is not None else "",
+                "lot_size"            : pos.lot_size,
+                "cost_rs"             : f"{pos.cost_rs:.0f}",
+                "profit_target_px"    : f"{pos.profit_target_px:.2f}",
+                "stop_px"             : f"{pos.stop_px:.2f}",
+                "max_risk_rs"         : f"{max(0.0, (pos.entry_px - pos.stop_px) * pos.lot_size):.0f}",
+                "execution_quality"   : pos.execution_quality or ExecutionQuality.LTP_ONLY,
+                "simulator_id"        : "LIVE_PAPER_v1",
+                "gross_pnl_rs"        : f"{pos.pnl_rs:.0f}",
+                "trade_costs_rs"      : f"{pos.trade_costs_rs:.2f}",
+                "net_pnl_rs"          : f"{pos.net_pnl_rs:.0f}",
+                "pnl_rs"              : f"{pos.pnl_rs:.0f}",   # backward compat
+                "risk_breach_rs"      : f"{pos.risk_breach_rs:.0f}" if pos.risk_breach_rs else "0",
+                "status"              : pos.status,
+                "trail_activated"     : "1" if pos.phase == PaperPhase.TRAILING or pos.trail_count > 0 else "0",
+                "trail_count"         : pos.trail_count,
+                "locked_pnl_rs"       : f"{pos.locked_pnl_rs:.0f}",
+                "rank"                : f"{pos.rank:.1f}",
+                "quality"             : pos.quality,
                 "rvol"            : f"{pos.rvol:.2f}",
                 "spread_pct"      : f"{pos.spread_pct:.2f}",
                 "running_pnl_rs"  : f"{running_pnl:.0f}",
                 "running_capital" : f"{self.starting_capital + running_pnl:.0f}",
                 "max_risk_rs"     : f"{max(0.0, (pos.entry_px - pos.stop_px) * pos.lot_size):.0f}",
-                "execution_quality": "LIVE_QUOTE",
+                "execution_quality": pos.execution_quality or ExecutionQuality.LTP_ONLY,
                 "simulator_id"    : "LIVE_PAPER_v1",
             })
 
@@ -1149,9 +1282,11 @@ class PaperTrader:
             )
 
         # 2. P&L reconciliation
+        # With integer rounding in close(), pnl_rs is always a whole number, so the
+        # tolerance is 0.5 Rs (purely for float comparison safety, not a data error allowance).
         j_gross = sum(float(r.get("pnl_rs") or r.get("gross_pnl_rs") or 0) for r in journal_trades)
         m_gross = sum(p.pnl_rs for p in self.closed)
-        if abs(j_gross - m_gross) > 1.0:   # allow Rs 1 rounding tolerance
+        if abs(j_gross - m_gross) > 0.5:   # 0.5 Rs: float comparison safety only
             issues.append(
                 f"PNL_MISMATCH: journal_gross={j_gross:.0f} memory_gross={m_gross:.0f} "
                 f"delta={j_gross - m_gross:.0f}"
@@ -1190,4 +1325,6 @@ class PaperTrader:
             for issue in issues:
                 self.log(f"     → {issue}")
 
+        # Store for dashboard visibility (included in next write() call)
+        self._last_recon = result
         return result

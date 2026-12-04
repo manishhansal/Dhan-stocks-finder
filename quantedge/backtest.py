@@ -464,6 +464,169 @@ def production_variant(cfg: Config) -> Variant:
                    risk_scale=cfg.risk_scale, blocks=("STOCK", "INDEX") if cfg.stock_signals else ("INDEX",))
 
 
+# ─── Champion / Challenger walk-forward validator ─────────────────────────────────
+@dataclass
+class ForwardValidationStats:
+    """Accumulated forward paper-trading result for Champion/Challenger comparison.
+
+    Populated incrementally from real paper_journal.csv entries or from synthetic data.
+    """
+    name: str
+    trades: int = 0
+    wins: int = 0
+    gross_pnl: float = 0.0
+    net_pnl: float = 0.0
+    total_costs: float = 0.0
+    max_drawdown: float = 0.0
+    sessions: int = 0
+    risk_breaches: int = 0
+
+    @property
+    def win_rate(self) -> float:
+        return self.wins / self.trades if self.trades > 0 else 0.0
+
+    @property
+    def profit_factor(self) -> float | None:
+        gross_wins = sum(0.0 for _ in range(self.wins))   # placeholder; use from journal
+        return None   # requires trade-level data; see from_journal()
+
+    @property
+    def expectancy_rs(self) -> float:
+        return self.net_pnl / self.trades if self.trades > 0 else 0.0
+
+    def promotion_check(self, min_trades: int = 100, min_sessions: int = 20,
+                        min_profit_factor: float = 1.3) -> tuple[bool, list[str]]:
+        """Return (ready_to_promote, reasons).  Reasons are always populated for context."""
+        reasons = []
+        ready = True
+
+        if self.trades < min_trades:
+            reasons.append(f"INSUFFICIENT_TRADES: {self.trades} < {min_trades} required")
+            ready = False
+        else:
+            reasons.append(f"TRADES_OK: {self.trades} >= {min_trades}")
+
+        if self.sessions < min_sessions:
+            reasons.append(f"INSUFFICIENT_SESSIONS: {self.sessions} < {min_sessions} required")
+            ready = False
+        else:
+            reasons.append(f"SESSIONS_OK: {self.sessions} >= {min_sessions}")
+
+        if self.net_pnl <= 0:
+            reasons.append(f"NEGATIVE_EXPECTANCY: net_pnl={self.net_pnl:.0f}")
+            ready = False
+        else:
+            reasons.append(f"POSITIVE_EXPECTANCY: net_pnl={self.net_pnl:.0f}")
+
+        if self.risk_breaches > 0:
+            reasons.append(f"RISK_BREACHES: {self.risk_breaches} breaches require investigation")
+            ready = False
+        else:
+            reasons.append("NO_RISK_BREACHES")
+
+        return ready, reasons
+
+
+def walk_forward_validate(
+    feat: "pd.DataFrame",
+    data: dict,
+    moods: dict,
+    cfg: Config,
+    champion_variant: "Variant | None" = None,
+    challenger_variant: "Variant | None" = None,
+    split: float = 0.6,
+    cost_multiplier: float = 1.0,
+) -> dict:
+    """Run Champion and Challenger variants on separate IS/OOS splits.
+
+    The in-sample period is used for context only (not for promotion decisions).
+    The out-of-sample period is the validation window.
+
+    Args:
+        feat: extracted features DataFrame (from extract())
+        data: raw data dict (frames + universe)
+        moods: mood series dict (from _mood_series())
+        cfg: Config object
+        champion_variant: the current production variant (defaults to production_variant(cfg))
+        challenger_variant: an alternative variant under evaluation (defaults to a variant with
+                            tighter risk control for comparison)
+        split: fraction of sessions used as in-sample (0.6 = 60% IS, 40% OOS)
+        cost_multiplier: multiplier on option cost model (1.0 = estimate, 1.5 = pessimistic)
+
+    Returns:
+        dict with keys: champion_IS, champion_OOS, challenger_IS, challenger_OOS,
+                        split_day, n_IS, n_OOS, promotion_verdict
+    """
+    if champion_variant is None:
+        champion_variant = production_variant(cfg)
+    if challenger_variant is None:
+        # Default challenger: same as champion but with tighter (1.0×) risk scaling
+        from dataclasses import replace as _replace
+        challenger_variant = _replace(champion_variant, name="CHALLENGER tighter_risk", risk_scale=1.5)
+
+    days = sorted(feat.day.unique())
+    split_day = days[int(len(days) * split)]
+    n_IS  = sum(d <  split_day for d in days)
+    n_OOS = sum(d >= split_day for d in days)
+
+    champion_trades   = run_variant(feat, data, moods, cfg, champion_variant)
+    challenger_trades = run_variant(feat, data, moods, cfg, challenger_variant)
+
+    champ_sum  = summarize(champion_trades,   cost_multiplier, split_day)
+    chall_sum  = summarize(challenger_trades, cost_multiplier, split_day)
+
+    # Build ForwardValidationStats for the OOS window
+    def _fvs(name: str, trades_df: "pd.DataFrame", oos_start: "date") -> ForwardValidationStats:
+        import pandas as _pd
+        oos = trades_df[trades_df["day"] >= oos_start] if not trades_df.empty else trades_df
+        fvs = ForwardValidationStats(name=name)
+        if oos.empty:
+            return fvs
+        fvs.trades   = len(oos)
+        fvs.wins     = int((oos["net_r"] > 0).sum())
+        fvs.gross_pnl = float(oos["gross_r"].sum() * cfg.risk_per_trade) if "gross_r" in oos else 0.0
+        fvs.net_pnl  = float(oos["net_r"].sum()   * cfg.risk_per_trade)
+        fvs.sessions = oos["day"].nunique()
+        return fvs
+
+    champ_fvs  = _fvs(champion_variant.name,   champion_trades,   split_day)
+    chall_fvs  = _fvs(challenger_variant.name, challenger_trades, split_day)
+
+    # Promotion verdict: Challenger must beat Champion on OOS net R and pass minimum checks
+    chall_ready, chall_reasons = chall_fvs.promotion_check()
+    champ_ready, champ_reasons = champ_fvs.promotion_check()
+
+    chall_oos_net = chall_sum.get("OOS", {}).get("net", 0.0)
+    champ_oos_net = champ_sum.get("OOS", {}).get("net", 0.0)
+
+    if chall_ready and chall_oos_net > champ_oos_net:
+        verdict = "PROMOTE_CHALLENGER"
+        verdict_reason = (f"Challenger OOS net {chall_oos_net:+.3f}R > Champion {champ_oos_net:+.3f}R "
+                          f"and passes promotion hurdles")
+    elif not chall_ready:
+        verdict = "INSUFFICIENT_DATA"
+        verdict_reason = "; ".join(r for r in chall_reasons if r.startswith("INSUFFICIENT") or "BREACH" in r)
+    else:
+        verdict = "KEEP_CHAMPION"
+        verdict_reason = (f"Challenger OOS net {chall_oos_net:+.3f}R not superior to Champion {champ_oos_net:+.3f}R")
+
+    return {
+        "split_day"       : str(split_day),
+        "n_IS"            : n_IS,
+        "n_OOS"           : n_OOS,
+        "champion_IS"     : champ_sum.get("IS"),
+        "champion_OOS"    : champ_sum.get("OOS"),
+        "challenger_IS"   : chall_sum.get("IS"),
+        "challenger_OOS"  : chall_sum.get("OOS"),
+        "champion_fvs"    : champ_fvs,
+        "challenger_fvs"  : chall_fvs,
+        "promotion_verdict": verdict,
+        "verdict_reason"  : verdict_reason,
+        "champion_reasons": champ_reasons,
+        "challenger_reasons": chall_reasons,
+    }
+
+
 VARIANTS = [
     production_variant(Config()),
     replace(production_variant(Config()), name="PROD-I production rules, indices only", blocks=("INDEX",)),

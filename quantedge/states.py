@@ -441,6 +441,35 @@ class PlanState(Enum):
     EXPIRED = auto()   # plan has elapsed or never existed; fetch a fresh one
 
 
+class ExecutionQuality(StrEnum):
+    """Execution quality label for a paper trade's entry or exit fill.
+
+    Assigned at open (entry) and close (exit) time and written to the journal.
+    Consumers may filter or flag trades by execution quality.
+
+    States (priority order: best → worst):
+        LIVE_BOOK_VALID       – bid/ask snapshot fresh and consistent; fill used ask (entry) or bid (exit)
+        LIVE_BOOK_STALE       – quote exists but older than cfg.paper_max_quote_age_s at fill time
+        BID_MISSING           – no bid available; exit used LTP as proxy
+        ASK_MISSING           – no ask available; entry used LTP * 1.01 as proxy (from option_plan)
+        CROSSED_BOOK          – bid > ask at the time of the quote (data error); fill questionable
+        INSUFFICIENT_DEPTH    – bid/ask spread > cfg.opt_max_spread_pct (filtered upstream; shouldn't be seen)
+        REST_FALLBACK         – quote came from REST poll, not from WebSocket (acceptable latency)
+        LTP_ONLY              – only LTP available; bid/ask unknown; fill less reliable
+        NO_EXECUTABLE_QUOTE   – could not determine a defensible fill price; trade flagged for review
+    """
+
+    LIVE_BOOK_VALID     = "LIVE_BOOK_VALID"
+    LIVE_BOOK_STALE     = "LIVE_BOOK_STALE"
+    BID_MISSING         = "BID_MISSING"
+    ASK_MISSING         = "ASK_MISSING"
+    CROSSED_BOOK        = "CROSSED_BOOK"
+    INSUFFICIENT_DEPTH  = "INSUFFICIENT_DEPTH"
+    REST_FALLBACK       = "REST_FALLBACK"
+    LTP_ONLY            = "LTP_ONLY"
+    NO_EXECUTABLE_QUOTE = "NO_EXECUTABLE_QUOTE"
+
+
 class CooldownState(Enum):
     """Stop-cooldown state per (side, symbol) in PaperTrader (see _cooldown_state()).
 

@@ -126,6 +126,15 @@ class Config:
                                            # Rs 1000 stop × 3 positions × 1.5 bad streaks = Rs 4,500 ≈ 6% of Rs 75k
     paper_pending_timeout_s: float = 90.0  # max wait for option data before abandoning a pending entry
 
+    # paper trading execution quality and slippage
+    # Slippage defaults to 0 so existing test baselines are unchanged.
+    # Activate by setting paper_entry_slippage_pct / paper_exit_slippage_pct > 0.
+    paper_entry_slippage_pct: float = 0.0   # adverse slippage at entry as % of ask (applied above ask)
+    paper_exit_slippage_pct: float  = 0.0   # adverse slippage at exit as % of LTP (applied below LTP/bid)
+    paper_max_quote_age_s: float    = 30.0  # reject entries when option quote is older than this (seconds)
+    # aggregate risk management: sum of all open trades' max_risk_rs ≤ this limit
+    # 0 = disabled (no aggregate cap beyond max_positions × loss_limit_rs)
+    paper_max_aggregate_risk_rs: float = 0.0
     # paper trading transaction costs (Rs per lot round-trip, NSE/BSE equities 2025 schedule)
     paper_brokerage_rs: float = 20.0        # flat per lot (zero-brokerage model; conservative upper bound)
     paper_stt_sell_pct: float = 0.0625      # STT 0.0625% of sell-side turnover (options only)
