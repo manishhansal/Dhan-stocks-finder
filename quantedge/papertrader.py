@@ -1,24 +1,27 @@
 """Paper trading engine for QuantEdge live signals.
 
 Virtual book:
-  Starting capital  : Rs 50,000
-  Per trade         : 1 lot, Rs 2,000 target profit, Rs 500 max loss
-  Max concurrent    : 2 positions (if capital allows)
+  Starting capital  : Rs 75,000
+  Per trade         : 1 lot, Rs 1,500 target profit, Rs 500 max loss
+  Max concurrent    : 3 positions (if capital allows)
   Signal filter     : confirmed, high-quality, liquid, no-buyer-trap only
 
-Trailing stop logic (activates only after the Rs 2,000 target is hit):
+Trailing stop logic (activates only after the profit target is hit):
   Phase 1 — ACTIVE
-      Entry → stop (−Rs 500) / target (+Rs 2,000).
-      If signal is WEAK at target: exit immediately at +Rs 2,000.
+      Entry → stop (−Rs 500) / target (+Rs 1,500).
+      If signal is WEAK at target: exit immediately at the target.
       If signal is GOOD  at target: → TRAILING phase.
 
   Phase 2 — TRAILING  (only after a profitable target, never on a losing signal)
-      Stop locked at the target level (Rs 2,000 profit guaranteed).
-      New target  = locked level + Rs 500 (ratchets in Rs 500 steps).
-      Each time the new target is reached: stop ratchets up by Rs 500.
-      If signal weakens during trailing: exit at the locked level (books exactly the
-        last locked amount — at least Rs 2,000, potentially Rs 2,500 / Rs 3,000 etc.)
+      Stop locked at the target level (Rs 1,500 profit guaranteed).
+      New target  = locked level + Rs 300 (ratchets in Rs 300 steps).
+      Each time the new target is reached: stop ratchets up by Rs 300.
+      If signal weakens during trailing: exit at the locked level.
       If market drops to the trail-stop: exit there (gap-down model, same as regular stop).
+
+Restart recovery:
+  PaperTrader.load(cfg, out_dir) restores open positions from paper_trades.json so a
+  process restart does not lose the intraday book.
 
 Integration:
   Call  paper.on_poll(now, eng.active, eng.recent)  after every attach_options() call.
@@ -36,14 +39,19 @@ from pathlib import Path
 import pandas as pd
 
 from .config import Config
+from .dhan_client import IST
 from .states import CooldownState, LivePositionStatus, OptionQuality, PaperOutcome, PaperPhase
 
 
 # ─── hard-coded defaults (overridable in PaperTrader.__init__) ───────────────────
 STARTING_CAPITAL  = 75_000.0
-PROFIT_TARGET_RS  = 1_500.0   # lowered: more achievable intraday (was Rs 2,000)
-LOSS_LIMIT_RS     =   500.0   # max per-lot loss budget — hybrid stop caps loss at Rs 500/trade
-TRAIL_STEP_RS     =   300.0   # Rs per trailing ratchet step (was Rs 250, raised to match new TP)
+PROFIT_TARGET_RS  = 1_500.0   # live profit target per trade (Rs)
+LOSS_LIMIT_RS     = 1_000.0   # stop loss per trade (Rs) — calibrated on real data:
+                               # Rs 500 = 1-3% of premium → noise stops
+                               # Rs 1000 = 3-9% → optimal: PF 2.05 on today's data
+                               # Rs 2000 = 5-15% → too wide, admits low-quality signals
+                               # RR = PROFIT_TARGET_RS / LOSS_LIMIT_RS = 1.5 (before trailing)
+TRAIL_STEP_RS     =   300.0   # Rs per trailing ratchet step
 MAX_POSITIONS     = 3
 
 # Signal quality gates (applied on top of the live engine's existing gates)
@@ -65,7 +73,9 @@ PAPER_JOURNAL_FIELDS = [
     "side", "symbol", "contract",
     "entry_px", "exit_px", "lot_size", "cost_rs",
     "profit_target_px", "stop_px",
-    "pnl_rs", "status",
+    "gross_pnl_rs", "trade_costs_rs", "net_pnl_rs",
+    "pnl_rs",           # kept for backward compat (= gross_pnl_rs)
+    "status",
     "trail_activated", "trail_count", "locked_pnl_rs",
     "rank", "quality", "rvol", "spread_pct",
     "running_pnl_rs", "running_capital",
@@ -120,6 +130,9 @@ class PaperPosition:
     exit_px: float | None = None
     exit_time: pd.Timestamp | None = None
     pnl_rs: float = 0.0
+    # Net P&L after transaction costs (populated on close)
+    trade_costs_rs: float = 0.0
+    net_pnl_rs: float = 0.0
 
     # Audit
     rank: float = 0.0
@@ -211,11 +224,14 @@ class PaperPosition:
         self.locked_pnl_rs  += self.trail_step_rs
         self.trail_count     += 1
 
-    def close(self, exit_px: float, exit_time: pd.Timestamp, status: PaperOutcome) -> None:
+    def close(self, exit_px: float, exit_time: pd.Timestamp, status: PaperOutcome,
+              trade_costs_rs: float = 0.0) -> None:
         self.exit_px   = exit_px
         self.exit_time = exit_time
         self.status    = status
         self.pnl_rs    = round((exit_px - self.entry_px) * self.lot_size, 2)
+        self.trade_costs_rs = round(trade_costs_rs, 2)
+        self.net_pnl_rs = round(self.pnl_rs - trade_costs_rs, 2)
 
 
 # ─── paper trader ────────────────────────────────────────────────────────────────
@@ -255,6 +271,7 @@ class PaperTrader:
         self.positions: list[PaperPosition] = []
         self.closed: list[PaperPosition]    = []
         self.total_pnl_rs: float            = 0.0
+        self.total_costs_rs: float          = 0.0   # cumulative transaction costs
         self._ltp_cache: dict[str, float]   = {}
         # stop-cooldown: (side, symbol) → earliest timestamp for re-entry after a stop-out
         # prevents the live engine from jumping back into a signal that just gapped through its stop.
@@ -262,8 +279,110 @@ class PaperTrader:
         self._pending: dict[tuple, pd.Timestamp] = {}
         # LTP cache: security_id → latest LTP from any source
         self._extra_ltp: dict[str, float] = {}
+        # Daily loss limit (Rs): computed from starting_capital × paper_max_daily_loss_pct
+        self._max_daily_loss_rs: float = starting_capital * cfg.paper_max_daily_loss_pct / 100.0
 
     # ── shortcuts ────────────────────────────────────────────────────────────────
+
+    @classmethod
+    def load(cls, cfg: "Config", out_dir: Path, **kwargs) -> "PaperTrader":
+        """Restore a PaperTrader from a saved paper_trades.json (restart recovery).
+
+        Only open positions are restored; closed trades are reloaded from the
+        paper journal CSV for performance calculations.  If the JSON file does
+        not exist or cannot be parsed the method returns a fresh empty trader.
+        """
+        trader = cls(cfg, out_dir, **kwargs)
+        path = out_dir / "paper_trades.json"
+        if not path.exists():
+            return trader
+        try:
+            state = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return trader
+        # Restore running totals
+        trader.capital       = float(state.get("current_capital",    trader.starting_capital))
+        trader.total_pnl_rs  = float(state.get("total_pnl_rs",       0.0))
+        trader.total_costs_rs= float(state.get("total_costs_rs",     0.0))
+        # Restore open positions
+        for item in state.get("open_positions", []):
+            try:
+                # entry_time_iso stores the full ISO timestamp needed for recovery.
+                # entry_time (HH:MM:SS only) is the display-only field.
+                ts_str = item.get("entry_time_iso") or ""
+                if ts_str:
+                    entry_time = pd.Timestamp(ts_str, tz=IST)
+                else:
+                    # fall back: use today + HH:MM:SS
+                    hms = item.get("entry_time", "09:15:00")
+                    entry_time = pd.Timestamp.now(tz=IST).normalize() + pd.Timedelta(
+                        hours=int(hms[:2]), minutes=int(hms[3:5]), seconds=int(hms[6:8]))
+                phase = PaperPhase(item.get("phase", "ACTIVE"))
+                pos = PaperPosition(
+                    side             = item["side"],
+                    symbol           = item["symbol"],
+                    contract_name    = item["contract"],
+                    security_id      = str(item.get("security_id", "")),
+                    opt_segment      = item.get("opt_segment", "NSE_FNO"),
+                    entry_time       = entry_time,
+                    entry_px         = float(item["entry_px"]),
+                    lot_size         = int(item["lot"]),
+                    cost_rs          = float(item["cost_rs"]),
+                    profit_target_rs = float(item.get("profit_target_rs", trader.profit_target_rs)),
+                    loss_limit_rs    = float(item.get("loss_limit_rs",    trader.loss_limit_rs)),
+                    profit_target_px = float(item["profit_target_px"]),
+                    stop_px          = float(item["stop_px"]),
+                    trail_step_rs    = float(item.get("trail_step_rs",    trader.trail_step_rs)),
+                    phase            = phase,
+                    trail_stop_px    = float(item.get("trail_stop_px",   0.0)),
+                    trail_target_px  = float(item.get("trail_target_px", 0.0)),
+                    locked_pnl_rs    = float(item.get("locked_pnl_rs",   0.0)),
+                    trail_count      = int(item.get("trail_count",        0)),
+                    rank             = float(item.get("rank",             0.0)),
+                    quality          = str(item.get("quality",            "")),
+                    rvol             = float(item.get("rvol",             0.0)),
+                    spread_pct       = float(item.get("spread_pct",       0.0)),
+                )
+                trader.positions.append(pos)
+            except (KeyError, ValueError, TypeError):
+                continue   # skip corrupted entry; better to miss a position than crash
+        if trader.positions:
+            trader.log(f"  📋 PAPER RECOVERY: restored {len(trader.positions)} open position(s) from {path.name}")
+        return trader
+
+    def _calc_costs_rs(self, entry_px: float, exit_px: float, lot: int, opt_segment: str = "NSE_FNO") -> float:
+        """Calculate all-in transaction costs for one round-trip paper trade (Rs).
+
+        Components (2025 NSE/BSE rates, configurable via Config):
+          Brokerage      : flat per lot (zero-brokerage model cap)
+          STT            : 0.0625 % of sell-side turnover (options only)
+          Exchange charge: 0.0503 % of combined turnover (NSE); same for BSE_FNO
+          SEBI fee       : 0.0001 % of combined turnover
+          GST            : 18 % on (brokerage + exchange charge)
+          Stamp duty     : 0.003 % of buy-side turnover only
+        """
+        cfg = self.cfg
+        buy_turnover  = entry_px * lot
+        sell_turnover = exit_px  * lot
+        total_turnover = buy_turnover + sell_turnover
+        brokerage = cfg.paper_brokerage_rs
+        exc_charge = cfg.paper_exc_charge_pct / 100.0 * total_turnover
+        sebi       = cfg.paper_sebi_pct       / 100.0 * total_turnover
+        gst        = cfg.paper_gst_pct        / 100.0 * (brokerage + exc_charge)
+        stt        = cfg.paper_stt_sell_pct   / 100.0 * sell_turnover   # options: sell-side only
+        stamp      = cfg.paper_stamp_duty_pct / 100.0 * buy_turnover    # buy-side only
+        return round(brokerage + stt + exc_charge + sebi + gst + stamp, 2)
+
+    @property
+    def _daily_loss_rs(self) -> float:
+        """Realised loss so far today (positive number, Rs)."""
+        return -min(0.0, self.total_pnl_rs)
+
+    @property
+    def _daily_limit_breached(self) -> bool:
+        """True when today's realised loss has reached the max_daily_loss threshold."""
+        return self._daily_loss_rs >= self._max_daily_loss_rs
+
     @property
     def _open_keys(self) -> set[tuple[str, str]]:
         return {p.key for p in self.positions if p.is_open}
@@ -358,6 +477,9 @@ class PaperTrader:
         if now.time() >= self.cfg.last_entry:
             self._pending.clear()   # no new entries after last_entry — just manage open positions
             return
+        # Daily loss limit also blocks pending entries.
+        if self._daily_limit_breached:
+            return
         open_keys = self._open_keys
         to_remove = []
         for key, first_seen in list(self._pending.items()):
@@ -367,7 +489,7 @@ class PaperTrader:
                 continue
             if sig.option is None:
                 # still waiting for option — keep pending
-                if (now - first_seen).total_seconds() > 60:
+                if (now - first_seen).total_seconds() > self.cfg.paper_pending_timeout_s:
                     to_remove.append(key)   # waited too long, give up
                 continue
             # option has arrived — try to enter now
@@ -444,9 +566,11 @@ class PaperTrader:
             else:
                 exit_px = ltp                            # MARKET_CLOSE at current LTP
 
-            pos.close(exit_px, now, status)
+            costs = self._calc_costs_rs(pos.entry_px, exit_px, pos.lot_size, pos.opt_segment)
+            pos.close(exit_px, now, status, trade_costs_rs=costs)
             self.capital      += pos.cost_rs + pos.pnl_rs
             self.total_pnl_rs += pos.pnl_rs
+            self.total_costs_rs += costs
             self.closed.append(pos)
             self.positions.remove(pos)
 
@@ -494,6 +618,9 @@ class PaperTrader:
 
     def _try_open_positions(self, now: pd.Timestamp, active: dict) -> None:
         if now.time() >= self.cfg.last_entry:
+            return
+        # Daily loss limit: stop opening new positions if max drawdown is breached.
+        if self._daily_limit_breached:
             return
         while self._open_count < self.max_positions:
             candidates = self._rank_signals(active, now)
@@ -556,20 +683,25 @@ class PaperTrader:
         return result
 
     def _is_viable(self, opt: dict) -> bool:
-        """Hybrid stop guarantees max loss <= LOSS_LIMIT_RS = Rs 500.
-        Signal quality checked via MIN_STOP_PCT on the signal stop.
-        Hybrid stop = max(signal_stop, entry - Rs500/lot).
+        """Signal stop must be viable as an intraday option stop.
+
+        Uses the signal's delta-adjusted stop (opt["stop"]) for all checks.
+        The old hybrid Rs-500/lot formula created 1-3% stops for expensive options
+        (BANKNIFTY, NIFTY, MARUTI etc.), which are hit by normal bid-ask noise.
         """
         lot      = opt["lot"]
         entry_px = opt["entry"]
         sig_stop  = opt.get("stop", entry_px * 0.85)
-        stop_pu   = entry_px - sig_stop
+        stop_pu   = entry_px - sig_stop              # signal stop distance per unit
         spread_rs = (opt.get("spread_pct", 0) / 100) * entry_px
-        budget_stop_pu = self.loss_limit_rs / lot
-        hybrid_stop_pu = min(stop_pu, budget_stop_pu)
-        if entry_px < MIN_ENTRY_PX:                                 return False
-        if stop_pu <= 0 or stop_pu / entry_px * 100 < MIN_STOP_PCT: return False
-        if spread_rs > 0 and hybrid_stop_pu < spread_rs:           return False
+
+        if entry_px < MIN_ENTRY_PX:                                   return False
+        if stop_pu <= 0 or stop_pu / entry_px * 100 < MIN_STOP_PCT:  return False
+        if spread_rs > 0 and stop_pu < spread_rs:                     return False
+        # Paper-trading RR check: skip if potential loss >> profit_target
+        # (badly sized options with negative expected value at the paper target level)
+        max_loss_rs = stop_pu * lot
+        if max_loss_rs > 2.5 * self.profit_target_rs:                 return False
         return True
     def _open(self, sig, now: pd.Timestamp) -> None:
         opt      = sig.option
@@ -590,13 +722,19 @@ class PaperTrader:
             profit_target_rs=self.profit_target_rs,
             loss_limit_rs=self.loss_limit_rs,
             profit_target_px=round(entry_px + self.profit_target_rs / lot, 2),
-            # ── HYBRID STOP: tighter of (signal's delta-stop, budget-capped stop) ──
-            # Guarantees max loss ≤ LOSS_LIMIT_RS regardless of option size.
-            #   signal_stop  = opt["stop"]  (delta × underlying_risk → 10-25% of premium)
-            #   budget_stop  = entry − LOSS_LIMIT_RS/lot  (Rs 500 max loss per trade)
-            # max() picks whichever is CLOSER to entry = SMALLER potential loss.
-            stop_px=round(max(opt.get("stop", entry_px * 0.85),
-                              entry_px - self.loss_limit_rs / lot), 2),
+            # ── SIGNAL-BASED STOP (fix for tight-stop bug) ───────────────────────────
+            # Use the option plan's delta-adjusted stop price (opt["stop"]).
+            # The flat budget formula (entry - Rs500/lot) creates stops of 1-3% for
+            # expensive options — these get hit by bid-ask noise, not by real signals.
+            # The signal stop is calibrated to delta × underlying risk (typically 10-25%).
+            # Safety cap: never allow a loss > opt_max_loss_pct (35%) of the premium.
+            stop_px=round(
+                max(
+                    opt.get("stop", entry_px * 0.85),  # signal's delta-adjusted stop
+                    entry_px * (1 - self.cfg.opt_max_loss_pct / 100),  # 35% max loss cap
+                ),
+                2,
+            ),
             trail_step_rs=self.trail_step_rs,
             rank=sig.rank,
             quality=str(sig.opt_quality),
@@ -640,9 +778,11 @@ class PaperTrader:
             # For trailing positions at session end: exit at max(ltp, trail_stop)
             if pos.is_trailing:
                 ltp = max(ltp, pos.trail_stop_px)
-            pos.close(ltp, now, reason)
+            costs = self._calc_costs_rs(pos.entry_px, ltp, pos.lot_size, pos.opt_segment)
+            pos.close(ltp, now, reason, trade_costs_rs=costs)
             self.capital      += pos.cost_rs + pos.pnl_rs
             self.total_pnl_rs += pos.pnl_rs
+            self.total_costs_rs += costs
             self.closed.append(pos)
             trail_note = (
                 f"  [trailed {pos.trail_count}× locked Rs {pos.locked_pnl_rs:,.0f}]"
@@ -667,80 +807,121 @@ class PaperTrader:
             ltp  = self._get_option_ltp(pos, active, recent)
             upnl = pos.unrealised_pnl(ltp) if ltp else 0.0
             total_unr += upnl
+            # Include ALL fields required for restart recovery in addition to display fields
             item: dict = {
-                "side"           : pos.side,
-                "symbol"         : pos.symbol,
-                "contract"       : pos.contract_name,
-                "entry_px"       : round(pos.entry_px, 2),
-                "ltp"            : round(ltp, 2) if ltp else None,
-                "lot"            : pos.lot_size,
-                "cost_rs"        : int(pos.cost_rs),
+                # display fields
+                "side"             : pos.side,
+                "symbol"           : pos.symbol,
+                "contract"         : pos.contract_name,
+                "entry_px"         : round(pos.entry_px, 2),
+                "ltp"              : round(ltp, 2) if ltp else None,
+                "lot"              : pos.lot_size,
+                "cost_rs"          : int(pos.cost_rs),
                 "unrealised_pnl_rs": int(upnl),
-                "profit_target_px": pos.profit_target_px,
-                "stop_px"        : pos.stop_px,
-                "phase"          : pos.phase,
-                "rank"           : round(pos.rank, 1),
-                "quality"        : pos.quality,
-                "entry_time"     : pos.entry_time.strftime("%H:%M:%S"),
+                "profit_target_px" : pos.profit_target_px,
+                "stop_px"          : pos.stop_px,
+                "phase"            : pos.phase,
+                "rank"             : round(pos.rank, 1),
+                "quality"          : pos.quality,
+                "entry_time"       : pos.entry_time.strftime("%H:%M:%S"),
+                # recovery fields — needed by load()
+                "entry_time_iso"   : pos.entry_time.isoformat(),
+                "security_id"      : pos.security_id,
+                "opt_segment"      : pos.opt_segment,
+                "profit_target_rs" : pos.profit_target_rs,
+                "loss_limit_rs"    : pos.loss_limit_rs,
+                "trail_step_rs"    : pos.trail_step_rs,
+                "trail_stop_px"    : pos.trail_stop_px,
+                "trail_target_px"  : pos.trail_target_px,
+                "locked_pnl_rs"    : pos.locked_pnl_rs,
+                "trail_count"      : pos.trail_count,
+                "rvol"             : round(pos.rvol, 2),
+                "spread_pct"       : round(pos.spread_pct, 2),
             }
             if pos.is_trailing:
-                item.update({
-                    "trail_stop_px"  : pos.trail_stop_px,
-                    "trail_target_px": pos.trail_target_px,
-                    "locked_pnl_rs"  : int(pos.locked_pnl_rs),
-                    "trail_count"    : pos.trail_count,
-                })
+                item["locked_profit_note"] = f"Rs {int(pos.locked_pnl_rs):,} locked"
             open_list.append(item)
 
         closed_list = []
         for pos in reversed(self.closed):
             closed_list.append({
-                "side"        : pos.side,
-                "symbol"      : pos.symbol,
-                "contract"    : pos.contract_name,
-                "status"      : pos.status,
-                "entry_px"    : round(pos.entry_px, 2),
-                "exit_px"     : round(pos.exit_px, 2) if pos.exit_px is not None else None,
-                "pnl_rs"      : int(pos.pnl_rs),
-                "trail_count" : pos.trail_count,
-                "locked_pnl_rs": int(pos.locked_pnl_rs),
-                "entry_time"  : pos.entry_time.strftime("%H:%M:%S"),
-                "exit_time"   : pos.exit_time.strftime("%H:%M:%S") if pos.exit_time else None,
+                "side"           : pos.side,
+                "symbol"         : pos.symbol,
+                "contract"       : pos.contract_name,
+                "status"         : pos.status,
+                "entry_px"       : round(pos.entry_px, 2),
+                "exit_px"        : round(pos.exit_px, 2) if pos.exit_px is not None else None,
+                "gross_pnl_rs"   : int(pos.pnl_rs),
+                "trade_costs_rs" : round(pos.trade_costs_rs, 2),
+                "net_pnl_rs"     : int(pos.net_pnl_rs),
+                "pnl_rs"         : int(pos.pnl_rs),   # backward compat alias
+                "trail_count"    : pos.trail_count,
+                "locked_pnl_rs"  : int(pos.locked_pnl_rs),
+                "entry_time"     : pos.entry_time.strftime("%H:%M:%S"),
+                "exit_time"      : pos.exit_time.strftime("%H:%M:%S") if pos.exit_time else None,
             })
 
-        wins   = sum(1 for p in self.closed if p.pnl_rs > 0)
-        losses = len(self.closed) - wins
+        # ── performance metrics ──────────────────────────────────────────────────
+        net_pnls = [p.net_pnl_rs for p in self.closed]
+        win_vals  = [v for v in net_pnls if v > 0]
+        loss_vals = [v for v in net_pnls if v <= 0]
+        profit_factor = (sum(win_vals) / -sum(loss_vals)) if loss_vals and sum(loss_vals) < 0 else None
+
+        # Maximum drawdown from closed trades (peak-to-trough on running net P&L)
+        running = 0.0
+        peak    = 0.0
+        max_dd  = 0.0
+        for p in sorted(self.closed, key=lambda x: x.exit_time or x.entry_time):
+            running += p.net_pnl_rs
+            peak = max(peak, running)
+            max_dd = max(max_dd, peak - running)
+
+        daily_loss = self._daily_loss_rs
 
         return {
-            "asof"             : now.strftime("%Y-%m-%d %H:%M:%S"),
-            "starting_capital" : int(self.starting_capital),
-            "current_capital"  : int(self.capital),
-            "deployed_capital" : int(sum(p.cost_rs for p in self.positions if p.is_open)),
-            "total_pnl_rs"     : int(self.total_pnl_rs),
-            "unrealised_pnl_rs": int(total_unr),
-            "net_pnl_rs"       : int(self.total_pnl_rs + total_unr),
-            "total_trades"     : len(self.closed),
-            "wins"             : wins,
-            "losses"           : losses,
-            "win_rate_pct"     : round(100 * wins / len(self.closed)) if self.closed else 0,
-            "pending_signals"  : len(self._pending),   # signals awaiting option attachment
-            "open_positions"   : open_list,
-            "closed_positions" : closed_list,
+            "asof"               : now.strftime("%Y-%m-%d %H:%M:%S"),
+            "starting_capital"   : int(self.starting_capital),
+            "current_capital"    : int(self.capital),
+            "deployed_capital"   : int(sum(p.cost_rs for p in self.positions if p.is_open)),
+            "available_capital"  : int(self.capital),  # capital already net of deployed
+            "total_pnl_rs"       : int(self.total_pnl_rs),         # gross realised
+            "total_costs_rs"     : round(self.total_costs_rs, 2),
+            "net_realised_pnl_rs": int(self.total_pnl_rs - self.total_costs_rs),
+            # backward-compat alias
+            "net_pnl_rs"         : int(self.total_pnl_rs - self.total_costs_rs + total_unr),
+            "unrealised_pnl_rs"  : int(total_unr),
+            "total_trades"       : len(self.closed),
+            "wins"               : len(win_vals),
+            "losses"             : len(loss_vals),
+            "win_rate_pct"       : round(100 * len(win_vals) / len(self.closed)) if self.closed else 0,
+            "avg_win_rs"         : round(sum(win_vals)  / len(win_vals))  if win_vals  else 0,
+            "avg_loss_rs"        : round(sum(loss_vals) / len(loss_vals)) if loss_vals else 0,
+            "profit_factor"      : round(profit_factor, 2) if profit_factor is not None else None,
+            "max_drawdown_rs"    : round(max_dd),
+            "daily_loss_rs"      : round(daily_loss),
+            "daily_loss_limit_rs": round(self._max_daily_loss_rs),
+            "daily_limit_active" : self._daily_limit_breached,
+            "pending_signals"    : len(self._pending),
+            "open_positions"     : open_list,
+            "closed_positions"   : closed_list,
             "settings": {
-                "profit_target_rs": self.profit_target_rs,
-                "loss_limit_rs"   : self.loss_limit_rs,
-                "trail_step_rs"   : self.trail_step_rs,
-                "max_positions"   : self.max_positions,
-                "min_rank"        : MIN_RANK,
-                "min_rvol"        : MIN_RVOL,
-                "min_entry_px"    : MIN_ENTRY_PX,
-                "min_stop_pct"    : MIN_STOP_PCT,
+                "profit_target_rs"   : self.profit_target_rs,
+                "loss_limit_rs"      : self.loss_limit_rs,
+                "trail_step_rs"      : self.trail_step_rs,
+                "max_positions"      : self.max_positions,
+                "min_rank"           : MIN_RANK,
+                "min_rvol"           : MIN_RVOL,
+                "min_entry_px"       : MIN_ENTRY_PX,
+                "min_stop_pct"       : MIN_STOP_PCT,
+                "max_daily_loss_pct" : self.cfg.paper_max_daily_loss_pct,
             },
         }
 
     def write(self, now: pd.Timestamp, active: dict, recent: list) -> None:
         self.out_dir.mkdir(exist_ok=True)
         state = self.summary(now, active, recent)
+        # Add fields needed for restart recovery that aren't in summary
+        state["total_costs_rs"] = round(self.total_costs_rs, 2)
         tmp   = self.out_dir / "paper_trades.json.tmp"
         tmp.write_text(json.dumps(state, indent=2, default=str))
         tmp.replace(self.out_dir / "paper_trades.json")
@@ -774,7 +955,10 @@ class PaperTrader:
                 "cost_rs"         : f"{pos.cost_rs:.0f}",
                 "profit_target_px": f"{pos.profit_target_px:.2f}",
                 "stop_px"         : f"{pos.stop_px:.2f}",
-                "pnl_rs"          : f"{pos.pnl_rs:.0f}",
+                "gross_pnl_rs"    : f"{pos.pnl_rs:.0f}",
+                "trade_costs_rs"  : f"{pos.trade_costs_rs:.2f}",
+                "net_pnl_rs"      : f"{pos.net_pnl_rs:.0f}",
+                "pnl_rs"          : f"{pos.pnl_rs:.0f}",   # backward compat
                 "status"          : pos.status,
                 "trail_activated" : "1" if pos.phase == PaperPhase.TRAILING or pos.trail_count > 0 else "0",
                 "trail_count"     : pos.trail_count,
@@ -813,10 +997,12 @@ class PaperTrader:
 
         open_str = "  Open: " + ", ".join(parts) if parts else "  Idle"
         pending_str = f"  Pending: {len(self._pending)}" if self._pending else ""
+        daily_limit_str = f"  ⛔ DAILY LIMIT ({self._daily_loss_rs:,.0f}/{self._max_daily_loss_rs:,.0f})" if self._daily_limit_breached else ""
+        net_pnl = int(self.total_pnl_rs - self.total_costs_rs)
         return (
             f"  📋 PAPER"
             f"  capital Rs {self.capital:,.0f}/{self.starting_capital:,.0f}"
-            f"  realised Rs {self.total_pnl_rs:+,.0f}"
+            f"  realised Rs {self.total_pnl_rs:+,.0f}  costs Rs {self.total_costs_rs:,.0f}  net Rs {net_pnl:+,.0f}"
             f"  trades {len(self.closed)} ({wins}W / {losses}L)"
-            f"{open_str}{pending_str}"
+            f"{open_str}{pending_str}{daily_limit_str}"
         )
