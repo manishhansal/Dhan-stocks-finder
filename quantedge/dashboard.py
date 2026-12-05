@@ -202,12 +202,39 @@ def _read_paper_journal(out_dir: Path, session_str: str | None) -> list[dict]:
     path = out_dir / "paper_journal.csv"
     if not path.exists():
         return []
+    # Numeric fields the UI calls .toFixed() on — coerce from CSV strings to float
+    _NUMERIC = {
+        "entry_px", "exit_px", "entry_fill", "exit_fill", "entry_ask_recorded",
+        "lot_size", "cost_rs", "profit_target_px", "stop_px", "max_risk_rs",
+        "gross_pnl_rs", "pnl_rs", "trade_costs_rs", "net_pnl_rs",
+        "risk_breach_rs", "planned_risk_rs", "planned_net_risk_rs",
+        "estimated_entry_costs_rs", "risk_budget_rs", "signal_stop_px",
+        "risk_cap_stop_px", "n_lots", "trail_count", "locked_pnl_rs",
+        "rank", "rvol", "spread_pct", "running_pnl_rs", "running_capital",
+        "is_index_trade",
+    }
+    _BOOL = {"is_index_trade", "trail_activated"}
     try:
         with path.open() as f:
             rows = list(csv.DictReader(f))
         if session_str:
             rows = [r for r in rows if r.get("date") == session_str]
-        return rows
+        # Coerce numeric/bool fields so the React UI can call .toFixed() safely
+        coerced: list[dict] = []
+        for row in rows:
+            out_row: dict = {}
+            for k, v in row.items():
+                if k in _NUMERIC and v not in (None, ""):
+                    try:
+                        out_row[k] = float(v)
+                    except (ValueError, TypeError):
+                        out_row[k] = v
+                elif k == "trail_activated":
+                    out_row[k] = v in ("1", "True", "true")
+                else:
+                    out_row[k] = v
+            coerced.append(out_row)
+        return coerced
     except (OSError, csv.Error):
         return []
 
