@@ -62,6 +62,10 @@ from .states import (
     CooldownState, EntryRejectionReason, EntryState,
     ExecutionQuality, LivePositionStatus, OptionQuality, PaperOutcome, PaperPhase,
 )
+# Phase 3: lazy import to avoid circular dependency
+def _get_scorer():
+    from .scorer import TradeOpportunityScorer
+    return TradeOpportunityScorer
 
 
 
@@ -479,6 +483,22 @@ class PaperTrader:
         self._signal_registry = ConsumedSignalRegistry(out_dir, _today, log)
         # Entry-checkpoint registry for crash-safe entry (Phase 3)
         self._entry_checkpoints: dict[str, dict] = {}  # trade_id → checkpoint data
+        # Phase 3: TradeOpportunityScorer — lazy-initialized on first use
+        self._scorer = None
+        # Phase 3: counterfactual tracking — rejected signal outcomes
+        # {signal_id: {"rejected_at": ts, "opt": {...}, "outcome": None|str, "exit_px": None|float}}
+        self._counterfactuals: dict[str, dict] = {}
+        # Phase 3: last market mood score — set by on_poll from the live engine
+        self._last_mood_score: float = 0.0
+
+    # ── Phase 3: scorer accessor ──────────────────────────────────────────────────
+    @property
+    def scorer(self):
+        """Lazy-initialize the TradeOpportunityScorer on first access."""
+        if self._scorer is None:
+            ScorerCls = _get_scorer()
+            self._scorer = ScorerCls(self.cfg)
+        return self._scorer
 
     # ── shortcuts ────────────────────────────────────────────────────────────────
 
@@ -816,17 +836,19 @@ class PaperTrader:
 
     # ── main poll callback ────────────────────────────────────────────────────────
     def on_poll(self, now: pd.Timestamp, active: dict, recent: list,
-                extra_ltp: dict | None = None) -> None:
+                extra_ltp: dict | None = None,
+                mood_score: float = 0.0) -> None:
         """Main update: refresh LTPs, close positions, open new ones.
 
         extra_ltp maps option security_id (str) → live LTP from the quote feed.
-        These are fetched by the live engine every poll for all open paper positions,
-        ensuring the LTP is always fresh even after the signal fades from active/recent.
+        mood_score is passed from the live engine so the scorer can use market context.
         """
         self._extra_ltp = extra_ltp or {}
         # Track freshness: any security_id arriving via extra_ltp is live right now
         for sid in self._extra_ltp:
             self._option_ltp_time[sid] = now
+        # Phase 3: store mood score for use in scorer (avoid passing through call chain)
+        self._last_mood_score = mood_score
         self._refresh_ltp_cache(active, recent, now)
         self._update_open_positions(now, active, recent)
         self._enforce_daily_loss_limit(now, active, recent)
@@ -1132,13 +1154,77 @@ class PaperTrader:
                     if sig.opt_quality not in (OptionQuality.ABOVE_VWAP,
                                                 OptionQuality.SHORT_COVERING_BLAST):
                         continue
+
+            # ── Phase 3: portfolio-aware concentration check ──────────────────
+            # Reject if adding this signal would exceed direction or underlying limits
+            if not self._portfolio_allows(sig):
+                continue
+
             result.append(sig)
-        # Prioritise quality: SHORT_COVERING_BLAST > others, then rank
-        def sort_key(s):
-            quality_boost = 20.0 if s.opt_quality == OptionQuality.SHORT_COVERING_BLAST else 0.0
-            return s.rank + quality_boost
-        result.sort(key=sort_key, reverse=True)
-        return result
+
+        # Phase 3: score with TradeOpportunityScorer and sort by opportunity_score
+        # Exclude DATA_DEGRADED signals (stale quotes) — they will be rejected by _open()
+        # anyway, so showing them in the ranked list wastes capacity.
+        scored = []
+        for sig in result:
+            sid = str(opt.get("security_id", "")) if (opt := sig.option) else ""
+            age_s = self._get_quote_age_s(sid, now) if sid else float("inf")
+            mood = getattr(self, "_last_mood_score", 0.0)
+            sc = self.scorer.score(
+                sig,
+                mood_score=mood,
+                quote_age_s=age_s,
+                profit_target_rs=self.profit_target_rs,
+                loss_limit_rs=self.loss_limit_rs,
+            )
+            # Exclude DATA_DEGRADED: will be rejected by _open() anyway
+            if sc.verdict == "DATA_DEGRADED":
+                continue
+            scored.append((sig, sc.opportunity_score, sc.verdict))
+
+        # Prioritise: EXECUTABLE > PROVISIONAL > others, then by opportunity_score
+        def _sort_key(item):
+            _, opp_score, verdict = item
+            if verdict == "EXECUTABLE":
+                return 1000.0 + opp_score
+            if verdict == "PROVISIONAL":
+                return 500.0 + opp_score
+            return opp_score
+
+        scored.sort(key=_sort_key, reverse=True)
+        return [sig for sig, _, _ in scored]
+
+    def _portfolio_allows(self, sig) -> bool:
+        """Phase 3: portfolio-aware concentration gate.
+
+        Returns False if accepting this signal would breach:
+          - paper_max_long_positions or paper_max_short_positions (direction limit)
+          - paper_max_per_underlying (same underlying in portfolio)
+
+        Limits of 0 mean disabled (default for direction limits).
+        paper_max_per_underlying=1 (default) prevents double-stacking same stock/index.
+        """
+        cfg = self.cfg
+        open_positions = [p for p in self.positions if p.is_open]
+        sym = sig.stock.symbol
+
+        # Direction concentration check
+        if sig.side == "LONG" and cfg.paper_max_long_positions > 0:
+            long_count = sum(1 for p in open_positions if p.side == "LONG")
+            if long_count >= cfg.paper_max_long_positions:
+                return False
+        elif sig.side == "SHORT" and cfg.paper_max_short_positions > 0:
+            short_count = sum(1 for p in open_positions if p.side == "SHORT")
+            if short_count >= cfg.paper_max_short_positions:
+                return False
+
+        # Same-underlying concentration check
+        if cfg.paper_max_per_underlying > 0:
+            underlying_count = sum(1 for p in open_positions if p.symbol == sym)
+            if underlying_count >= cfg.paper_max_per_underlying:
+                return False
+
+        return True
 
     def _is_viable(self, opt: dict) -> bool:
         """Signal stop must be viable as an intraday option stop.

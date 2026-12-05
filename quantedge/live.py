@@ -1103,7 +1103,8 @@ def run_live(client: DhanClient, universe: list[FnoStock], cfg: Config, out_dir:
                 if to_sub:
                     feed.add_subscriptions(to_sub)
                     eng._subscribed_opts.update(to_sub)
-            paper.on_poll(now, eng.active, eng.recent, eng.paper_ltp)
+            paper.on_poll(now, eng.active, eng.recent, eng.paper_ltp,
+                         mood_score=(eng.mood.score if eng.mood else 0.0))
             paper.write(now, eng.active, eng.recent)
             # ─────────────────────────────────────────────────────────────────────
 

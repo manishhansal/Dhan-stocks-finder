@@ -256,3 +256,22 @@ class Config:
     # construct Config() with these kwargs.
     # paper_max_trades_per_signal and paper_allow_same_signal_reentry remain in Config
     # as documented placeholders — their semantics are enforced by ConsumedSignalRegistry.
+    # ── Phase 3: TradeOpportunityScorer weights (initial research values) ────────
+    # These are INITIAL EXPERIMENTAL WEIGHTS. Must be validated via walk-forward testing.
+    # Sum must equal 1.0. Any change invalidates prior scoring comparisons.
+    scorer_w_directional: float  = 0.25   # underlying directional edge
+    scorer_w_market:      float  = 0.20   # market confirmation
+    scorer_w_option:      float  = 0.25   # option demand and quality
+    scorer_w_execution:   float  = 0.15   # execution quality
+    scorer_w_timing:      float  = 0.15   # entry timing and R/R
+
+    # Phase 3: portfolio-aware selection gates
+    # Maximum open positions of the same direction (CE or PE) simultaneously.
+    # Set to 0 to disable direction concentration check.
+    paper_max_long_positions: int  = 0    # 0 = no per-direction limit (uses max_positions)
+    paper_max_short_positions: int = 0    # 0 = no per-direction limit
+    # Maximum positions sharing the same underlying instrument (stock or index).
+    paper_max_per_underlying: int  = 1    # prevent double-stacking same underlying
+
+    # Phase 3: counterfactual tracking
+    paper_track_counterfactuals: bool = True   # write rejected signals to counterfactuals.jsonl
