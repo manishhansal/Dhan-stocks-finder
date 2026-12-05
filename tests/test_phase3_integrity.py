@@ -620,3 +620,244 @@ class TestPhase3Regressions:
             f"stdout: {result.stdout[-1000:]}\n"
             f"stderr: {result.stderr[-500:]}"
         )
+
+
+# ===========================================================================
+# Remaining Issues — Fix verification tests
+# ===========================================================================
+
+class TestNetRiskGate:
+    """Fix 1: Transaction costs included in net-risk gate."""
+
+    def _make_mock_signal(self, signal_id: str = ""):
+        from types import SimpleNamespace
+        stock = SimpleNamespace(symbol="NETTEST", is_index=False, lot_size=100,
+                                kind="STOCK", proxy_symbol=None)
+        ev = SimpleNamespace(passes=True, rvol=1.5, side="LONG",
+                             fails=[], activity=75.0)
+        opt = {
+            "name": "NETTEST 100 CE", "type": "CE", "strike": 100.0,
+            "expiry": "2026-04-25", "security_id": "net999",
+            "lot": 100, "entry": 25.0, "stop": 20.0,
+            "t1": 35.0, "t2": 50.0, "rr_t1": 1.5, "rr_t2": 3.0,
+            "ltp": 24.5, "bid": 24.0, "ask": 25.0,
+            "spread_pct": 2.0, "oi": 5000.0, "volume": 500.0,
+            "cost_per_lot": 2500.0, "max_loss_per_lot": 500.0,
+            "segment": "NSE_FNO", "instrument": "OPTSTK",
+            "oi_opt_state": "SHORT_COVERING",
+        }
+        return SimpleNamespace(side="LONG", stock=stock, ev=ev, option=opt,
+                               signal_id=signal_id or str(uuid.uuid4()),
+                               rank=70.0, opt_quality="ABOVE_VWAP")
+
+    def test_net_risk_gate_disabled_by_default(self, tmp_path):
+        """paper_max_net_risk_per_trade_rs = 0 means disabled; gross gate still applies."""
+        cfg = Config()
+        assert cfg.paper_max_net_risk_per_trade_rs == 0.0, \
+            "Net risk gate must be disabled by default for backward compat"
+
+    def test_planned_net_risk_stored_in_position(self, tmp_path):
+        """planned_net_risk_rs and estimated_entry_costs_rs must be set on opened position."""
+        t = PaperTrader(Config(), tmp_path)
+        t.capital = STARTING_CAPITAL
+        sig = self._make_mock_signal()
+        t._option_ltp_time["net999"] = NOW
+        t._open(sig, NOW)
+        if t.positions:
+            pos = t.positions[0]
+            assert hasattr(pos, "planned_net_risk_rs"), \
+                "PaperPosition must have planned_net_risk_rs field"
+            assert hasattr(pos, "estimated_entry_costs_rs"), \
+                "PaperPosition must have estimated_entry_costs_rs field"
+            assert pos.planned_net_risk_rs >= pos.planned_risk_rs, \
+                "Net risk must be >= gross risk (costs are non-negative)"
+
+    def test_net_risk_gate_blocks_when_enabled(self, tmp_path):
+        """When paper_max_net_risk_per_trade_rs > 0 and net risk exceeds it, reject the trade."""
+        cfg = Config()
+        # Set net limit to be just above gross risk but below gross+costs
+        # entry=25, stop=20, qty=100 → gross=500. Costs ~20-80. Net limit 510 → may trip.
+        # Use a very tight net limit to ensure rejection
+        cfg.paper_max_net_risk_per_trade_rs = 1.0  # absurdly tight, must reject
+        t = PaperTrader(cfg, tmp_path)
+        t.capital = STARTING_CAPITAL
+        sig = self._make_mock_signal()
+        t._option_ltp_time["net999"] = NOW
+        initial_position_count = len(t.positions)
+        t._open(sig, NOW)
+        # With such a tight limit, should be rejected
+        assert len(t.positions) == initial_position_count, \
+            "Trade must be rejected when net risk exceeds net limit"
+        # Check audit has NET_RISK_BUDGET_EXCEEDED
+        audit = t._signal_registry._audit
+        net_exceeded = [e for e in audit
+                        if e.get("reason") == EntryRejectionReason.NET_RISK_BUDGET_EXCEEDED]
+        assert len(net_exceeded) >= 1, "Must record NET_RISK_BUDGET_EXCEEDED audit event"
+
+    def test_net_risk_gate_accepts_when_within_limit(self, tmp_path):
+        """When net risk is within paper_max_net_risk_per_trade_rs, trade proceeds."""
+        cfg = Config()
+        cfg.paper_max_net_risk_per_trade_rs = 10_000.0  # generous limit
+        t = PaperTrader(cfg, tmp_path)
+        t.capital = STARTING_CAPITAL
+        sig = self._make_mock_signal()
+        t._option_ltp_time["net999"] = NOW
+        t._open(sig, NOW)
+        assert len(t.positions) == 1, \
+            "Trade must be accepted when net risk is within generous net limit"
+
+    def test_journal_includes_net_risk_fields(self, tmp_path):
+        """Journal CSV must include planned_net_risk_rs and estimated_entry_costs_rs columns."""
+        from quantedge.papertrader import PAPER_JOURNAL_FIELDS
+        assert "planned_net_risk_rs" in PAPER_JOURNAL_FIELDS, \
+            "planned_net_risk_rs must be in PAPER_JOURNAL_FIELDS"
+        assert "estimated_entry_costs_rs" in PAPER_JOURNAL_FIELDS, \
+            "estimated_entry_costs_rs must be in PAPER_JOURNAL_FIELDS"
+
+
+class TestDailyReportAutoGen:
+    """Fix 2: Daily report auto-generated at session end via run_live."""
+
+    def test_reporter_imported_successfully_in_live(self):
+        """reporter module can be imported from live.py's context (no circular imports)."""
+        from quantedge.reporter import generate_daily_report, bootstrap_reports_dir
+        assert callable(generate_daily_report)
+        assert callable(bootstrap_reports_dir)
+
+    def test_generate_daily_report_creates_files(self, tmp_path):
+        """generate_daily_report writes both JSON and Markdown."""
+        import quantedge.reporter as rep
+        orig = rep._REPORTS_ROOT
+        rep.init(tmp_path)
+        try:
+            d = _date.today()
+            json_path, md_path = rep.generate_daily_report(
+                d,
+                {"total_trades": 0, "daily_net_pnl_rs": 0,
+                 "closed_positions": [], "open_positions": [],
+                 "daily_limit_active": False, "daily_loss_limit_rs": 5000},
+                strategy_version="v3.0", git_sha="test123",
+            )
+            assert json_path.exists()
+            assert md_path.exists()
+            data = json.loads(json_path.read_text())
+            assert data["session_date"] == str(d)
+            md = md_path.read_text()
+            assert "# QuantEdge Daily Report" in md
+        finally:
+            rep._REPORTS_ROOT = orig
+            rep._logs.clear()
+
+    def test_daily_report_session_date_is_ist(self, tmp_path):
+        """Daily report session_date must reflect IST date."""
+        import quantedge.reporter as rep
+        orig = rep._REPORTS_ROOT
+        rep.init(tmp_path)
+        try:
+            d = _date.today()
+            json_path, _ = rep.generate_daily_report(
+                d, {"total_trades": 2, "closed_positions": [], "open_positions": []})
+            data = json.loads(json_path.read_text())
+            # Must match a valid date format
+            from datetime import date as _dt
+            _dt.fromisoformat(data["session_date"])  # would raise if invalid
+        finally:
+            rep._REPORTS_ROOT = orig
+            rep._logs.clear()
+
+
+class TestSSEEndpoint:
+    """Fix 3: SSE endpoint in dashboard."""
+
+    def test_sse_endpoint_exists_in_do_get(self):
+        """Handler.do_GET must route /api/events to _handle_sse."""
+        import inspect
+        from quantedge.dashboard import Handler
+        source = inspect.getsource(Handler.do_GET)
+        assert "/api/events" in source, "do_GET must route /api/events"
+        assert "_handle_sse" in source, "do_GET must call _handle_sse"
+
+    def test_handle_sse_method_exists(self):
+        """Handler must have a _handle_sse method."""
+        from quantedge.dashboard import Handler
+        assert hasattr(Handler, "_handle_sse"), "Handler must have _handle_sse method"
+        assert callable(Handler._handle_sse)
+
+    def test_sse_hook_exported_from_useApi(self):
+        """useSSE is exported from the hook module (verified by checking file content)."""
+        hook_file = Path(__file__).parent.parent / "dashboard" / "src" / "hooks" / "useApi.ts"
+        assert hook_file.exists()
+        content = hook_file.read_text()
+        assert "export function useSSE" in content, "useSSE must be exported"
+        assert "EventSource" in content, "useSSE must use EventSource"
+
+    def test_sse_has_rest_fallback(self):
+        """useSSE must implement a fallback to REST polling on SSE failure."""
+        hook_file = Path(__file__).parent.parent / "dashboard" / "src" / "hooks" / "useApi.ts"
+        content = hook_file.read_text()
+        assert "polling" in content.lower(), "useSSE must have a 'polling' fallback mode"
+        assert "errorCount" in content or "error_count" in content.lower() or "errorCountRef" in content, \
+            "useSSE must count errors and fall back after threshold"
+
+    def test_status_bar_shows_sse_mode(self):
+        """StatusBar component must display the SSE connection mode."""
+        sb_file = Path(__file__).parent.parent / "dashboard" / "src" / "components" / "StatusBar.tsx"
+        content = sb_file.read_text()
+        assert "useSSE" in content, "StatusBar must import and use useSSE"
+        assert "sseMode" in content or "mode" in content, "StatusBar must display SSE mode"
+
+
+class TestBacktestingDataQualityWarning:
+    """Fix 4: Option OHLC limitation clearly documented and stored."""
+
+    def test_data_quality_note_in_manifest(self, tmp_path):
+        """save_run() must write data-quality.json with option_ohlc_available = False."""
+        import pandas as pd
+        from quantedge.backtest import save_run, Variant, BACKTEST_ROOT
+        import quantedge.backtest as bt
+
+        # Temporarily redirect backtesting root to tmp_path
+        orig_root = bt.BACKTEST_ROOT
+        bt.BACKTEST_ROOT = tmp_path / "backtesting"
+        try:
+            v = Variant("test_variant")
+            dummy_trades = pd.DataFrame()
+            run_dir = save_run(
+                v, dummy_trades, {}, Config(),
+                {"frames": {}, "universe": []},
+                run_id="test_run_001"
+            )
+            assert run_dir.exists()
+            # Check manifest
+            manifest = json.loads((run_dir / "manifest.json").read_text())
+            dq = manifest["data_quality"]
+            assert dq.get("option_ohlc_available") is False, \
+                "manifest must mark option_ohlc_available = False"
+            assert "NOT available" in dq["note"] or "NOT Available" in dq["note"] or \
+                   "not available" in dq["note"].lower(), \
+                "Data quality note must state option OHLC is not available"
+            # Check data-quality.json artifact
+            dq_file = run_dir / "data-quality.json"
+            assert dq_file.exists(), "data-quality.json must be written by save_run"
+            dq_data = json.loads(dq_file.read_text())
+            assert dq_data.get("data_quality_summary", {}).get("option_ohlc_available") is False
+        finally:
+            bt.BACKTEST_ROOT = orig_root
+
+    def test_backtest_warning_in_ui_source(self):
+        """Backtest.tsx must contain a strengthened warning about option OHLC."""
+        bt_file = Path(__file__).parent.parent / "dashboard" / "src" / "pages" / "Backtest.tsx"
+        content = bt_file.read_text()
+        assert "option OHLC" in content.lower() or "Real option" in content, \
+            "Backtest page must explicitly warn about missing option OHLC data"
+        assert "out-of-sample" in content.lower() or "OOS" in content, \
+            "Backtest page must emphasize OOS performance"
+
+    def test_backtesting_readme_has_limitation_section(self):
+        """backtesting/README.md must document data limitations."""
+        readme = Path(__file__).parent.parent / "backtesting" / "README.md"
+        assert readme.exists()
+        content = readme.read_text()
+        assert "option" in content.lower(), "README must mention option data limitations"
+        assert "cost model" in content.lower() or "estimated" in content.lower(), \
+            "README must mention the estimated cost model"

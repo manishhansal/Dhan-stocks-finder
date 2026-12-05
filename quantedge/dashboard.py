@@ -368,6 +368,11 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(200, build_state(self.out_dir, self.log_file))
             return
 
+        # ── SSE event stream ──────────────────────────────────────────────────
+        if path == "/api/events":
+            self._handle_sse(params)
+            return
+
         # ── New v1 API ────────────────────────────────────────────────────────
         if path.startswith("/api/v1/"):
             self._handle_v1(path[8:], params)
@@ -392,6 +397,97 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, HTML_FILE.read_bytes(), "text/html; charset=utf-8")
         else:
             self._send(200, _FALLBACK_HTML, "text/html; charset=utf-8")
+
+    def _handle_sse(self, params: dict) -> None:
+        """Server-Sent Events endpoint: streams incremental state updates.
+
+        Clients subscribe once and receive a stream of JSON events:
+            event: overview
+            data: {...}
+
+            event: paper
+            data: {...}
+
+            event: ping
+            data: {"ts": "..."}
+
+        The stream sends one full snapshot on connect, then diffs every 5 seconds
+        based on file modification times. Clients use EventSource(); if the browser
+        does not support SSE or the connection drops, the React hook falls back to
+        REST polling automatically.
+        """
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "keep-alive")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+
+            out = self.out_dir
+            last_state_mtime: float = 0.0
+            last_paper_mtime: float = 0.0
+            tick = 0
+
+            def _send_event(event: str, data: dict) -> None:
+                payload = json.dumps(data, default=str)
+                msg = f"event: {event}\ndata: {payload}\n\n"
+                self.wfile.write(msg.encode())
+                self.wfile.flush()
+
+            while True:
+                tick += 1
+                # Ping every 15 seconds to keep the connection alive
+                if tick % 3 == 0:
+                    _send_event("ping", {"ts": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S")})
+
+                # Send overview only when live_state.json or signals files change
+                state_file = out / "live_state.json"
+                new_mtime = state_file.stat().st_mtime if state_file.exists() else 0.0
+                if new_mtime != last_state_mtime or tick == 1:
+                    last_state_mtime = new_mtime
+                    state = build_state(out, self.log_file)
+                    _send_event("overview", {
+                        "asof"        : state.get("asof"),
+                        "session_date": state.get("day"),
+                        "market_status": _market_status(),
+                        "feed_mode"   : state.get("feed_mode", "unknown"),
+                        "feed_age_s"  : state.get("feed_age_s"),
+                        "mood"        : state.get("mood"),
+                        "LONG"        : state.get("LONG", []),
+                        "SHORT"       : state.get("SHORT", []),
+                        "INDEX"       : state.get("INDEX", []),
+                        "usable"      : state.get("usable"),
+                        "universe_size": state.get("universe_size"),
+                        "stats"       : state.get("stats"),
+                    })
+
+                # Send paper state only when paper_trades.json changes
+                paper_file = out / "paper_trades.json"
+                p_mtime = paper_file.stat().st_mtime if paper_file.exists() else 0.0
+                if p_mtime != last_paper_mtime or tick == 1:
+                    last_paper_mtime = p_mtime
+                    paper = _read_json(paper_file) or {}
+                    _send_event("paper", {
+                        "asof"              : paper.get("asof"),
+                        "daily_net_pnl_rs"  : paper.get("daily_net_pnl_rs"),
+                        "total_equity_rs"   : paper.get("total_equity_rs"),
+                        "available_capital" : paper.get("available_capital"),
+                        "daily_limit_active": paper.get("daily_limit_active", False),
+                        "open_positions"    : paper.get("open_positions", []),
+                        "total_trades"      : paper.get("total_trades", 0),
+                        "wins"              : paper.get("wins", 0),
+                        "losses"            : paper.get("losses", 0),
+                        "signal_dedup"      : paper.get("signal_dedup"),
+                        "reconciliation_status": paper.get("reconciliation_status"),
+                    })
+
+                time.sleep(5)
+
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            # Client disconnected — this is normal, just stop the stream
+            pass
 
     def _handle_v1(self, endpoint: str, params: dict) -> None:
         """Route /api/v1/<endpoint> requests."""
@@ -660,7 +756,6 @@ class Handler(BaseHTTPRequestHandler):
         # ── Unknown endpoint ──────────────────────────────────────────────────
         else:
             self._send_error(404, f"Unknown API endpoint: /api/v1/{endpoint}")
-
     def log_message(self, *args) -> None:  # keep the terminal quiet
         pass
 

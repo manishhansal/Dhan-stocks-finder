@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { useApi } from '../hooks/useApi'
+import { useApi, useSSE } from '../hooks/useApi'
 import type { FeedHealth } from '../types'
 
 function ISTClock() {
@@ -18,22 +18,30 @@ function ISTClock() {
   return <span style={{ fontFamily: 'var(--font-mono)', fontWeight: 600 }}>{t} IST</span>
 }
 
-function FeedPill({ feed }: { feed: FeedHealth | null }) {
+function FeedPill({ feed, sseMode }: { feed: FeedHealth | null; sseMode?: 'sse' | 'polling' }) {
   if (!feed) return <span className="pill">Feed: —</span>
   const isWs = feed.feed_mode === 'websocket'
   const age = feed.feed_age_s
   const stale = age != null && age > 15
   const cls = stale ? 'bad' : isWs ? 'ok' : 'info'
   return (
-    <span className={`pill ${cls}`}>
-      {isWs ? '⚡ WS' : '🔄 REST'}
-      {age != null ? ` ${Math.round(age)}s` : ''}
-    </span>
+    <>
+      <span className={`pill ${cls}`}>
+        {isWs ? '⚡ WS' : '🔄 REST'}
+        {age != null ? ` ${Math.round(age)}s` : ''}
+      </span>
+      {sseMode && (
+        <span className={`pill ${sseMode === 'sse' ? 'ok' : ''}`} style={{ fontSize: 10 }}>
+          {sseMode === 'sse' ? '📡 SSE' : '⏱ poll'}
+        </span>
+      )}
+    </>
   )
 }
 
 export function StatusBar() {
   const { data: feed } = useApi<FeedHealth>('feed/health', 10000)
+  const { mode: sseMode } = useSSE(() => {}, () => {})
 
   const marketStatus = (() => {
     const now = new Date()
@@ -69,8 +77,8 @@ export function StatusBar() {
       {/* IST clock */}
       <span className="pill info"><ISTClock /></span>
 
-      {/* Feed health */}
-      <FeedPill feed={feed} />
+      {/* Feed health + SSE mode */}
+      <FeedPill feed={feed} sseMode={sseMode} />
 
       {/* Universe coverage */}
       {feed?.usable != null && (
@@ -79,12 +87,10 @@ export function StatusBar() {
         </span>
       )}
 
-      {/* Strategy version */}
-      {feed && (
-        <span className="pill" style={{ marginLeft: 'auto', color: 'var(--mut)' }}>
-          No live orders
-        </span>
-      )}
+      {/* No live orders indicator */}
+      <span className="pill" style={{ marginLeft: 'auto', color: 'var(--mut)' }}>
+        No live orders
+      </span>
     </header>
   )
 }

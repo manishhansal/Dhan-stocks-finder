@@ -21,6 +21,7 @@ than the near-month contract the live scanner uses. The live (quote) engine cann
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
 import pickle
@@ -771,7 +772,7 @@ def save_run(
 
     frames = data.get("frames", {})
     uni = data.get("universe", [])
-    sess = sessions(frames)
+    sess = sessions(frames) if frames else []
 
     # Determine git SHA
     try:
@@ -813,18 +814,54 @@ def save_run(
         "data_quality"  : {
             "note": (
                 "Backtester uses underlying future candles + estimated option cost model. "
-                "Real option OHLC is NOT available. P&L is in R-multiples, not rupees."
+                "Real option OHLC is NOT available from the Dhan historical API. "
+                "P&L is in R-multiples on the underlying future, not on actual option premium. "
+                "Entry/exit at candle open/close prices; real option fills differ due to "
+                "gamma, theta, bid-ask spread, and liquidity. "
+                "Results are labelled DATA_INCOMPLETE where option OHLC would be required."
             ),
             "sessions_expected": len(sess),
-            "sessions_complete": len(sess),  # all sessions with candle data
+            "sessions_complete": len(sess),
             "pct_complete"     : 100.0,
-            "missing_option_data": "ALL (not downloaded — cost model used)",
+            "missing_option_data": "ALL (not downloaded — estimated cost model used)",
+            "option_ohlc_available": False,
+            "underlying_ohlc_available": True,
+            "cost_model": "estimated flat + theta_per_hour (see COST dict in backtest.py)",
+            "accuracy_note": (
+                "Index signals: moderate confidence (tighter spreads, weekly expiries). "
+                "Stock signals: lower confidence (wider spreads, less liquid strikes). "
+                "Do not promote a strategy based on in-sample performance alone."
+            ),
         },
     }
 
     tmp = (run_dir / "manifest.json").with_suffix(".json.tmp")
     tmp.write_text(json.dumps(manifest, indent=2, default=str))
     tmp.replace(run_dir / "manifest.json")
+
+    # --- data-quality.json (standalone, consumed by dashboard) ---
+    dq_data = {
+        "schema_version": "3.0",
+        "run_id": run_id,
+        "data_quality_summary": manifest["data_quality"],
+        "cost_model_parameters": {
+            "STOCK": {"fixed_r": 0.00066, "theta_hr_r": 0.00020,
+                      "note": "Estimated bid-ask + brokerage + taxes, converted through delta ~0.55"},
+            "INDEX": {"fixed_r": 0.00030, "theta_hr_r": 0.00025,
+                      "note": "Tighter spreads for index options"},
+        },
+        "limitations": [
+            "No real option OHLC data — Dhan historical API does not provide option candles.",
+            "Entry/exit simulated at underlying future open/close; actual option fills differ.",
+            "Stop gaps are not modelled (stop assumed filled at stop price).",
+            "Corporate actions and lot size changes are not modelled.",
+            "December contract uses next-month future (thinner liquidity pre-rollover).",
+        ],
+        "reliability_grade": "INDICATIVE_ONLY",
+    }
+    tmp = (run_dir / "data-quality.json").with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(dq_data, indent=2))
+    tmp.replace(run_dir / "data-quality.json")
 
     # --- configuration.json ---
     cfg_dict = {k: str(v) for k, v in cfg.__dict__.items()}

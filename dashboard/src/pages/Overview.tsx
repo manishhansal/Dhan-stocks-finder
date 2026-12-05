@@ -1,5 +1,5 @@
-import React from 'react'
-import { useApi } from '../hooks/useApi'
+import React, { useState, useCallback } from 'react'
+import { useApi, useSSE } from '../hooks/useApi'
 import { Metric, fmt, fmtPct, pnlColor } from '../components/Metric'
 import type { Overview as OverviewData, OpenPosition } from '../types'
 
@@ -39,7 +39,46 @@ function OpenPositionRow({ p }: { p: OpenPosition }) {
 }
 
 export function OverviewPage() {
-  const { data, loading, error } = useApi<OverviewData>('overview', 5000)
+  const { data: restData, loading, error } = useApi<OverviewData>('overview', 5000)
+  // SSE provides incremental push updates; merge them into REST data
+  const [sseOverride, setSseOverride] = useState<Partial<OverviewData>>({})
+  const [ssePaper, setSsePaper] = useState<Partial<OverviewData['paper']>>({})
+
+  useSSE(
+    useCallback((sse) => {
+      setSseOverride({
+        asof: sse.asof,
+        session_date: sse.session_date,
+        market_status: sse.market_status,
+        feed_mode: sse.feed_mode,
+        feed_age_s: sse.feed_age_s,
+        mood: sse.mood as OverviewData['mood'],
+        usable: sse.usable,
+        universe_size: sse.universe_size,
+      })
+    }, []),
+    useCallback((sse) => {
+      setSsePaper({
+        daily_net_pnl_rs: sse.daily_net_pnl_rs,
+        total_equity_rs: sse.total_equity_rs,
+        available_capital: sse.available_capital,
+        daily_limit_active: sse.daily_limit_active,
+        total_trades: sse.total_trades,
+        wins: sse.wins,
+        losses: sse.losses,
+      })
+    }, []),
+  )
+
+  // Merge: SSE values override REST when present (they are more recent)
+  const data: OverviewData | null = restData
+    ? {
+        ...restData,
+        ...sseOverride,
+        paper: { ...restData.paper, ...ssePaper },
+        open_positions: (sseOverride as OverviewData).open_positions ?? restData.open_positions,
+      }
+    : null
 
   if (loading && !data) return <Loader />
   if (error) return <ErrorMsg msg={error} />

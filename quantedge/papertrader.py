@@ -211,7 +211,9 @@ PAPER_JOURNAL_FIELDS = [
     "pnl_rs",               # kept for backward compat (= gross_pnl_rs)
     "risk_breach_rs",       # > 0 when actual loss exceeded configured loss_limit_rs
     "signal_id",            # stable UUID of the originating signal lifecycle
-    "planned_risk_rs",      # calculated planned risk at entry (should be <= risk_budget_rs)
+    "planned_risk_rs",      # calculated planned gross risk at entry (should be <= risk_budget_rs)
+    "planned_net_risk_rs",  # planned gross risk + estimated transaction costs (Phase 3)
+    "estimated_entry_costs_rs",  # estimated round-trip costs at entry time (Phase 3)
     "risk_budget_rs",       # configured max planned loss per trade
     "signal_stop_px",       # signal delta-adjusted stop from option plan
     "risk_cap_stop_px",     # stop derived from the risk budget
@@ -275,7 +277,9 @@ class PaperPosition:
 
     # Risk audit fields (Phase 2 — per-trade risk budget)
     risk_budget_rs: float = 0.0        # configured max planned loss (Rs 1,000)
-    planned_risk_rs: float = 0.0       # actual planned risk at entry
+    planned_risk_rs: float = 0.0       # actual planned gross risk at entry (stop × qty)
+    planned_net_risk_rs: float = 0.0   # Phase 3: gross risk + estimated entry costs
+    estimated_entry_costs_rs: float = 0.0  # Phase 3: estimated round-trip transaction costs
     signal_stop_px: float = 0.0        # signal delta-adjusted stop (from option plan)
     risk_cap_stop_px: float = 0.0      # stop derived from risk budget alone
     # Index sizing fields (Phase 2)
@@ -1421,6 +1425,29 @@ class PaperTrader:
                 "REJECTED", EntryRejectionReason.RISK_BUDGET_EXCEEDED, now=now)
             return
 
+        # 6b. Phase 3 fix: NET risk gate (gross risk + estimated transaction costs).
+        # paper_max_net_risk_per_trade_rs = 0 means disabled (backward compat default).
+        # When enabled (e.g. 1_060.0), enforces that the total worst-case exit cost
+        # including brokerage + STT + exchange + GST + stamp duty does not exceed the
+        # configured net limit.  Uses a worst-case exit at the stop price for cost estimation.
+        estimated_entry_costs = self._calc_costs_rs(
+            entry_fill, final_stop, total_qty,
+            opt.get("segment", "NSE_FNO")
+        )
+        planned_net_risk_rs = round(planned_risk + estimated_entry_costs, 2)
+        net_risk_limit = self.cfg.paper_max_net_risk_per_trade_rs
+        if net_risk_limit > 0 and planned_net_risk_rs > net_risk_limit + 1.0:
+            self.log(
+                f"  PAPER SKIP [NET_RISK_BUDGET_EXCEEDED:"
+                f" gross Rs {planned_risk:.0f} + costs Rs {estimated_entry_costs:.0f}"
+                f" = net Rs {planned_net_risk_rs:.0f} > limit Rs {net_risk_limit:.0f}]"
+                f"  {sig.side} {sig.stock.symbol}"
+            )
+            self._signal_registry.add_audit(
+                signal_id, sig.stock.symbol, sig.side,
+                "REJECTED", EntryRejectionReason.NET_RISK_BUDGET_EXCEEDED, now=now)
+            return
+
         # 7. Aggregate risk check
         if self.cfg.paper_max_aggregate_risk_rs > 0:
             if self._aggregate_open_risk_rs + planned_risk > self.cfg.paper_max_aggregate_risk_rs:
@@ -1458,6 +1485,8 @@ class PaperTrader:
             signal_id        = signal_id,
             risk_budget_rs   = max_loss_per_trade,
             planned_risk_rs  = planned_risk,
+            planned_net_risk_rs       = planned_net_risk_rs,
+            estimated_entry_costs_rs  = round(estimated_entry_costs, 2),
             signal_stop_px   = round(sig_stop_px, 2),
             risk_cap_stop_px = round(risk_cap_stop, 2),
             n_lots           = n_lots,
@@ -1712,6 +1741,7 @@ class PaperTrader:
                 "max_quote_age_s"        : self.cfg.paper_max_quote_age_s,
                 "max_aggregate_risk_rs"  : self.cfg.paper_max_aggregate_risk_rs,
                 "max_loss_per_trade_rs"  : self.cfg.paper_max_loss_per_trade_rs,
+                "max_net_risk_per_trade_rs": self.cfg.paper_max_net_risk_per_trade_rs,
                 "max_daily_loss_rs"      : self._max_daily_loss_rs,
                 "index_position_budget_rs": self.cfg.index_position_budget_rs,
             },
@@ -1789,6 +1819,8 @@ class PaperTrader:
                 # Phase 2 fields
                 "signal_id"       : pos.signal_id or "",
                 "planned_risk_rs" : f"{pos.planned_risk_rs:.0f}",
+                "planned_net_risk_rs": f"{pos.planned_net_risk_rs:.0f}",
+                "estimated_entry_costs_rs": f"{pos.estimated_entry_costs_rs:.2f}",
                 "risk_budget_rs"  : f"{pos.risk_budget_rs:.0f}",
                 "signal_stop_px"  : f"{pos.signal_stop_px:.2f}",
                 "risk_cap_stop_px": f"{pos.risk_cap_stop_px:.2f}",

@@ -49,9 +49,12 @@ export function BacktestPage() {
         color: 'var(--y)',
       }}>
         ⚠️ <strong>Backtesting Limitations:</strong> This backtester uses underlying future candles
-        with an estimated option cost model. Real option OHLC data is not available.
-        Only out-of-sample (OOS) performance should inform forward estimates.
-        A minimum of 100+ trades is needed before assessing strategy viability.
+        with an estimated option cost model. <strong>Real option OHLC data is not available from the Dhan API.</strong>{' '}
+        Results are in R-multiples on the underlying future; actual premium P&L will differ due to
+        gamma, theta, liquidity and execution slippage.
+        Only <strong>out-of-sample (OOS)</strong> performance should inform forward estimates.
+        A minimum of <strong>100+ trades</strong> across varied market conditions is needed before
+        assessing strategy viability. <strong>Do not make trading decisions based on in-sample results.</strong>
       </div>
 
       <div style={{ display: 'grid', gridTemplateColumns: '340px 1fr', gap: 16, alignItems: 'start' }}>

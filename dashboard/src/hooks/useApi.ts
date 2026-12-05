@@ -1,8 +1,10 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 
 const BASE = '/api/v1'
+const SSE_URL = '/api/events'
 
-/** Fetch JSON from a backend API endpoint with auto-refresh and stale protection. */
+/** Fetch JSON from a backend API endpoint with auto-refresh and stale protection.
+ *  Uses REST polling at the given interval. */
 export function useApi<T>(
   endpoint: string,
   intervalMs: number = 5000,
@@ -55,4 +57,105 @@ export async function apiFetch<T>(endpoint: string): Promise<T> {
   const res = await fetch(`${BASE}/${endpoint}`, { headers: { Accept: 'application/json' } })
   if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`)
   return res.json()
+}
+
+/** SSE event types emitted by /api/events */
+export interface SSEOverview {
+  asof?: string
+  session_date?: string
+  market_status?: string
+  feed_mode?: string
+  feed_age_s?: number
+  mood?: { score: number; label: string; nifty_pct?: number }
+  LONG?: unknown[]
+  SHORT?: unknown[]
+  INDEX?: unknown[]
+  usable?: number
+  universe_size?: number
+  stats?: Record<string, number>
+}
+
+export interface SSEPaper {
+  asof?: string
+  daily_net_pnl_rs?: number
+  total_equity_rs?: number
+  available_capital?: number
+  daily_limit_active?: boolean
+  open_positions?: unknown[]
+  total_trades?: number
+  wins?: number
+  losses?: number
+  signal_dedup?: { consumed_today: number; duplicates_prevented: number; audit_events: number }
+  reconciliation_status?: { ok: boolean; issues: string[] }
+}
+
+/** Subscribe to Server-Sent Events from /api/events.
+ *
+ *  Calls onOverview when signal/feed state changes, onPaper when paper state changes.
+ *  Automatically falls back to REST polling (via useApi) if EventSource is unavailable
+ *  or the SSE connection fails after 3 consecutive errors.
+ */
+export function useSSE(
+  onOverview: (data: SSEOverview) => void,
+  onPaper: (data: SSEPaper) => void,
+): { connected: boolean; mode: 'sse' | 'polling' } {
+  const [connected, setConnected] = useState(false)
+  const [mode, setMode] = useState<'sse' | 'polling'>('polling')
+  const errorCountRef = useRef(0)
+  const esRef = useRef<EventSource | null>(null)
+
+  useEffect(() => {
+    if (typeof EventSource === 'undefined') {
+      setMode('polling')
+      return
+    }
+
+    const connect = () => {
+      if (esRef.current) {
+        esRef.current.close()
+      }
+      const es = new EventSource(SSE_URL)
+      esRef.current = es
+
+      es.onopen = () => {
+        setConnected(true)
+        setMode('sse')
+        errorCountRef.current = 0
+      }
+
+      es.addEventListener('overview', (e: MessageEvent) => {
+        try { onOverview(JSON.parse(e.data)) } catch { /* ignore parse errors */ }
+      })
+
+      es.addEventListener('paper', (e: MessageEvent) => {
+        try { onPaper(JSON.parse(e.data)) } catch { /* ignore parse errors */ }
+      })
+
+      es.addEventListener('ping', () => {
+        // Keep-alive — no action needed
+      })
+
+      es.onerror = () => {
+        setConnected(false)
+        errorCountRef.current += 1
+        if (errorCountRef.current >= 3) {
+          // SSE failed 3 times — fall back to REST polling
+          es.close()
+          setMode('polling')
+        } else {
+          // Will auto-reconnect
+        }
+      }
+    }
+
+    connect()
+
+    return () => {
+      esRef.current?.close()
+      esRef.current = null
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  return { connected, mode }
 }

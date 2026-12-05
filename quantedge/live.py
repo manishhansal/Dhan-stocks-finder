@@ -978,6 +978,44 @@ def run_live(client: DhanClient, universe: list[FnoStock], cfg: Config, out_dir:
             if not recon["ok"]:
                 for issue in recon["issues"]:
                     print(f"  ⚠️ LEDGER: {issue}", file=sys.stderr)
+            # ── Phase 3: auto-generate daily report at session end ────────────
+            try:
+                from .reporter import generate_daily_report, bootstrap_reports_dir
+                import subprocess as _sp
+                _sha = "unknown"
+                try:
+                    _sha = _sp.run(
+                        ["git", "rev-parse", "--short", "HEAD"],
+                        capture_output=True, text=True, timeout=3,
+                        cwd=Path(__file__).resolve().parent.parent,
+                    ).stdout.strip() or "unknown"
+                except Exception:
+                    pass
+                from .papertrader import STRATEGY_VERSION as _SV
+                bootstrap_reports_dir()
+                _session_date = now.date()
+                _paper_summary = paper.summary(now, eng.active, eng.recent)
+                _mood_summary = None
+                if eng.mood:
+                    _mood_summary = {
+                        "score": eng.mood.score, "label": eng.mood.label,
+                        "nifty_pct": eng.mood.nifty_pct,
+                        "banknifty_pct": eng.mood.banknifty_pct,
+                    }
+                json_path, md_path = generate_daily_report(
+                    _session_date,
+                    _paper_summary,
+                    market_summary=_mood_summary,
+                    strategy_version=_SV,
+                    git_sha=_sha,
+                )
+                print(
+                    f"  📄 Daily report saved → {json_path.relative_to(Path(__file__).resolve().parent.parent)}",
+                    flush=True,
+                )
+            except Exception as _e:
+                print(f"  ! Daily report generation failed: {_e}", file=sys.stderr)
+            # ─────────────────────────────────────────────────────────────────
             print(paper.render_heartbeat(now, eng.active, eng.recent), flush=True)
             print(f"{now:%H:%M:%S} live engine: reached {end:%H:%M}, stopping new signals.", flush=True)
             return 0

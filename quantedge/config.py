@@ -128,7 +128,11 @@ class Config:
 
     # ── Phase 2: single-source-of-truth risk configuration ───────────────────
     # These explicit Rs limits take precedence over the pct-based settings above.
-    paper_max_loss_per_trade_rs: float = 1_000.0   # maximum planned loss per paper trade (Rs)
+    paper_max_loss_per_trade_rs: float = 1_000.0   # maximum planned GROSS loss per paper trade (Rs)
+    paper_max_net_risk_per_trade_rs: float = 0.0   # maximum planned NET risk (gross + estimated costs).
+                                                    # 0 = disabled (backward compat — gross-only gate).
+                                                    # Set to 1_060.0 to enforce a true net-₹1,000 limit
+                                                    # accounting for ~₹60 round-trip transaction costs.
     paper_max_daily_loss_rs: float     = 5_000.0   # maximum daily net loss (Rs); overrides pct when > 0
     index_position_budget_rs: float    = 20_000.0  # premium capital per index trade (Rs)
     paper_max_positions: int           = 3         # maximum concurrent open paper positions
