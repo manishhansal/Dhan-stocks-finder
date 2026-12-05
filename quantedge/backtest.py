@@ -125,11 +125,60 @@ def _extract_one(args) -> list[dict]:
     return out
 
 
+def _config_fingerprint(cfg: Config) -> str:
+    """Compute a short fingerprint of the Config parameters that affect feature extraction.
+
+    Phase 1 fix (DEFECT-3): The feature cache was keyed only by date range + universe size.
+    Changing any indicator parameter silently reused stale cached features.
+    Now the cache key incorporates a 8-char hash of all signal-engine Config fields.
+
+    Only fields used in analyze() / gate_fails() are included — plan-level fields
+    (risk_scale, t1_r, t2_r) are excluded because _extract_one() already resets them to 1.0/2.0.
+    """
+    import hashlib
+    signal_fields = (
+        # indicator lengths
+        cfg.interval_min, cfg.lookback_days, cfg.atr_len, cfg.rsi_len,
+        cfg.roc_long, cfg.roc_short, cfg.er_len, cfg.or_bars,
+        # ZLEMA
+        cfg.zlema_len, cfg.zlema_slope_bars,
+        # liquidity sweeps
+        cfg.liq_len, cfg.sweep_min_atr,
+        # regime detection
+        cfg.er_len_regime, cfg.atr_regime_len, cfg.compress_thr, cfg.expand_thr,
+        cfg.trend_slope_thr, cfg.er_regime_thr,
+        # UT Bot
+        cfg.ut_multiplier,
+        # engine alignment
+        cfg.min_aligned,
+        # gate flags
+        cfg.use_regime_filter, cfg.use_ut_bot, cfg.use_min_engines,
+        # hard gates
+        cfg.min_roc_atr, cfg.min_rvol_cum, cfg.min_er,
+        cfg.max_vwap_dist_atr, cfg.min_oi_score, cfg.min_composite,
+        # early session
+        cfg.early_bars, cfg.early_extra_composite, cfg.early_min_rvol,
+        # index thresholds
+        cfg.index_min_composite, cfg.index_min_er, cfg.index_min_roc_atr,
+        cfg.index_min_aligned, cfg.index_min_oi_score,
+        # first_signal_bars
+        cfg.first_signal_bars, cfg.max_stale_bars,
+        # liquidity gate
+        cfg.min_turnover_12bars, cfg.min_oi,
+    )
+    raw = "|".join(str(v) for v in signal_fields)
+    return hashlib.md5(raw.encode()).hexdigest()[:8]
+
+
 def extract(data: dict, cfg: Config, workers: int | None = None) -> pd.DataFrame:
     frames, uni = data["frames"], data["universe"]
     sess = sessions(frames)
     days = sess[3:]                                          # need previous sessions for RVOL / OI baselines
-    key = f"feat_{sess[0]:%Y%m%d}_{sess[-1]:%Y%m%d}_{len(uni)}.pkl"
+    # Phase 1 fix (DEFECT-3): include Config fingerprint in cache key so parameter
+    # changes always invalidate the cache. Old cache files without the fingerprint
+    # will be ignored (they use a different filename pattern).
+    cfg_fp = _config_fingerprint(cfg)
+    key = f"feat_{sess[0]:%Y%m%d}_{sess[-1]:%Y%m%d}_{len(uni)}_{cfg_fp}.pkl"
     path = CACHE / key
     if path.exists():
         return pd.read_pickle(path)
@@ -578,16 +627,22 @@ def walk_forward_validate(
 
     # Build ForwardValidationStats for the OOS window
     def _fvs(name: str, trades_df: "pd.DataFrame", oos_start: "date") -> ForwardValidationStats:
-        import pandas as _pd
+        # Phase 1 fix (DEFECT-4): run_variant() returns columns 'r' and 'cost_r',
+        # not 'net_r' and 'gross_r'. Previously this raised KeyError for non-empty OOS.
         oos = trades_df[trades_df["day"] >= oos_start] if not trades_df.empty else trades_df
         fvs = ForwardValidationStats(name=name)
         if oos.empty:
             return fvs
+        # Compute net R from raw columns (r = gross R, cost_r = option cost in R units)
+        net_r_col = oos["r"] - oos["cost_r"] * cost_multiplier
         fvs.trades   = len(oos)
-        fvs.wins     = int((oos["net_r"] > 0).sum())
-        fvs.gross_pnl = float(oos["gross_r"].sum() * cfg.risk_per_trade) if "gross_r" in oos else 0.0
-        fvs.net_pnl  = float(oos["net_r"].sum()   * cfg.risk_per_trade)
+        fvs.wins     = int((net_r_col > 0).sum())
+        fvs.gross_pnl = float(oos["r"].sum() * cfg.risk_per_trade)
+        fvs.net_pnl  = float(net_r_col.sum() * cfg.risk_per_trade)
         fvs.sessions = oos["day"].nunique()
+        # Count risk breaches: trades where gross R < -1.5 (more than 1.5R adverse, beyond plan)
+        if "risk_pct" in oos.columns:
+            fvs.risk_breaches = int((oos["r"] < -1.5).sum())
         return fvs
 
     champ_fvs  = _fvs(champion_variant.name,   champion_trades,   split_day)

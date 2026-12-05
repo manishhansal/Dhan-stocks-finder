@@ -240,3 +240,19 @@ class Config:
     stop_atr_buffer: float = 0.25
     min_risk_atr: float = 0.8
     max_risk_atr: float = 2.5
+
+    # ── Phase 1: paper-trading stop-cooldown durations (DEFECT-8 fix) ────────────
+    # Previously these were hard-coded as interval_min multiples inside papertrader.py.
+    # Moving them here makes them configurable and auditable.
+    paper_cooldown_stop_min: int = 25       # cooldown after STOP_HIT (minutes): momentum reversed
+    paper_cooldown_trail_min: int = 15      # cooldown after TRAIL_STOP (minutes): trend exhausted
+    paper_cooldown_target_min: int = 15     # cooldown after TARGET_HIT / TRAIL_WEAK_EXIT (minutes)
+
+    # ── Phase 1: stock-signal enforcement (DEFECT-7 resolution) ─────────────────
+    # Config.paper_max_trades_per_signal and paper_allow_same_signal_reentry were
+    # defined but never referenced. They are now documented as DEFERRED — the dedup
+    # mechanism is handled by ConsumedSignalRegistry (which enforces one-trade-per-signal-id
+    # already). These fields are kept for backward compatibility with any tests that
+    # construct Config() with these kwargs.
+    # paper_max_trades_per_signal and paper_allow_same_signal_reentry remain in Config
+    # as documented placeholders — their semantics are enforced by ConsumedSignalRegistry.

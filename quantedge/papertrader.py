@@ -520,10 +520,15 @@ class PaperTrader:
         trader.total_pnl_rs  = float(state.get("total_pnl_rs",       0.0))
         trader.total_costs_rs = 0.0  # will be summed from journal below; reset to avoid double-counting
 
-        # If loaded from a prior session, record those totals as session-start offsets
+        # If loaded from a prior session, record those totals as session-start offsets.
+        # _session_start_total_costs_rs is intentionally left at 0.0 here because
+        # total_costs_rs is reset to 0.0 above and then reconstructed from today's
+        # journal entries only. So _session_start_total_costs_rs = 0.0 is correct:
+        # today_costs = total_costs_rs(today_only) - 0.0 = today_only. ✓
+        # Previous analysis flag "DEFECT-10" was a false alarm — no code change needed here.
         if saved_session_date and saved_session_date != _today:
             trader._session_start_total_pnl_rs   = trader.total_pnl_rs
-            trader._session_start_total_costs_rs = 0.0  # will be corrected below
+            trader._session_start_total_costs_rs = 0.0  # costs also reset to 0 above, so offset = 0
             trader.log(
                 f"  SESSION DATE MISMATCH: loaded state from {saved_session_date},"
                 f" today is {_today}. Session P&L tracking starts at Rs {trader.total_pnl_rs:,.0f}."
@@ -997,20 +1002,23 @@ class PaperTrader:
 
             # ── cooldown: prevent re-entering the same signal too soon after any exit ──
             if status == PaperOutcome.STOP_HIT:
-                # 25 min after stop-out: momentum fully reversed
+                # Phase 1 fix (DEFECT-8): cooldown duration now comes from Config.
+                # Previously hard-coded as interval_min * 5 = 25 min (non-configurable).
                 self._stop_cooldown_until[pos.key] = (
-                    now + pd.Timedelta(minutes=self.cfg.interval_min * 5)
+                    now + pd.Timedelta(minutes=self.cfg.paper_cooldown_stop_min)
                 )
             elif status == PaperOutcome.TRAIL_STOP:
-                # 15 min after trail-stop: trend exhausted
+                # Phase 1 fix (DEFECT-8): cooldown duration now comes from Config.
+                # Previously hard-coded as interval_min * 3 = 15 min (non-configurable).
                 self._stop_cooldown_until[pos.key] = (
-                    now + pd.Timedelta(minutes=self.cfg.interval_min * 3)
+                    now + pd.Timedelta(minutes=self.cfg.paper_cooldown_trail_min)
                 )
             elif status in (PaperOutcome.TARGET_HIT, PaperOutcome.TRAIL_WEAK_EXIT):
+                # Phase 1 fix (DEFECT-8): cooldown duration now comes from Config.
                 # 15 min after profitable exit: prevents the SAME contract being
                 # re-entered 2-4× in a minute (GODREJCP x3, KAYNES x4 today)
                 self._stop_cooldown_until[pos.key] = (
-                    now + pd.Timedelta(minutes=15)
+                    now + pd.Timedelta(minutes=self.cfg.paper_cooldown_target_min)
                 )
             # MARKET_CLOSE: session over, no re-entry needed
 
@@ -1372,21 +1380,58 @@ class PaperTrader:
         slippage_rs_pu = entry_ask * self.cfg.paper_entry_slippage_pct / 100.0
         entry_fill = round(entry_ask + slippage_rs_pu, 2)
 
-        # 2. Quote freshness
+        # 2. Quote freshness — PHASE 1 FIX (DEFECT-1):
+        # A stale option quote must NEVER be used as an executable fill price.
+        # Previously LIVE_BOOK_STALE was logged but entry was NOT blocked.
+        # Now: quote_age_s > paper_max_quote_age_s → hard rejection with STALE_QUOTE reason.
+        # Additionally, opt["entry"] (the ask price from attach_options()) may also be stale
+        # if the signal was confirmed long before _open() runs. We log that age separately.
         sid         = str(opt.get("security_id", ""))
         quote_age_s = self._get_quote_age_s(sid, now) if sid else float("inf")
         spread_pct  = opt.get("spread_pct", 0) or 0
 
+        # Compute option plan ask age (time since attach_options() set opt["entry"]).
+        # opt.get("plan_time") is an ISO timestamp set when attach_options() builds the plan.
+        # If not present (older code paths), we cannot determine ask age.
+        opt_ask_age_s = float("inf")
+        plan_time_str = opt.get("plan_time")
+        if plan_time_str:
+            try:
+                plan_ts = pd.Timestamp(plan_time_str, tz=IST)
+                opt_ask_age_s = (now - plan_ts).total_seconds()
+            except (ValueError, TypeError):
+                pass
+
         if quote_age_s < float("inf") and quote_age_s <= self.cfg.paper_max_quote_age_s:
             eq = ExecutionQuality.LIVE_BOOK_VALID
         elif quote_age_s == float("inf"):
+            # No LTP timestamp for this option — use ask from option plan as LTP_ONLY
             eq = ExecutionQuality.LTP_ONLY
         else:
-            eq = ExecutionQuality.LIVE_BOOK_STALE
+            # Quote is known to be stale — REJECT the entry (Phase 1 fix)
             self.log(
-                f"  PAPER ENTRY (stale quote {quote_age_s:.0f}s"
-                f" > {self.cfg.paper_max_quote_age_s:.0f}s)"
-                f"  {sig.side} {sig.stock.symbol}  LTP_ONLY"
+                f"  PAPER SKIP [STALE_QUOTE: {quote_age_s:.0f}s"
+                f" > {self.cfg.paper_max_quote_age_s:.0f}s]"
+                f"  {sig.side} {sig.stock.symbol}"
+                f"  — refusing entry with stale option LTP"
+            )
+            self._signal_registry.add_audit(
+                signal_id, sig.stock.symbol, sig.side,
+                "REJECTED", EntryRejectionReason.STALE_QUOTE, now=now)
+            return
+
+        # Warn (but allow) when the option plan ask itself is stale.
+        # This handles the case where opt["entry"] was set at attach_options() time
+        # and many minutes have passed. The entry fill = opt["entry"] may be stale
+        # even when the LTP timestamp is fresh (they are from different sources).
+        # TODO Phase 2: refresh opt["entry"] from live option_ltp before entry.
+        if opt_ask_age_s < float("inf") and opt_ask_age_s > self.cfg.paper_max_quote_age_s:
+            self.log(
+                f"  PAPER WARN [STALE_OPT_PLAN_ASK: {opt_ask_age_s:.0f}s]"
+                f"  {sig.side} {sig.stock.symbol}"
+                f"  — opt['entry']={entry_ask:.2f} from {opt_ask_age_s:.0f}s ago;"
+                f"  current option_ltp={sig.option_ltp if sig.option_ltp else 'unknown'}"
+                f"  (entry will use plan ask — may differ from current market)"
             )
 
         # 3. Index position sizing (Rs 20,000 premium budget)
@@ -1640,6 +1685,25 @@ class PaperTrader:
                     f" — no LTP available at session end, using entry_px {pos.entry_px:.2f}"
                     f" (P&L = 0, flagged for review)"
                 )
+                # Phase 1 fix (DEFECT-11): write risk event to audit trail.
+                # Previously this condition was flagged via execution_quality but NOT
+                # recorded in risk-events.jsonl, leaving the audit trail incomplete.
+                try:
+                    from .reporter import write_risk_event
+                    from .papertrader import STRATEGY_VERSION as _sv
+                    write_risk_event(
+                        event_type="POSITION_OPEN_NO_LTP",
+                        description=(
+                            f"No executable option LTP at session end for"
+                            f" {pos.symbol} {pos.contract_name} (trade_id={pos.trade_id})"
+                            f" — using entry_px {pos.entry_px:.2f}, P&L forced to 0"
+                        ),
+                        symbol=pos.symbol,
+                        trade_id=pos.trade_id or "",
+                        strategy_version=STRATEGY_VERSION,
+                    )
+                except Exception:
+                    pass  # reporter failure must not block session-end close
             # For trailing positions at session end: exit at max(ltp, trail_stop)
             if pos.is_trailing:
                 ltp = max(ltp, pos.trail_stop_px)

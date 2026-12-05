@@ -937,7 +937,10 @@ def run_live(client: DhanClient, universe: list[FnoStock], cfg: Config, out_dir:
 
     # ── paper trader ──────────────────────────────────────────────────────────────
     from .papertrader import PaperTrader
-    paper = PaperTrader.load(cfg, out_dir)
+    # Phase 1 fix (DEFECT-2): pass cfg.paper_max_positions so the Config value is honoured.
+    # Previously PaperTrader.load() used the hardcoded MAX_POSITIONS=3 default, making
+    # Config.paper_max_positions silently ineffective.
+    paper = PaperTrader.load(cfg, out_dir, max_positions=cfg.paper_max_positions)
     # Reconcile at startup: detect any discrepancy between journal CSV and restored state
     startup_recon = paper.reconcile(now)
     if not startup_recon["ok"]:
