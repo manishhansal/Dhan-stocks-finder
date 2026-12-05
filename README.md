@@ -7,9 +7,10 @@ A fully autonomous intraday system that scans all 221 NSE F&O instruments (218 s
 - Signals appear within 10 seconds of a qualifying move (not 5-7 minutes late)
 - Each signal comes with the exact option to buy: contract, entry limit, stop loss, take profit Rs 1,500, trailing stop, lot size, and cost
 - Paper trader auto-enters qualifying signals, tracks live option premiums, and trails profits — with restart recovery and daily loss cap
+- **Phase 2 risk controls:** one paper trade per signal lifecycle (never duplicates); Rs 1,000 maximum planned risk per trade; Rs 5,000 hard daily net loss limit; Rs 20,000 automatic lot sizing for index options
 - Local dashboard at `http://127.0.0.1:8080` refreshes every 5 seconds showing all of this
 - Fully read-only: no orders are ever placed
-- 292 offline unit tests cover all major components
+- 353 offline unit tests cover all major components
 
 **Honest disclaimer**: over 38 sessions of backtesting, stock option signals averaged −0.04R after costs. Only index signals showed positive returns (small sample). Do not trade with real money until the paper trader journals prove consistent profitability. See section 12.
 
@@ -63,18 +64,19 @@ A fully autonomous intraday system that scans all 221 NSE F&O instruments (218 s
                  └──┬──────────────────────────────────────────┬──────┘
                     │                                          │
          ┌──────────▼──────────┐                   ┌──────────▼──────────┐
-         │  SIGNAL ENGINE      │                   │  PAPER TRADER       │
+         │  SIGNAL ENGINE      │                   │  PAPER TRADER v2.1  │
          │  7 engines scored   │                   │  (papertrader.py)   │
-         │  regime-adaptive    │                   │  auto-enters signals│
-         │  3 layers of gates  │                   │  Rs 1,500 TP + trail│
-         │  15m trend filter   │                   │  restart recovery   │
-         │  mood adjustment    │                   │  daily loss cap 6%  │
-         └──────────┬──────────┘                   └──────────┬──────────┘
+         │  regime-adaptive    │                   │  signal dedup       │
+         │  3 layers of gates  │                   │  1 trade/lifecycle  │
+         │  15m trend filter   │                   │  Rs 1,000 risk/trade│
+         │  mood adjustment    │                   │  Rs 5,000 daily cap │
+         └──────────┬──────────┘                   │  Rs 20,000 idx alloc│
+                    │                               └──────────┬──────────┘
                     │                                          │
          ┌──────────▼──────────────────────────────────────────▼──────────┐
          │                      out/  folder                               │
          │  live_state.json  signals_*.json  paper_trades.json            │
-         │  journal.csv      paper_journal.csv                            │
+         │  paper_journal.csv  consumed_signals.json                      │
          └─────────────────────────────┬───────────────────────────────────┘
                                        │
                  ┌─────────────────────▼─────────────────────┐
@@ -109,7 +111,7 @@ dhan-stocks-finder/
 │   ├── signals.py              7 scoring engines, regime detection, gates (is_index support)
 │   ├── live.py                 live engine: WS-first polling, 15m context, feed health
 │   ├── ws_feed.py              Dhan WebSocket v2 binary feed with auto-reconnect
-│   ├── papertrader.py          paper trading: auto-entry, trailing stop, restart recovery
+│   ├── papertrader.py          paper trading: signal dedup, risk budget, index sizing, trailing stop, restart
 │   ├── mood.py                 market mood (index + breadth + OI bias + VIX)
 │   ├── universe.py             F&O stock list + NIFTY/BANKNIFTY/SENSEX universe
 │   ├── frames.py               5m + 15m candle fetch (SENSEX: index price + NIFTY proxy)
@@ -123,7 +125,7 @@ dhan-stocks-finder/
 │   ├── dashboard.html          the dashboard page
 │   └── states.py               enums (OIState, PaperPhase, PaperOutcome, LivePositionStatus,
 │                               FeedState, PollMode, UTBotState, AuthRetryState, CooldownState,
-│                               ExecutionQuality…)
+│                               EntryRejectionReason, ExecutionQuality…)
 │
 ├── tests/
 │   ├── test_quantedge.py       signal scoring, gates, mood, options, dashboard (46 tests)
@@ -137,6 +139,9 @@ dhan-stocks-finder/
 │   ├── test_ledger_integrity.py  trade IDs, restart recovery, reconciliation, capital accounting (23 tests)
 │   ├── test_phase_c_to_h.py    execution quality, slippage, quote age, risk breach, champion/challenger (55 tests)
 │   ├── test_schema_and_versions.py  schema migration, version tracking, dashboard build_state, startup reconcile (24 tests)
+│   ├── test_signal_dedup.py    Phase 2: ConsumedSignalRegistry, 1-trade-per-signal, restart safety (23 tests)
+│   ├── test_risk_controls.py   Phase 2: Rs 1,000 planned risk, Rs 5,000 daily limit, unrealised P&L (22 tests)
+│   ├── test_index_sizing.py    Phase 2: Rs 20,000 budget, lot formula, risk constraint, capital limit (16 tests)
 │   │
 │   │   ── diagnostic / calibration scripts (not part of the test suite) ──
 │   ├── analyse_live_vs_simulation.py
@@ -154,8 +159,9 @@ dhan-stocks-finder/
 ├── out/                        created at run time
 │   ├── live_state.json         written every poll (dashboard reads this)
 │   ├── signals_*.json          per-scan snapshots (1 per changed pick + 1/min)
-│   ├── paper_trades.json       paper trader state (open positions, P&L summary)
-│   ├── paper_journal.csv       closed paper trades (entry, exit, P&L, trail info)
+│   ├── paper_trades.json       paper trader state (open positions, P&L summary, signal dedup stats)
+│   ├── paper_journal.csv       closed paper trades (entry, exit, P&L, signal_id, risk audit)
+│   ├── consumed_signals.json   persistent consumed-signal registry (Phase 2 dedup)
 │   └── journal.csv             outcome journal (5m option candle replay of signals)
 │
 ├── logs/
@@ -203,7 +209,7 @@ DHAN_ACCESS_TOKEN=eyJ0eXAi...
 
 ### 3.5 Verify
 ```bash
-python3 -m unittest discover -s tests          # 292 tests, no network needed
+python3 -m unittest discover -s tests          # 353 tests, no network needed
 python3 -m quantedge --probe RELIANCE          # live API check
 ```
 
@@ -288,13 +294,17 @@ Snap buffer builds (3 min)
         ↓
 Passes all 3-layer gates + 15m trend filter on 2+ polls
         ↓
+signal_id (UUID) assigned on first confirmation — stable for the whole lifecycle
+        ↓
 Option chain called → option plan computed
         ↓
 Shown as ACTIVE (>>> BUY ... lot ... ENTRY ... SL ... T1 ... T2 ...)
+  Paper trader: checks signal_id against consumed registry → at most ONE trade opened
         ↓
 Activity stops for 3 consecutive polls (15 s)
         ↓
 Moves to RECENT (live premium still tracked for 90 min)
+  Signal_id preserved on revival (FADED → ACTIVE); consumed status unchanged
         ↓
 Status: ACTIVE → T1 HIT → T2 HIT / BREAKEVEN / STOPPED / FADED
 ```
@@ -446,109 +456,196 @@ Before this fix, the stop was computed as `entry − LOSS_LIMIT / lot` = Rs 500 
 
 ## 11. Paper trader
 
-The paper trader runs alongside the live engine in the same poll cycle, automatically entering qualifying signals and tracking their option premium via priority LTP fetch.
+The paper trader runs alongside the live engine in the same poll cycle. It enforces strict risk discipline: one trade per signal lifecycle, Rs 1,000 maximum planned risk per trade, Rs 5,000 hard daily net loss limit, and automatic lot sizing for index options.
 
-### How it works
+**Strategy version: v2.1** — stamped on every trade.
 
-**Trade identity:** Every position is assigned a UUID `trade_id` at open. The `strategy_version` (`v2.0`) and `git_sha` of the codebase are also stamped on each trade and written to the journal, making it possible to trace any trade back to the exact logic that produced it.
+### Phase 2 risk controls (single source of truth)
 
-**Entry:** Every poll, the paper trader checks all signals in `eng.active`:
-- Must pass: rank ≥ 55, RVOL ≥ 1.2, spread ≤ 3%, OI ≥ 10 lots, entry ≥ Rs 3/unit, stop ≥ 5% of premium, actual 1-lot loss ≤ Rs 1,000, not a buyer trap
-- Quote must not be stale: `quote_age_s_at_entry` must be < `paper_max_quote_age_s = 30 s`
-- Sorts by quality: SHORT_COVERING_BLAST gets +20 rank boost
-- Opens up to 3 concurrent positions
-- New entries are halted if the daily realised loss exceeds `paper_max_daily_loss_pct = 6%` of starting capital (~Rs 4,500 on Rs 75,000 capital)
-- Aggregate risk cap: sum of all open `max_risk_rs` must not exceed `paper_max_aggregate_risk_rs` (0 = disabled)
+| Setting | Value | Description |
+|---|---|---|
+| Starting capital | Rs 75,000 | Virtual book starting value |
+| Max planned loss per trade | **Rs 1,000** | Hard risk budget per paper trade |
+| Max daily net loss | **Rs 5,000** | Triggers trading halt + protective liquidation |
+| Index premium budget | **Rs 20,000** | Premium capital allocated per index trade |
+| Max concurrent positions | 3 | Subject to capital and risk constraints |
+| Trades per signal lifecycle | **1** | One confirmed signal → at most one paper trade ever |
+| Re-entry after exit | **Never** | Consumed signal IDs are permanently blocked |
 
-**Pending queue:** When a qualifying signal has no option yet (option chain call pending), it is added to a pending queue. The moment the option arrives, it enters immediately — this was the main fix for missing opening signals. Pending entries time out after `paper_pending_timeout_s = 90 s`.
+### Signal deduplication — one trade per signal lifecycle
 
-**Priority LTP fetch:** Before every quote poll, all open paper position option security IDs are injected into the quote request. Their LTPs update every 5 seconds even after the signal fades from the live engine's active list.
+Every confirmed signal receives a stable `signal_id` (UUID) assigned the first time it enters `self.active`. This ID is:
+- Preserved when a faded signal revives (FADED → ACTIVE), so revivals cannot retrade
+- Different for genuinely new signal lifecycles (old signal expired from recent, new qualifications, new ID)
+- Stored on every `PaperPosition` and written to `paper_journal.csv`
 
-**Realistic execution model:** At entry, the paper trader records `entry_ask_recorded` (ask from the option plan) and applies configurable adverse slippage above the ask to produce `entry_fill` (the actual simulated fill). At exit, `exit_fill` applies bid-side slippage below LTP. Both fills are written to the journal. Each trade is tagged with an `ExecutionQuality` state: `LIVE_BOOK_VALID`, `LIVE_BOOK_STALE`, `BID_MISSING`, `ASK_MISSING`, `CROSSED_BOOK`, `INSUFFICIENT_DEPTH`, `REST_FALLBACK`, `LTP_ONLY`, or `NO_EXECUTABLE_QUOTE`. Slippage defaults to 0% to preserve test baselines; activate in production via `paper_entry_slippage_pct` / `paper_exit_slippage_pct`.
+Before opening any trade, `_open()` checks the **ConsumedSignalRegistry**:
 
-**Capital accounting:** `total_equity_rs` = capital + deployed (true mark-to-market equity). `available_capital` = capital after open-position costs. The settings block in `paper_trades.json` shows `stop_model = SIGNAL_DELTA_ADJUSTED` to clarify that the stop price is not controlled by `LOSS_LIMIT_RS` but by the option plan's delta-adjusted stop.
+1. If the signal_id is already in the registry → **SIGNAL_ALREADY_TRADED** → skip (no position, no capital change)
+2. If not consumed → proceed with capital/risk/stop checks
+3. On successful trade open → `mark_consumed()` writes the record to `out/consumed_signals.json` immediately
 
-**Risk tracking:** `max_risk_rs` = (entry_fill − stop_px) × lot_size — the actual configured risk per trade. If the actual loss exceeds `LOSS_LIMIT_RS`, `risk_breach_rs` records the breach amount.
+The registry is:
+- **Persistent**: loaded at startup from `out/consumed_signals.json`; survives process restarts
+- **Session-aware**: only today's records are active; yesterday's are preserved but ignored
+- **Idempotent**: calling `mark_consumed()` twice for the same ID is safe
+- **Auditable**: every entry attempt (opened or rejected) is logged with an explicit `EntryRejectionReason`
 
-**Ledger reconciliation:** After each session, `reconcile()` cross-checks the in-memory trade list against `paper_journal.csv`. A tolerance of 0.5 Rs is applied for float rounding. The `reconciliation_status` (ok / mismatch details) is written to `paper_trades.json` for the dashboard health panel.
+**Consequence:** replaying the same signal 100 times across 100 polls creates exactly one paper trade.
 
-**Restart recovery:** On startup, `PaperTrader.load()` reads `out/paper_trades.json` and restores open positions and today's closed trades from `paper_journal.csv`. This means a process crash or token refresh does not lose active trades or skew the day's trade-count and win-rate stats.
+### Risk-budget stop calculation
 
-**Take profit and trailing stop (Rs 1,500 TP):**
+The stop price is derived from **both** the signal's delta-adjusted stop and the Rs 1,000 risk cap:
+
+```
+pct_floor_stop   = entry × (1 − opt_max_loss_pct / 100)   # 35% of premium floor
+risk_cap_stop    = max(entry − 1000 / total_qty, pct_floor_stop)
+final_stop       = max(signal_stop, risk_cap_stop)          # tighter wins
+planned_risk_rs  = (entry − final_stop) × total_qty         # must be ≤ Rs 1,000
+```
+
+If `final_stop` results in a stop distance below `MIN_STOP_PCT = 5%` of the premium, or inside the bid-ask spread, the trade is **skipped** — the system never widens the stop beyond Rs 1,000 to force a trade.
+
+Risk audit fields stored on every position and journal row: `planned_risk_rs`, `risk_budget_rs`, `signal_stop_px`, `risk_cap_stop_px`.
+
+### Index position sizing — Rs 20,000 premium budget
+
+For index signals (NIFTY, BANKNIFTY, SENSEX), the paper trader allocates up to Rs 20,000 of premium capital:
+
+```
+premium_per_lot  = entry_ask × contract_lot_size
+n_lots           = floor(20,000 / premium_per_lot)      # integer lots
+total_qty        = n_lots × contract_lot_size
+```
+
+Both constraints must pass independently:
+
+```
+budget_lots  = floor(20,000 / premium_per_lot)          # premium budget
+capital_lots = floor(available_capital / (entry × lot)) # affordability
+risk OK?     = (entry − final_stop) × total_qty ≤ 1,000 # Rs 1,000 limit
+final_lots   = min(budget_lots, capital_lots)            # risk checked last
+```
+
+If `n_lots = 0` (option too expensive for even 1 lot within Rs 20,000): skip.
+
+Stock signals always use **1 lot** (lot_size = contract_lot_size); the index budget does not apply.
+
+**Example — NIFTY at Rs 100/unit, lot = 75:**
+- premium_per_lot = Rs 7,500 → `n_lots = floor(20,000 / 7,500) = 2`
+- total_qty = 150, deployed = Rs 15,000
+- risk_cap_stop = 100 − 1000/150 = 93.33 → stop distance 6.67% ✓
+- planned_risk = Rs 1,000 ✓
+
+**Example — expensive contract at Rs 300/unit, lot = 75:**
+- premium_per_lot = Rs 22,500 > Rs 20,000 → `n_lots = 0` → trade skipped ✓
+
+### Daily net loss limit — Rs 5,000
+
+The daily limit uses net P&L (realised + unrealised), not gross:
+
+```
+daily_net_pnl = (total_pnl_rs − total_costs_rs)        # net realised
+              + sum((ltp − entry) × qty − est_costs)    # net unrealised
+```
+
+When `daily_net_pnl ≤ −5,000`:
+1. All pending signals are cleared immediately
+2. All new entries are blocked for the rest of the session
+3. **Protective liquidation** (`_enforce_daily_loss_limit`) closes all open positions at current bid prices with slippage applied
+4. The breached state is persisted through process restarts
+
+The limit resets only at the start of a new trading session. Actual realised losses from gaps may exceed Rs 5,000 — this is reported transparently, not capped.
+
+### Entry gates (all must pass in order)
+
+| Gate | Rejection reason |
+|---|---|
+| signal_id not consumed | `SIGNAL_ALREADY_TRADED` |
+| Daily net loss ≤ −Rs 5,000 | `DAILY_LOSS_LIMIT` |
+| Open positions < 3 | `MAX_POSITIONS_REACHED` |
+| Available capital ≥ trade cost | `INSUFFICIENT_CAPITAL` |
+| entry_px ≥ Rs 3/unit | `INVALID_OPTION` |
+| stop distance ≥ 5% of premium | `STOP_TOO_TIGHT` |
+| stop distance > bid-ask spread | `STOP_TOO_TIGHT` |
+| planned_risk_rs ≤ Rs 1,000 | `RISK_BUDGET_EXCEEDED` |
+| aggregate risk cap (if set) | `AGGREGATE_RISK_CAP` |
+| Rank ≥ 55, RVOL ≥ 1.2 | pre-filter in `_rank_signals` |
+| Not a buyer trap | pre-filter in `_rank_signals` |
+| Quote age < 30 s | `STALE_QUOTE` (logs warning, proceeds as LTP_ONLY) |
+| Index: n_lots ≥ 1 | `ZERO_LOTS_AFFORDABLE` |
+
+### Take profit and trailing stop (Rs 1,500 target)
 
 ```
 Entry → Phase: ACTIVE
    │
-   ├── LTP ≤ stop_px     → STOP_HIT (exit at stop_px or at LTP if gapped below)
+   ├── LTP ≤ final_stop           → STOP_HIT (exit at stop_px or at LTP if gapped below)
    │
-   └── LTP ≥ profit_target_px (+Rs 1,500 for 1 lot)
+   └── LTP ≥ profit_target_px (+Rs 1,500)
            │
            ├── Signal still active → Phase: TRAILING
            │       trail_stop = profit_target_px       (Rs 1,500 locked)
            │       next_target = trail_stop + Rs 300/lot
            │
            │   On each Rs 300 ratchet:
-           │       trail_stop = old next_target         (locked profit grows)
+           │       trail_stop = old next_target
            │       next_target += Rs 300/lot
            │
-           │   Exit when: LTP ≤ trail_stop (trail-stop hit) OR
-           │              signal weakens (exit at locked level) OR
-           │              15:15 (session end)
+           │   Exit when: LTP ≤ trail_stop OR signal weakens OR 15:15
            │
            └── Signal already weak → TARGET_HIT (exit at profit_target_px, +Rs 1,500)
 ```
 
-**Stop cooldowns:**
+Stop cooldowns (time-based, separate from signal-lifecycle dedup):
 - After STOP_HIT: 25-minute cooldown before re-entry on the same symbol/side
 - After TRAIL_STOP: 15-minute cooldown (momentum reversed)
-
-**Signal viability gates (why signals get skipped):**
-
-| Gate | Purpose |
-|---|---|
-| `entry_px ≥ Rs 3/unit` | No penny options — they can gap past the stop in one tick |
-| `stop ≥ 5% of entry` | Signal's delta-adjusted stop must be meaningful, not inside noise |
-| `1-lot actual loss ≤ Rs 1,000` | Lot must fit in the paper budget |
-| `stop > bid-ask spread` | Stop must clear the spread |
-| Not a buyer trap | Option must not be below its own session VWAP |
-| Daily loss cap | No new entries after daily realised loss > 6% of starting capital |
-| Quote age | Option quote must not be older than `paper_max_quote_age_s = 30 s` |
-| Aggregate risk | Sum of open `max_risk_rs` must not exceed `paper_max_aggregate_risk_rs` (0 = disabled) |
 
 ### Paper trader log output examples
 
 ```
-📋 PAPER OPEN  SHORT ASTRAL  29 Dec 2026 1260 PE
-   entry 41.15  SL 35.82 (−Rs 2,265 actual · stop 13.0% of prem)
-   TGT 44.68 (+Rs 1,500) → trail Rs 300/step after TGT
-   lot 425  cost Rs 17,489  rank 98.5  ✓✓ SC BLAST  |  capital Rs 57,511
+PAPER OPEN  LONG NIFTY  25 Apr 2026 22200 CE
+   entry 100.00  SL 93.33 (-Rs 1,000 / budget Rs 1,000  stop 6.7%)
+   TGT 110.00  [2 lots x 75 = 150 units  budget Rs 20,000  deployed Rs 15,000]
+   lot 150  cost Rs 15,000  rank 85.1  ABOVE VWAP  [LTP_ONLY]
+   |  capital Rs 460,000  sig=a3f2c1b0
 
-📋 TRAIL STARTED  SHORT ASTRAL
-   stop locked at Rs 1,500 profit  (trail_stop_px: 44.68)
-   next target 45.39  (+Rs 300 more)
+PAPER SKIP [SIGNAL_ALREADY_TRADED]  LONG NIFTY  id=a3f2c1b0
 
-📋 TRAIL RATCHET ↑  SHORT ASTRAL  step 1
-   locked Rs 1,800  stop 45.39  next target 46.10
+PAPER SKIP [ZERO_LOTS_AFFORDABLE: cost/lot Rs 22,500 > budget Rs 20,000]  LONG BANKNIFTY
 
-📋 PAPER MARKET_CLOSE ⏰  SHORT ASTRAL
-   entry 41.15 → 46.80  P&L Rs +2,406  [trailed 2× locked Rs 1,800]
+PAPER SKIP [STOP_TOO_TIGHT: 2.1% < 5%]  LONG ASTRAL
+
+DAILY LOSS LIMIT BREACHED  net Rs -5,100 (limit -Rs 5,000)
+   -- PROTECTIVE LIQUIDATION of 2 open position(s)
+PROTECTIVE LIQUIDATION  LONG NIFTY  entry 100.00 -> 95.50  P&L Rs -675  net Rs -680
+
+PAPER OPEN  SHORT ASTRAL  29 Dec 2026 1260 PE
+   entry 41.15  SL 35.82 (-Rs 1,000 / budget Rs 1,000  stop 13.0%)
+   TGT 44.68  lot 425  cost Rs 17,489  rank 98.5  SC BLAST  [LTP_ONLY]
+
+SIGNAL REGISTRY: loaded 3 consumed signal(s) for 2026-04-01
 ```
 
 ### Journals
 
 `out/paper_trades.json` — live state, written every poll:
 - Capital, deployed, realised, unrealised, net P&L
-- `total_equity_rs` (capital + deployed), `available_capital` (after open costs)
-- Gross realised, transaction costs, net realised shown separately
-- Performance row: profit factor, avg win Rs, avg loss Rs, max drawdown Rs
-- Open positions with LTP, phase, unrealised P&L, `quote_age_s`, `execution_quality`, `daily_limit_active` flag
-- Closed positions with `entry_ask_recorded`, `entry_fill`, `exit_fill`, `max_risk_rs`, `risk_breach_rs`, `execution_quality`
+- `total_equity_rs`, `available_capital`, gross realised, transaction costs, net realised
+- **Signal dedup stats**: `consumed_today`, `duplicates_prevented`, `audit_events`
+- **Daily net P&L**: `daily_net_pnl_rs` (realised + unrealised)
+- Open positions with LTP, phase, unrealised P&L, `quote_age_s`, `execution_quality`
+- Closed positions with `entry_ask_recorded`, `entry_fill`, `exit_fill`, `max_risk_rs`, `risk_breach_rs`, `planned_risk_rs`, `signal_id`
 - `reconciliation_status` (ok / mismatch details)
-- Settings footer: `stop_model`, `strategy_version`, `git_sha`
+- Settings footer: `max_loss_per_trade_rs`, `max_daily_loss_rs`, `index_position_budget_rs`, `strategy_version`, `git_sha`
 
-`out/paper_journal.csv` — permanent record:
-- One row per closed trade:
-`date, entry_time, exit_time, side, symbol, contract, trade_id, strategy_version, entry_ask_recorded, entry_fill, exit_fill, entry_px, exit_px, lot_size, cost_rs, profit_target_px, stop_px, pnl_rs, status, trail_activated, trail_count, locked_pnl_rs, rank, quality, rvol, spread_pct, max_risk_rs, execution_quality, risk_breach_rs, running_pnl_rs, running_capital`
+`out/paper_journal.csv` — permanent record (one row per closed trade):
+`date, entry_time, exit_time, side, symbol, contract, trade_id, strategy_version, signal_id, entry_ask_recorded, entry_fill, exit_fill, entry_px, exit_px, lot_size, cost_rs, profit_target_px, stop_px, pnl_rs, status, trail_activated, trail_count, locked_pnl_rs, rank, quality, rvol, spread_pct, max_risk_rs, execution_quality, risk_breach_rs, planned_risk_rs, risk_budget_rs, signal_stop_px, risk_cap_stop_px, n_lots, is_index_trade, running_pnl_rs, running_capital`
+
+`out/consumed_signals.json` — persistent signal deduplication registry:
+One record per consumed signal per session date: `signal_id, session_date, symbol, side, trade_id, consumed_at, strategy_version`. Older session dates are preserved as archive.
+| Quote age | Option quote must not be older than `paper_max_quote_age_s = 30 s` |
+| Aggregate risk | Sum of open `max_risk_rs` must not exceed `paper_max_aggregate_risk_rs` (0 = disabled) |
 
 ---
 
@@ -686,15 +783,19 @@ tail -f logs/quantedge.log logs/quantedge.err.log     # both together
 | `09:01 Ready: 221 F&O stocks, Dhan token and candle+OI feed OK.` | Prep succeeded |
 | `09:15:01 live engine ready: context for 221 stocks. Polling every 5s.` | Live engine started |
 | `📋 Paper trader ready: capital Rs 75,000...` | Paper trader initialised |
+| `SIGNAL REGISTRY: loaded N consumed signal(s) for YYYY-MM-DD` | Consumed signals restored on restart |
 | `[WS] connected. Subscribed 221 instruments.` | WebSocket feed live |
 | `[WS] stale (12 s) → REST fallback` | Feed health event, REST takes over |
 | `[09:20:08] LIVE MOOD BEARISH (-31) NIFTY -0.38%` | Pick list changed, details follow |
 | `>>> BUY ASTRAL 1260 PE lot 425 ENTRY 41.15 SL 35.82 T1 44.68 T2 48.21` | Live signal shown |
 | `📋 PAPER OPEN SHORT ASTRAL entry 41.15...` | Paper trade entered |
+| `PAPER SKIP [SIGNAL_ALREADY_TRADED]  LONG NIFTY  id=a3f2c1b0` | Signal already consumed this session |
+| `PAPER SKIP [ZERO_LOTS_AFFORDABLE: cost/lot Rs 22,500 > budget Rs 20,000]` | Index too expensive for even 1 lot |
+| `DAILY LOSS LIMIT BREACHED  net Rs -5,100 — PROTECTIVE LIQUIDATION` | Daily limit hit, all positions closed |
 | `📋 TRAIL STARTED / TRAIL RATCHET ↑` | Trailing stop engaged / ratcheted up |
 | `📋 PAPER STOP_HIT 🛑 / TARGET_HIT 🎯 / TRAIL_STOP 🔒` | Trade exited |
 | `📋 PAPER RECOVERY: restored 1 open position(s) from paper_trades.json` | Restart recovery |
-| `⚠ Daily loss limit active — no new entries` | Daily loss cap (6%) reached |
+| `⚠ Daily loss limit active — no new entries` | Rs 5,000 daily net loss cap reached |
 | `[10:30:00] live ok | polls 180 | shown 2 | mood BEARISH -32` | Minute heartbeat |
 | `Dhan token invalid or expired. Update in .env (retrying every minute).` | Paste fresh token |
 | `No usable data for 3 consecutive scans...` | Exchange holiday or data outage |
@@ -710,11 +811,29 @@ Written every poll (~5 s). Dashboard reads this. Contains: asof, mood, LONG/SHOR
 Written when the shown picks change OR once per minute as a heartbeat. Used by the outcome journal and backtester.
 
 ### `out/paper_trades.json`
-Written every poll. Contains: capital summary (`total_equity_rs`, `available_capital`, gross realised, costs, net realised), performance metrics, open positions (with live LTP, phase, `quote_age_s`, `execution_quality`), closed positions (with `entry_ask_recorded`, `entry_fill`, `exit_fill`, `max_risk_rs`, `risk_breach_rs`), `reconciliation_status`, `daily_limit_active`, settings (`stop_model`, `strategy_version`, `git_sha`).
+Written every poll. Contains: capital summary (`total_equity_rs`, `available_capital`, gross realised, costs, net realised), performance metrics, open positions (with live LTP, phase, `quote_age_s`, `execution_quality`, `planned_risk_rs`), closed positions (with `entry_ask_recorded`, `entry_fill`, `exit_fill`, `max_risk_rs`, `risk_breach_rs`, `signal_id`), **signal dedup stats** (`consumed_today`, `duplicates_prevented`), `daily_net_pnl_rs`, `daily_limit_active`, `reconciliation_status`, settings (`max_loss_per_trade_rs`, `max_daily_loss_rs`, `index_position_budget_rs`, `strategy_version`, `git_sha`).
 
 ### `out/paper_journal.csv`
 Permanent record of every closed paper trade:
-`date, entry_time, exit_time, side, symbol, contract, trade_id, strategy_version, entry_ask_recorded, entry_fill, exit_fill, entry_px, exit_px, lot_size, cost_rs, profit_target_px, stop_px, pnl_rs, status, trail_activated, trail_count, locked_pnl_rs, rank, quality, rvol, spread_pct, max_risk_rs, execution_quality, risk_breach_rs, running_pnl_rs, running_capital`
+`date, entry_time, exit_time, side, symbol, contract, trade_id, strategy_version, signal_id, entry_ask_recorded, entry_fill, exit_fill, entry_px, exit_px, lot_size, cost_rs, profit_target_px, stop_px, pnl_rs, status, trail_activated, trail_count, locked_pnl_rs, rank, quality, rvol, spread_pct, max_risk_rs, execution_quality, risk_breach_rs, planned_risk_rs, risk_budget_rs, signal_stop_px, risk_cap_stop_px, n_lots, is_index_trade, running_pnl_rs, running_capital`
+
+### `out/consumed_signals.json`
+Persistent signal deduplication registry written by `ConsumedSignalRegistry`. One record per consumed signal per session date. Loaded at startup so a process restart cannot reopen a signal that was already traded. Older dates are archived (not loaded). Format:
+```json
+{
+  "consumed": [
+    {
+      "signal_id": "a3f2c1b0-...",
+      "session_date": "2026-04-01",
+      "symbol": "NIFTY",
+      "side": "LONG",
+      "trade_id": "20260401_NIFTY_L_100012_ab3c4d5e",
+      "consumed_at": "2026-04-01T10:00:12+05:30",
+      "strategy_version": "v2.1"
+    }
+  ]
+}
+```
 
 ### `out/journal.csv`
 Outcome of signals replayed against 5-minute option candles:
@@ -838,22 +957,27 @@ All settings are in `quantedge/config.py`. Change one at a time and judge by the
 | `mood_counter_rs` | 1.0 | Counter-mood signal needs RS vs NIFTY ≥ 1% |
 
 ### Paper trader
-| Constant | Value | Effect |
+| Constant / Setting | Value | Description |
 |---|---|---|
 | `PROFIT_TARGET_RS` | Rs 1,500 | Take-profit per trade |
-| `LOSS_LIMIT_RS` | Rs 1,000 | Max per-lot loss budget (calibrated on real data: PF 2.05) |
+| `LOSS_LIMIT_RS` | Rs 1,000 | Per-trade stop loss budget (backward-compat constant) |
 | `TRAIL_STEP_RS` | Rs 300 | Trailing ratchet step after TP hit |
 | `MAX_POSITIONS` | 3 | Max concurrent paper positions |
-| `MIN_RANK` | 55 | Minimum signal rank |
-| `MIN_RVOL` | 1.2 | Minimum RVOL |
-| `MIN_ENTRY_PX` | Rs 3 | No penny options (gap risk) |
-| `MIN_STOP_PCT` | 5% | Signal's stop must be ≥ 5% of option entry |
-| `MAX_SPREAD_PCT` | 3% | Max bid-ask spread |
-| `paper_max_daily_loss_pct` | 6.0% | Halt new entries after daily realised loss > this % of starting capital |
+| `MIN_RANK` | 55 | Minimum signal rank for entry |
+| `MIN_RVOL` | 1.2 | Minimum RVOL for entry |
+| `MIN_ENTRY_PX` | Rs 3 | No penny options |
+| `MIN_STOP_PCT` | 5% | Stop must be ≥ 5% of option entry |
+| **`paper_max_loss_per_trade_rs`** | **Rs 1,000** | **Maximum planned loss per trade (Phase 2 risk budget)** |
+| **`paper_max_daily_loss_rs`** | **Rs 5,000** | **Hard daily net loss limit — overrides pct when > 0 (Phase 2)** |
+| **`index_position_budget_rs`** | **Rs 20,000** | **Premium capital per index trade (Phase 2)** |
+| **`paper_max_positions`** | **3** | **Maximum concurrent positions (Phase 2 explicit config)** |
+| **`paper_max_trades_per_signal`** | **1** | **One paper trade per confirmed signal lifecycle (Phase 2)** |
+| **`paper_allow_same_signal_reentry`** | **False** | **Block re-entry for consumed signal IDs (Phase 2)** |
+| `paper_max_daily_loss_pct` | 6.0% | Legacy pct-based limit — only used if `paper_max_daily_loss_rs = 0` |
 | `paper_pending_timeout_s` | 90.0 | Max wait for option data before abandoning a pending entry |
-| `paper_entry_slippage_pct` | 0.0% | Adverse slippage at entry above ask (0 = no slippage; activate in production) |
+| `paper_entry_slippage_pct` | 0.0% | Adverse slippage at entry above ask (0 = no slippage) |
 | `paper_exit_slippage_pct` | 0.0% | Adverse slippage at exit below LTP/bid (0 = no slippage) |
-| `paper_max_quote_age_s` | 30.0 | Reject entries when option quote is older than this (seconds) |
+| `paper_max_quote_age_s` | 30.0 | Reject entries when option quote is older than this |
 | `paper_max_aggregate_risk_rs` | 0.0 | Cap total open `max_risk_rs` across all positions (0 = disabled) |
 
 ---
@@ -861,22 +985,25 @@ All settings are in `quantedge/config.py`. Change one at a time and judge by the
 ## 19. Tests
 
 ```bash
-python3 -m unittest discover -s tests       # 292 tests, ~2 s, no network
+python3 -m unittest discover -s tests       # 353 tests, ~3 s, no network
 ```
 
 | Test file | Coverage |
 |---|---|
-| `test_quantedge.py` | Signal scoring (7 engines), gates (regime/UT Bot/alignment), OI states, early session, timestamp variants, option chain parsing, option plan (stops, targets, sizing), outcome simulator, market mood (smoothing, strong-mood blocking), schedule logic, dashboard HTTP |
-| `test_live.py` | Live engine gates (velocity, burst, extreme, stall, 5m context), opening rules, short mirroring, strong-mood blocking, two-poll confirmation, top-3 cap, notifications, dropping after fade, live premium tracking (T1 HIT, BREAKEVEN), untradable options, re-qualifying signal (original plan kept), index signals (separate block, SENSEX proxy), wall OI guard |
-| `test_indices.py` | Index entries (IDs, segments, lots, NIFTY before SENSEX), SENSEX proxy merge, composite SENSEX quote, all-segment polling, index chain expiries, premium tracking on BSE |
-| `test_rules_v3.py` | v3 rule changes: wider stops, signal stop as stop_px, sizing, one-trade-per-window deduplication, net R after costs, option quality (buyer trap, OI direction, wall OI rising, PCR classification), scan non-stacking |
-| `test_paper_trading.py` | Transaction costs, entry at executable ask price, capital allocation, stop-loss execution (gap-down model), trailing ratchet never moves down, restart recovery (load/save), duplicate entry prevention, daily loss limit, performance metrics (PF/drawdown/avg win-loss), feed health tracking, pending timeout, market-close exits |
-| `test_blockers.py` | WebSocket segment mapping, packet parsing (Ticker/Quote/Full), disconnect/truncated/text frame handling, snapshot format vs REST, multi-instrument independence; backtest data quality check, sparse-data filter, `explain_negative_expectancy()` output format; live poll WS vs REST integration |
-| `test_index_gates.py` | Config hierarchy (index < stock thresholds), `gate_fails()` `is_index` flag, COMPRESSION blocked for weak indices / allowed for strong, stock unchanged, `analyze()` passes `is_index` automatically, signal count on trending vs flat day |
+| `test_quantedge.py` | Signal scoring (7 engines), gates, OI states, early session, option plan, outcome simulator, market mood, schedule logic, dashboard HTTP |
+| `test_live.py` | Live engine gates, two-poll confirmation, top-3 cap, notifications, dropping after fade, premium tracking, re-qualifying signal, index signals, wall OI guard |
+| `test_indices.py` | Index entries (IDs, segments, lots, NIFTY before SENSEX), SENSEX proxy, all-segment polling, index chain expiries |
+| `test_rules_v3.py` | v3 rule changes: wider stops, signal stop as stop_px, sizing, one-trade-per-window deduplication, net R after costs, option quality, scan non-stacking |
+| `test_paper_trading.py` | Transaction costs, entry at executable ask price, capital allocation, stop-loss execution (gap-down model), trailing ratchet, restart recovery, daily loss limit, performance metrics, feed health, pending timeout, market-close exits |
+| `test_blockers.py` | WebSocket segment mapping, packet parsing, disconnect/truncated/text frame handling, snapshot vs REST, backtest data quality, `explain_negative_expectancy()` |
+| `test_index_gates.py` | Config hierarchy (index vs stock thresholds), `gate_fails()` `is_index` flag, COMPRESSION blocked/allowed, stock unchanged |
 | `test_ws_live.py` | WS snapshot → live poll integration, feed state transitions, REST fallback, stale detection |
-| `test_ledger_integrity.py` | Trade IDs, restart recovery (closed trades restored from CSV), reconciliation (memory vs journal), capital accounting (`total_equity_rs`, `available_capital`), `stop_model` label |
-| `test_phase_c_to_h.py` | Realistic execution: `entry_ask_recorded` vs `entry_fill`, slippage, `exit_fill`; `ExecutionQuality` states; `quote_age_s` stale-quote blocking; `risk_breach_rs`; aggregate risk cap; champion/challenger `ab_test()` verdict |
-| `test_schema_and_versions.py` | Schema migration (old JSON format loaded without error), `strategy_version` and `git_sha` stamped on trades, `build_state()` forwarding all coverage fields, `paper_trades.json` read exactly once, open-position audit fields (`entry_ask_recorded`, `entry_fill`) |
+| `test_ledger_integrity.py` | Trade IDs, restart recovery, reconciliation (memory vs journal), capital accounting |
+| `test_phase_c_to_h.py` | Realistic execution: `entry_ask_recorded` vs `entry_fill`, slippage, `exit_fill`, `ExecutionQuality`, quote-age stale blocking, `risk_breach_rs`, aggregate risk cap, champion/challenger `ab_test()` |
+| `test_schema_and_versions.py` | Schema migration, `strategy_version` and `git_sha` stamped on trades, `build_state()` coverage fields, `paper_trades.json` read exactly once |
+| **`test_signal_dedup.py`** | **Phase 2: ConsumedSignalRegistry unit tests (persist/reload, idempotency, session date isolation, corrupted JSON), 1-trade-per-signal (100 polls → 1 trade), blocked after stop-loss/target/restart, legacy empty signal_id bypasses, signal_id on position and journal** |
+| **`test_risk_controls.py`** | **Phase 2: planned_risk_rs ≤ Rs 1,000 always, risk-cap stop formula, stop-too-tight skipped, risk breach on gap, actual P&L never capped; daily limit at exactly -5000/-5001/4999, unrealised included, restart preserves limit, protective liquidation** |
+| **`test_index_sizing.py`** | **Phase 2: Example A (ask=100, lot=75 → n=2, qty=150), Example B (ask=300 → n=0 → skip), budget never exceeded, integer lot count, BANKNIFTY lot=15, stock always 1 lot, is_index_trade flag, capital/risk/zero-lot constraints, concurrent index positions** |
 
 The `tests/` folder also contains **diagnostic scripts** (`analyse_today_paper.py`, `diagnose_index_signals.py`, `sweep_stop_loss.py`, etc.) that run against real `out/` data for calibration. They are not part of the test suite.
 
@@ -890,8 +1017,11 @@ The `tests/` folder also contains **diagnostic scripts** (`analyse_today_paper.p
 | `not a trading weekday or session is over` | Normal after hours. Use `--asof` to replay or `--force` to override |
 | Dashboard badge red (stale) | Scanner not running — `./scripts/autostart.sh status` and check err log |
 | No index signals firing | Indices are more selective (2.5 ATR distance gate). They fire on sharp directional moves, not in ranging/mid-session conditions |
-| Paper trader not trading anything | Check `logs/quantedge.log` for `📋 PAPER` messages. Signals may be failing `MIN_ENTRY_PX=3`, `MIN_STOP_PCT=5%`, or `LOSS_LIMIT_RS=1000` gates. Also check for `⚠ Daily loss limit active`. |
-| Paper position losing more than Rs 1,000 | Gap-down slippage: option gapped below the stop level before the 5-second poll caught it. This is real slippage, correctly modelled |
+| Paper trader not trading anything | Check `logs/quantedge.log` for `PAPER` messages. Signals may be failing `SIGNAL_ALREADY_TRADED` (already traded this lifecycle), `ZERO_LOTS_AFFORDABLE` (index too expensive), `STOP_TOO_TIGHT`, `RISK_BUDGET_EXCEEDED`, or `DAILY_LOSS_LIMIT`. |
+| Paper position losing more than Rs 1,000 | Gap-down slippage: option gapped below the stop level before the 5-second poll caught it. Rs 1,000 is the *planned* risk at entry, not a cap on actual loss. `risk_breach_rs` in the journal records the overage. |
+| "SIGNAL_ALREADY_TRADED" in logs | Correct behaviour: the same signal lifecycle cannot generate more than one paper trade. Check `out/consumed_signals.json` to see the registry. |
+| "ZERO_LOTS_AFFORDABLE" for index signal | The index option is too expensive per lot for the Rs 20,000 budget (e.g. BANKNIFTY at Rs 300/unit × lot 75 = Rs 22,500 > Rs 20,000). Wait for a cheaper strike, or temporarily increase `index_position_budget_rs`. |
+| "DAILY LOSS LIMIT BREACHED" in logs | Rs 5,000 net daily loss hit; protective liquidation fires and all entries are blocked for the session. The limit resets the next trading day. |
 | Dashboard engine pill amber | WebSocket feed has stale instruments. Check `[WS]` lines in `quantedge.err.log`. REST fallback is active. |
 | `[WS] stale → REST fallback` repeated | Possible network or Dhan WS endpoint issue. Set `ws_enabled = False` in config to stay on REST-only. |
 | Reconciliation alert on dashboard | In-memory trade count differs from `paper_journal.csv`. Usually harmless after a mid-session restart. Check `out/paper_trades.json` → `reconciliation_status` for details. |
