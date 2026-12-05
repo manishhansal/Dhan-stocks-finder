@@ -9,7 +9,7 @@ A fully autonomous intraday system that scans all 221 NSE F&O instruments (218 s
 - Paper trader auto-enters qualifying signals, tracks live option premiums, and trails profits — with restart recovery and daily loss cap
 - Local dashboard at `http://127.0.0.1:8080` refreshes every 5 seconds showing all of this
 - Fully read-only: no orders are ever placed
-- 190 offline unit tests cover all major components
+- 292 offline unit tests cover all major components
 
 **Honest disclaimer**: over 38 sessions of backtesting, stock option signals averaged −0.04R after costs. Only index signals showed positive returns (small sample). Do not trade with real money until the paper trader journals prove consistent profitability. See section 12.
 
@@ -122,7 +122,8 @@ dhan-stocks-finder/
 │   ├── dashboard.py            local HTTP server for the dashboard
 │   ├── dashboard.html          the dashboard page
 │   └── states.py               enums (OIState, PaperPhase, PaperOutcome, LivePositionStatus,
-│                               FeedState, PollMode, UTBotState, AuthRetryState, CooldownState…)
+│                               FeedState, PollMode, UTBotState, AuthRetryState, CooldownState,
+│                               ExecutionQuality…)
 │
 ├── tests/
 │   ├── test_quantedge.py       signal scoring, gates, mood, options, dashboard (46 tests)
@@ -133,6 +134,9 @@ dhan-stocks-finder/
 │   ├── test_blockers.py        WebSocket feed, backtest quality, negative-expectancy (42 tests)
 │   ├── test_index_gates.py     index-specific thresholds, COMPRESSION handling (19 tests)
 │   ├── test_ws_live.py         WS snapshot → live poll integration (127 tests)
+│   ├── test_ledger_integrity.py  trade IDs, restart recovery, reconciliation, capital accounting (23 tests)
+│   ├── test_phase_c_to_h.py    execution quality, slippage, quote age, risk breach, champion/challenger (55 tests)
+│   ├── test_schema_and_versions.py  schema migration, version tracking, dashboard build_state, startup reconcile (24 tests)
 │   │
 │   │   ── diagnostic / calibration scripts (not part of the test suite) ──
 │   ├── analyse_live_vs_simulation.py
@@ -199,7 +203,7 @@ DHAN_ACCESS_TOKEN=eyJ0eXAi...
 
 ### 3.5 Verify
 ```bash
-python3 -m unittest discover -s tests          # 190 tests, no network needed
+python3 -m unittest discover -s tests          # 292 tests, no network needed
 python3 -m quantedge --probe RELIANCE          # live API check
 ```
 
@@ -446,17 +450,29 @@ The paper trader runs alongside the live engine in the same poll cycle, automati
 
 ### How it works
 
+**Trade identity:** Every position is assigned a UUID `trade_id` at open. The `strategy_version` (`v2.0`) and `git_sha` of the codebase are also stamped on each trade and written to the journal, making it possible to trace any trade back to the exact logic that produced it.
+
 **Entry:** Every poll, the paper trader checks all signals in `eng.active`:
 - Must pass: rank ≥ 55, RVOL ≥ 1.2, spread ≤ 3%, OI ≥ 10 lots, entry ≥ Rs 3/unit, stop ≥ 5% of premium, actual 1-lot loss ≤ Rs 1,000, not a buyer trap
+- Quote must not be stale: `quote_age_s_at_entry` must be < `paper_max_quote_age_s = 30 s`
 - Sorts by quality: SHORT_COVERING_BLAST gets +20 rank boost
 - Opens up to 3 concurrent positions
 - New entries are halted if the daily realised loss exceeds `paper_max_daily_loss_pct = 6%` of starting capital (~Rs 4,500 on Rs 75,000 capital)
+- Aggregate risk cap: sum of all open `max_risk_rs` must not exceed `paper_max_aggregate_risk_rs` (0 = disabled)
 
 **Pending queue:** When a qualifying signal has no option yet (option chain call pending), it is added to a pending queue. The moment the option arrives, it enters immediately — this was the main fix for missing opening signals. Pending entries time out after `paper_pending_timeout_s = 90 s`.
 
 **Priority LTP fetch:** Before every quote poll, all open paper position option security IDs are injected into the quote request. Their LTPs update every 5 seconds even after the signal fades from the live engine's active list.
 
-**Restart recovery:** On startup, `PaperTrader.load()` reads `out/paper_trades.json` and restores any open positions from a previous session. This means a process crash or token refresh does not lose active trades.
+**Realistic execution model:** At entry, the paper trader records `entry_ask_recorded` (ask from the option plan) and applies configurable adverse slippage above the ask to produce `entry_fill` (the actual simulated fill). At exit, `exit_fill` applies bid-side slippage below LTP. Both fills are written to the journal. Each trade is tagged with an `ExecutionQuality` state: `LIVE_BOOK_VALID`, `LIVE_BOOK_STALE`, `BID_MISSING`, `ASK_MISSING`, `CROSSED_BOOK`, `INSUFFICIENT_DEPTH`, `REST_FALLBACK`, `LTP_ONLY`, or `NO_EXECUTABLE_QUOTE`. Slippage defaults to 0% to preserve test baselines; activate in production via `paper_entry_slippage_pct` / `paper_exit_slippage_pct`.
+
+**Capital accounting:** `total_equity_rs` = capital + deployed (true mark-to-market equity). `available_capital` = capital after open-position costs. The settings block in `paper_trades.json` shows `stop_model = SIGNAL_DELTA_ADJUSTED` to clarify that the stop price is not controlled by `LOSS_LIMIT_RS` but by the option plan's delta-adjusted stop.
+
+**Risk tracking:** `max_risk_rs` = (entry_fill − stop_px) × lot_size — the actual configured risk per trade. If the actual loss exceeds `LOSS_LIMIT_RS`, `risk_breach_rs` records the breach amount.
+
+**Ledger reconciliation:** After each session, `reconcile()` cross-checks the in-memory trade list against `paper_journal.csv`. A tolerance of 0.5 Rs is applied for float rounding. The `reconciliation_status` (ok / mismatch details) is written to `paper_trades.json` for the dashboard health panel.
+
+**Restart recovery:** On startup, `PaperTrader.load()` reads `out/paper_trades.json` and restores open positions and today's closed trades from `paper_journal.csv`. This means a process crash or token refresh does not lose active trades or skew the day's trade-count and win-rate stats.
 
 **Take profit and trailing stop (Rs 1,500 TP):**
 
@@ -496,6 +512,8 @@ Entry → Phase: ACTIVE
 | `stop > bid-ask spread` | Stop must clear the spread |
 | Not a buyer trap | Option must not be below its own session VWAP |
 | Daily loss cap | No new entries after daily realised loss > 6% of starting capital |
+| Quote age | Option quote must not be older than `paper_max_quote_age_s = 30 s` |
+| Aggregate risk | Sum of open `max_risk_rs` must not exceed `paper_max_aggregate_risk_rs` (0 = disabled) |
 
 ### Paper trader log output examples
 
@@ -520,13 +538,17 @@ Entry → Phase: ACTIVE
 
 `out/paper_trades.json` — live state, written every poll:
 - Capital, deployed, realised, unrealised, net P&L
+- `total_equity_rs` (capital + deployed), `available_capital` (after open costs)
 - Gross realised, transaction costs, net realised shown separately
 - Performance row: profit factor, avg win Rs, avg loss Rs, max drawdown Rs
-- Open positions with LTP, phase, unrealised P&L, `daily_limit_active` flag
-- Closed positions with gross P&L, costs, and net P&L columns
+- Open positions with LTP, phase, unrealised P&L, `quote_age_s`, `execution_quality`, `daily_limit_active` flag
+- Closed positions with `entry_ask_recorded`, `entry_fill`, `exit_fill`, `max_risk_rs`, `risk_breach_rs`, `execution_quality`
+- `reconciliation_status` (ok / mismatch details)
+- Settings footer: `stop_model`, `strategy_version`, `git_sha`
 
 `out/paper_journal.csv` — permanent record:
-- One row per closed trade, including trail_count, locked_pnl_rs, running_capital
+- One row per closed trade:
+`date, entry_time, exit_time, side, symbol, contract, trade_id, strategy_version, entry_ask_recorded, entry_fill, exit_fill, entry_px, exit_px, lot_size, cost_rs, profit_target_px, stop_px, pnl_rs, status, trail_activated, trail_count, locked_pnl_rs, rank, quality, rvol, spread_pct, max_risk_rs, execution_quality, risk_breach_rs, running_pnl_rs, running_capital`
 
 ---
 
@@ -540,6 +562,8 @@ python3 -m quantedge.backtest --variants PROD,PROD-I,PROD-S
 python3 -m quantedge.backtest --explain-costs   # cost breakdown: spread, theta, time-of-day, OI state
 python3 -m quantedge.backtest --quality-check   # flag instruments with no data, NaN OI, or < 5 bars/day
 ```
+
+The `ab_test()` function runs a **champion/challenger comparison**: by default, champion = current production variant, challenger = same with risk_scale=1.5. It returns a verdict of `PROMOTE_CHALLENGER` or `KEEP_CHAMPION` based on out-of-sample net R, profit factor, and standard error.
 
 Walk-forward on 38 sessions (Oct–Dec 2026): first 60% in-sample, last 40% out-of-sample. Entries at next-bar open. Option costs modelled per trade (spread + charges + theta).
 
@@ -591,13 +615,21 @@ python3 -m quantedge.dashboard                # foreground
 - Exit rules
 
 **Paper Trader:**
-- Capital bar (starting / current / deployed / realised / unrealised / net)
+- Capital bar: **Total Equity** (capital + deployed), **Available Capital** (after open costs), Deployed, Realised, Unrealised, Net
 - Gross realised, transaction costs, and net realised P&L shown separately
 - Performance row: profit factor, avg win Rs, avg loss Rs, max drawdown Rs
 - **Daily loss limit warning** banner when `daily_limit_active = true`
-- Open positions with live LTP and unrealised P&L (phase shows `ACTIVE` or `🔒 TRAIL` with locked Rs amount)
-- Closed positions: gross P&L, costs column, net P&L columns
-- Settings footer: adds `max_daily_loss_pct` display
+- Open positions with live LTP, unrealised P&L, `quote_age_s`, and `execution_quality` (phase shows `ACTIVE` or `🔒 TRAIL` with locked Rs amount)
+- Closed positions: `entry_ask_recorded`, `entry_fill`, `exit_fill`, `max_risk_rs`, `risk_breach_rs`, `execution_quality` columns
+- **Reconciliation alert** banner when `reconciliation_status.ok == false`
+- Settings footer: `stop_model`, entry/exit slippage, `strategy_version`, `git_sha`, `max_daily_loss_pct`
+
+**System Health (🩺):** A dedicated health card shows:
+- Feed state: healthy/stale · feed mode (WebSocket/REST) · age in seconds
+- Universe coverage: `universe_size`, `last_poll_received`, `last_poll_usable`, `ctx_loaded`
+- Ledger: reconciliation status · trades in memory vs journal
+- Open position quote ages: flags positions with stale LTPs (> 30 s)
+- Risk breaches and daily loss limit status
 
 **Recent live signals:** Signals that stopped qualifying, with live premium tracking and final status (T1 HIT / T2 HIT / STOPPED / FADED / BREAKEVEN). Trail exits show amber (`TRAIL_STOP`) or green (`TRAIL_WEAK_EXIT`) styling.
 
@@ -672,17 +704,17 @@ tail -f logs/quantedge.log logs/quantedge.err.log     # both together
 ## 16. Output files
 
 ### `out/live_state.json`
-Written every poll (~5 s). Dashboard reads this. Contains: asof, mood, LONG/SHORT/INDEX signals, paper trader state, index_watch, recent signals, stats, `feed_mode`, `feed_age_s`.
+Written every poll (~5 s). Dashboard reads this. Contains: asof, mood, LONG/SHORT/INDEX signals, paper trader state, index_watch, recent signals, stats, `feed_mode`, `feed_age_s`, `universe_size`, `last_poll_received`, `last_poll_usable`, `ctx_loaded`.
 
 ### `out/signals_YYYYMMDD_HHMMSS.json`
 Written when the shown picks change OR once per minute as a heartbeat. Used by the outcome journal and backtester.
 
 ### `out/paper_trades.json`
-Written every poll. Contains: capital summary (gross realised, costs, net realised), performance metrics, open positions (with live LTP and phase), closed positions today, settings, `daily_limit_active` flag.
+Written every poll. Contains: capital summary (`total_equity_rs`, `available_capital`, gross realised, costs, net realised), performance metrics, open positions (with live LTP, phase, `quote_age_s`, `execution_quality`), closed positions (with `entry_ask_recorded`, `entry_fill`, `exit_fill`, `max_risk_rs`, `risk_breach_rs`), `reconciliation_status`, `daily_limit_active`, settings (`stop_model`, `strategy_version`, `git_sha`).
 
 ### `out/paper_journal.csv`
 Permanent record of every closed paper trade:
-`date, entry_time, exit_time, side, symbol, contract, entry_px, exit_px, lot_size, cost_rs, profit_target_px, stop_px, pnl_rs, status, trail_activated, trail_count, locked_pnl_rs, rank, quality, rvol, spread_pct, running_pnl_rs, running_capital`
+`date, entry_time, exit_time, side, symbol, contract, trade_id, strategy_version, entry_ask_recorded, entry_fill, exit_fill, entry_px, exit_px, lot_size, cost_rs, profit_target_px, stop_px, pnl_rs, status, trail_activated, trail_count, locked_pnl_rs, rank, quality, rvol, spread_pct, max_risk_rs, execution_quality, risk_breach_rs, running_pnl_rs, running_capital`
 
 ### `out/journal.csv`
 Outcome of signals replayed against 5-minute option candles:
@@ -819,13 +851,17 @@ All settings are in `quantedge/config.py`. Change one at a time and judge by the
 | `MAX_SPREAD_PCT` | 3% | Max bid-ask spread |
 | `paper_max_daily_loss_pct` | 6.0% | Halt new entries after daily realised loss > this % of starting capital |
 | `paper_pending_timeout_s` | 90.0 | Max wait for option data before abandoning a pending entry |
+| `paper_entry_slippage_pct` | 0.0% | Adverse slippage at entry above ask (0 = no slippage; activate in production) |
+| `paper_exit_slippage_pct` | 0.0% | Adverse slippage at exit below LTP/bid (0 = no slippage) |
+| `paper_max_quote_age_s` | 30.0 | Reject entries when option quote is older than this (seconds) |
+| `paper_max_aggregate_risk_rs` | 0.0 | Cap total open `max_risk_rs` across all positions (0 = disabled) |
 
 ---
 
 ## 19. Tests
 
 ```bash
-python3 -m unittest discover -s tests       # 190 tests, ~1.4 s, no network
+python3 -m unittest discover -s tests       # 292 tests, ~2 s, no network
 ```
 
 | Test file | Coverage |
@@ -838,6 +874,9 @@ python3 -m unittest discover -s tests       # 190 tests, ~1.4 s, no network
 | `test_blockers.py` | WebSocket segment mapping, packet parsing (Ticker/Quote/Full), disconnect/truncated/text frame handling, snapshot format vs REST, multi-instrument independence; backtest data quality check, sparse-data filter, `explain_negative_expectancy()` output format; live poll WS vs REST integration |
 | `test_index_gates.py` | Config hierarchy (index < stock thresholds), `gate_fails()` `is_index` flag, COMPRESSION blocked for weak indices / allowed for strong, stock unchanged, `analyze()` passes `is_index` automatically, signal count on trending vs flat day |
 | `test_ws_live.py` | WS snapshot → live poll integration, feed state transitions, REST fallback, stale detection |
+| `test_ledger_integrity.py` | Trade IDs, restart recovery (closed trades restored from CSV), reconciliation (memory vs journal), capital accounting (`total_equity_rs`, `available_capital`), `stop_model` label |
+| `test_phase_c_to_h.py` | Realistic execution: `entry_ask_recorded` vs `entry_fill`, slippage, `exit_fill`; `ExecutionQuality` states; `quote_age_s` stale-quote blocking; `risk_breach_rs`; aggregate risk cap; champion/challenger `ab_test()` verdict |
+| `test_schema_and_versions.py` | Schema migration (old JSON format loaded without error), `strategy_version` and `git_sha` stamped on trades, `build_state()` forwarding all coverage fields, `paper_trades.json` read exactly once, open-position audit fields (`entry_ask_recorded`, `entry_fill`) |
 
 The `tests/` folder also contains **diagnostic scripts** (`analyse_today_paper.py`, `diagnose_index_signals.py`, `sweep_stop_loss.py`, etc.) that run against real `out/` data for calibration. They are not part of the test suite.
 
@@ -855,6 +894,7 @@ The `tests/` folder also contains **diagnostic scripts** (`analyse_today_paper.p
 | Paper position losing more than Rs 1,000 | Gap-down slippage: option gapped below the stop level before the 5-second poll caught it. This is real slippage, correctly modelled |
 | Dashboard engine pill amber | WebSocket feed has stale instruments. Check `[WS]` lines in `quantedge.err.log`. REST fallback is active. |
 | `[WS] stale → REST fallback` repeated | Possible network or Dhan WS endpoint issue. Set `ws_enabled = False` in config to stay on REST-only. |
+| Reconciliation alert on dashboard | In-memory trade count differs from `paper_journal.csv`. Usually harmless after a mid-session restart. Check `out/paper_trades.json` → `reconciliation_status` for details. |
 | `Cannot bind 127.0.0.1:8080` | Old dashboard still running — `lsof -nP -iTCP:8080 \| awk 'NR>1{print $2}' \| xargs kill` |
 | `non-default argument follows default argument` | Old papertrader.py with wrong dataclass field ordering — upgrade to latest code |
 | `tz-naive and tz-aware subtraction` | Old pending queue code — upgrade to latest code |
