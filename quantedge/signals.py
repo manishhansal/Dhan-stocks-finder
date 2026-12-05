@@ -23,7 +23,10 @@ import numpy as np
 import pandas as pd
 
 from .config import Config
-from .states import OIState, RegimeState, SessionPhase, UTBotState
+from .states import (
+    DetailedRegimeState, OIState, OpportunityType, RegimeState,
+    SessionPhase, SignalSourceType, UTBotState,
+)
 from .universe import FnoStock
 
 
@@ -110,12 +113,25 @@ class Candidate:
     feats: dict[str, float] = field(default_factory=dict)
     held_since: str | None = None
 
+    # ── Phase 2: Signal Intelligence additions ───────────────────────────────
+    # Additive fields — all have backward-compatible defaults.
+    detailed_regime: DetailedRegimeState = DetailedRegimeState.SIDEWAYS
+    opportunity_long: OpportunityType = OpportunityType.UNCLASSIFIED
+    opportunity_short: OpportunityType = OpportunityType.UNCLASSIFIED
+    ce_directional_factor: float = 0.0   # CE-specific OI quality factor (-1..+1)
+    pe_directional_factor: float = 0.0   # PE-specific OI quality factor (-1..+1)
+    source: SignalSourceType = SignalSourceType.CLOSED_CANDLE
+
     @property
     def early(self) -> bool:
         return self.phase == SessionPhase.EARLY
 
     def passes(self, side: str) -> bool:
         return not (self.fails_long if side == "LONG" else self.fails_short)
+
+    def opportunity(self, side: str) -> OpportunityType:
+        """Return the opportunity type for the given side."""
+        return self.opportunity_long if side == "LONG" else self.opportunity_short
 
 
 def _oi_component(price_chg: float, z: float) -> float:
@@ -383,6 +399,57 @@ def analyze(stock: FnoStock, df: pd.DataFrame, cfg: Config, now: pd.Timestamp) -
         "aligned_count": float(aligned_count),
     }
 
+    # ── Phase 2: Detailed regime + opportunity + directional factors ──────────
+    # Computed AFTER feats so the functions can read the already-computed values.
+    # These are ADDITIVE fields; they never affect gate_fails() (backward compat).
+    det_regime = _detailed_regime(
+        composite=composite,
+        zlema_slope=zlema_slope_val,
+        er=er,
+        atr_ratio=curr_atr_ratio,
+        n_bars=n,
+        base_regime=regime,
+        bull_sweep=bull_sweep_now,
+        bear_sweep=bear_sweep_now,
+        cfg=cfg,
+    )
+    cand.detailed_regime = det_regime
+    cand.feats["detailed_regime"] = det_regime  # store in feats for dashboard/reporting
+
+    # VWAP crossing detection: did price cross VWAP from below/above in last 3 bars?
+    if n >= 3:
+        vd = (vwap.iloc[-3:] - t.close.iloc[-3:]).to_numpy() / atr   # positive = price below VWAP
+        # vwap_cross_up = went from below VWAP to above VWAP
+        vwap_cross_up   = bool(vd[0] > 0 and vd[-1] < 0)
+        vwap_cross_down = bool(vd[0] < 0 and vd[-1] > 0)
+    else:
+        vwap_cross_up = vwap_cross_down = False
+
+    for side in ("LONG", "SHORT"):
+        opp = _opportunity_type(
+            side=side,
+            composite=composite,
+            momentum=momentum,
+            oi_score=oi_score,
+            vwap_dist=vwap_dist,
+            structure=structure,
+            bull_sweep=bull_sweep_now,
+            bear_sweep=bear_sweep_now,
+            n_bars=n,
+            base_regime=regime,
+            detailed_regime=det_regime,
+            cfg=cfg,
+            vwap_cross_up=vwap_cross_up,
+            vwap_cross_down=vwap_cross_down,
+        )
+        if side == "LONG":
+            cand.opportunity_long = opp
+        else:
+            cand.opportunity_short = opp
+
+    cand.ce_directional_factor = _directional_factor("LONG", oi_state)
+    cand.pe_directional_factor = _directional_factor("SHORT", oi_state)
+
     for side, s in (("LONG", 1.0), ("SHORT", -1.0)):
         f = gate_fails(cand.feats, side, cfg, str(oi_state), is_index=stock.is_index)
         (cand.fails_long if s > 0 else cand.fails_short).extend(f)
@@ -499,3 +566,237 @@ def select_top(cands: list[Candidate], side: str, n: int) -> list[Candidate]:
     pool = [c for c in cands if c.passes(side)]
     pool.sort(key=lambda c: c.final_score, reverse=True)
     return pool[:n]
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Phase 2: Detailed regime classifier (10 states)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _detailed_regime(
+    composite: float,
+    zlema_slope: float,
+    er: float,
+    atr_ratio: float,
+    n_bars: int,
+    base_regime: RegimeState,
+    bull_sweep: bool,
+    bear_sweep: bool,
+    cfg: "Config",
+) -> DetailedRegimeState:
+    """Classify the market into one of 10 detailed regime states.
+
+    Uses features already computed by analyze() so there is zero extra computation.
+    Priority: session context → ATR extremes → directional trend → sideways.
+
+    Parameters
+    ----------
+    composite   : signed composite score (-100..100)
+    zlema_slope : ZLEMA slope in ATR units
+    er          : efficiency ratio (0..1)
+    atr_ratio   : current ATR / ATR rolling mean
+    n_bars      : number of completed bars today
+    base_regime : RegimeState already computed by analyze()
+    bull_sweep  : True when a bullish liquidity sweep fired this bar
+    bear_sweep  : True when a bearish liquidity sweep fired this bar
+    cfg         : Config object for threshold lookups
+    """
+    # 1. Opening range: before the opening range has had time to form
+    or_window = cfg.or_bars * 2   # e.g. 6 bars = first 30 minutes on 5m
+    if n_bars < or_window:
+        return DetailedRegimeState.OPENING_RANGE
+
+    # 2. Failed-breakout context: sweep opposite to composite direction
+    #    bull_sweep fires when price broke below a low then reclaimed it (bullish reversal)
+    #    If the composite is NEGATIVE and bull_sweep fires → failed bearish breakout
+    if bear_sweep and composite > 10:
+        return DetailedRegimeState.FAILED_BREAKOUT
+    if bull_sweep and composite < -10:
+        return DetailedRegimeState.FAILED_BREAKOUT
+
+    # 3. Extreme ATR: very high volatility — signals unreliable
+    high_vol_thr = cfg.expand_thr * 1.6   # e.g. 2.0 × mean ATR
+    if atr_ratio > high_vol_thr:
+        return DetailedRegimeState.HIGH_VOLATILITY
+
+    # 4. COMPRESSION (maps directly from RegimeState)
+    if base_regime == RegimeState.COMPRESSION:
+        return DetailedRegimeState.COMPRESSION
+
+    # 5. EXPANSION (maps directly from RegimeState)
+    if base_regime == RegimeState.EXPANSION:
+        return DetailedRegimeState.EXPANSION
+
+    # 6. Strong directional trends: high composite + high ER + aligned ZLEMA slope
+    strong_comp_thr = 60.0
+    strong_er_thr   = 0.40
+    if composite > strong_comp_thr and er > strong_er_thr and zlema_slope > 0:
+        return DetailedRegimeState.STRONG_BULLISH
+    if composite < -strong_comp_thr and er > strong_er_thr and zlema_slope < 0:
+        return DetailedRegimeState.STRONG_BEARISH
+
+    # 7. Weak directional: moderate composite, lower ER or less aligned slope
+    weak_comp_thr = 20.0
+    if composite > weak_comp_thr and er > 0.15:
+        return DetailedRegimeState.WEAK_BULLISH
+    if composite < -weak_comp_thr and er > 0.15:
+        return DetailedRegimeState.WEAK_BEARISH
+
+    # 8. Sideways: low |composite| and low ER
+    if abs(composite) <= weak_comp_thr and er < 0.25:
+        return DetailedRegimeState.SIDEWAYS
+
+    # 9. Fallback: moderate regime without strong classification
+    if composite > 0:
+        return DetailedRegimeState.WEAK_BULLISH
+    if composite < 0:
+        return DetailedRegimeState.WEAK_BEARISH
+    return DetailedRegimeState.SIDEWAYS
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Phase 2: Opportunity type detector
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _opportunity_type(
+    side: str,
+    composite: float,
+    momentum: float,
+    oi_score: float,
+    vwap_dist: float,
+    structure: float,
+    bull_sweep: bool,
+    bear_sweep: bool,
+    n_bars: int,
+    base_regime: RegimeState,
+    detailed_regime: DetailedRegimeState,
+    cfg: "Config",
+    *,
+    vwap_cross_up: bool = False,
+    vwap_cross_down: bool = False,
+) -> OpportunityType:
+    """Classify the opportunity type for a given signal direction.
+
+    Each opportunity type represents a distinct price-action setup with its own
+    entry characteristics.  Rules are applied in priority order; first match wins.
+
+    The detector uses features already available from analyze() feats with two
+    optional extras: vwap_cross_up / vwap_cross_down (whether VWAP was crossed
+    recently, computed from sign changes in the last few vwap_dist observations).
+
+    Parameters
+    ----------
+    side           : "LONG" or "SHORT"
+    composite      : signed composite score
+    momentum       : momentum engine score
+    oi_score       : OI engine score
+    vwap_dist      : signed VWAP distance in ATR units
+    structure      : structure engine score
+    bull_sweep     : bullish liquidity sweep fired this bar
+    bear_sweep     : bearish liquidity sweep fired this bar
+    n_bars         : completed bars today
+    base_regime    : 4-state regime
+    detailed_regime: 10-state detailed regime
+    cfg            : Config
+    vwap_cross_up  : price crossed VWAP from below in the last few bars
+    vwap_cross_down: price crossed VWAP from above in the last few bars
+    """
+    s = 1.0 if side == "LONG" else -1.0
+
+    # 1. Liquidity sweep reversal: highest-conviction reversal setup
+    if s > 0 and bull_sweep:
+        return OpportunityType.LIQUIDITY_SWEEP_REVERSAL
+    if s < 0 and bear_sweep:
+        return OpportunityType.LIQUIDITY_SWEEP_REVERSAL
+
+    # 2. Failed breakout reversal: opposite sweep contradicts composite direction
+    if s > 0 and bear_sweep and composite > 0:
+        return OpportunityType.FAILED_BREAKOUT_REVERSAL
+    if s < 0 and bull_sweep and composite < 0:
+        return OpportunityType.FAILED_BREAKOUT_REVERSAL
+
+    # 3. Opening range breakout: price breaks OR within the opening window
+    or_window = cfg.or_bars * 2
+    if n_bars <= or_window and s * structure > 30:
+        return OpportunityType.OPENING_RANGE_BREAKOUT
+
+    # 4. VWAP reclaim / rejection
+    if s > 0 and vwap_cross_up and s * vwap_dist > 0:
+        return OpportunityType.VWAP_RECLAIM
+    if s < 0 and vwap_cross_down and s * vwap_dist > 0:
+        return OpportunityType.VWAP_REJECTION
+
+    # 5. Volatility expansion: regime just expanded, momentum spike
+    if detailed_regime == DetailedRegimeState.EXPANSION and s * momentum > 50:
+        return OpportunityType.VOLATILITY_EXPANSION
+
+    # 6. Momentum acceleration: strong momentum AND OI agreement
+    if s * momentum > 70 and s * oi_score > 20:
+        return OpportunityType.MOMENTUM_ACCELERATION
+
+    # 7. Trend continuation: strong trend regime, moderate momentum confirmation
+    if detailed_regime in (DetailedRegimeState.STRONG_BULLISH, DetailedRegimeState.STRONG_BEARISH):
+        if s * momentum > 20:
+            return OpportunityType.TREND_CONTINUATION
+
+    # 8. Pullback continuation: weak bullish/bearish regime with VWAP support
+    if detailed_regime in (DetailedRegimeState.WEAK_BULLISH, DetailedRegimeState.WEAK_BEARISH):
+        if s * vwap_dist > 0 and abs(vwap_dist) < 1.5 and s * momentum > 10:
+            return OpportunityType.PULLBACK_CONTINUATION
+
+    # 9. Generic trend continuation for base TREND regime
+    if base_regime == RegimeState.TREND and s * momentum > 10:
+        return OpportunityType.TREND_CONTINUATION
+
+    return OpportunityType.UNCLASSIFIED
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Phase 2: CE/PE independent directional factor
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _directional_factor(
+    side: str,
+    oi_state: OIState,
+    mood_score: float = 0.0,
+    mood_neutral: float = 25.0,
+) -> float:
+    """Compute an independent directional quality factor for CE vs PE buying.
+
+    CE buying (LONG) and PE buying (SHORT) are NOT symmetric.  This function
+    applies direction-specific OI and market-context adjustments that are
+    meaningful for the specific option type being purchased.
+
+    CE buying quality factors:
+      +1.0 : SHORT_COVERING (option shorts covering → premium should rise)
+      +0.5 : LONG_BUILDUP (fresh longs → confirms bullish momentum)
+       0.0 : NEUTRAL
+      -0.5 : SHORT_BUILDUP (new shorts entering → bearish underlying)
+      -1.0 : LONG_UNWINDING (longs exiting → bearish)
+
+    PE buying quality factors (mirror logic for bearish setups):
+      +1.0 : LONG_UNWINDING (longs exiting → premium should rise)
+      +0.5 : SHORT_BUILDUP (fresh shorts → confirms bearish momentum)
+       0.0 : NEUTRAL
+      -0.5 : SHORT_COVERING (shorts covering → counter to PE thesis)
+      -1.0 : LONG_BUILDUP (fresh longs → counter to PE thesis)
+
+    Returns a float in [-1.0, +1.0]. Multiply by a weight (default 10.0) to add
+    to the composite score or use as an independent quality gate.
+    """
+    if side == "LONG":
+        factors = {
+            OIState.SHORT_COVERING : +1.0,
+            OIState.LONG_BUILDUP   : +0.5,
+            OIState.NEUTRAL        :  0.0,
+            OIState.SHORT_BUILDUP  : -0.5,
+            OIState.LONG_UNWINDING : -1.0,
+        }
+    else:  # SHORT → PE buying
+        factors = {
+            OIState.LONG_UNWINDING : +1.0,
+            OIState.SHORT_BUILDUP  : +0.5,
+            OIState.NEUTRAL        :  0.0,
+            OIState.SHORT_COVERING : -0.5,
+            OIState.LONG_BUILDUP   : -1.0,
+        }
+    return factors.get(oi_state, 0.0)

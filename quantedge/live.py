@@ -34,6 +34,7 @@ from .frames import fetch_frame
 from .optionchain import chain_view, pick_expiry
 from .signals import Candidate, _sign, analyze, clip
 from .states import BarAlignmentState, OIState, LivePositionStatus, OptionOIState, OptionQuality, PollMode, SignalConfirmationState, T1Latch
+from .states import DetailedRegimeState, OpportunityType, SignalSourceType
 from .universe import FnoStock
 
 SESSION_MIN, LAST_BAR_MIN = 9 * 60 + 15, 15 * 60 + 25
@@ -196,6 +197,10 @@ class Eval:
     vwap_atr: float      # signed distance from VWAP, ATR
     imbalance: float
     opening: bool        # no completed candle yet today
+    # ── Phase 2: OI multi-timeframe additions ──────────────────────────────
+    oi_1m_chg_pct: float = 0.0   # OI change over last 1 minute (% of prior OI)
+    oi_5m_chg_pct: float = 0.0   # OI change over last 5 minutes (% of prior OI)
+    oi_acc: float = 0.0           # OI acceleration: 3m rate - 1m rate (positive = accelerating)
 
 
 def evaluate(ctx: Ctx, snaps: deque, q: Quote, side: str, cfg: Config, now: pd.Timestamp,
@@ -291,8 +296,31 @@ def evaluate(ctx: Ctx, snaps: deque, q: Quote, side: str, cfg: Config, now: pd.T
             f.append(f"15m trend {'down' if ctx.trend_15m < 0 else 'up'} — against {side}")
     if activity < cfg.live_min_activity:
         f.append(f"activity {activity:.0f} < {cfg.live_min_activity:.0f}")
+
+    # ── Phase 2: OI multi-timeframe (1-min and 5-min OI changes) ─────────────
+    # Only computed when sufficient snapshots exist; defaults to 0.0 otherwise.
+    # Uses _at() to find the closest snapshot at or before the target time.
+    oi_1m_chg_pct = 0.0
+    oi_5m_chg_pct = 0.0
+    oi_acc        = 0.0
+    old_1m = _at(snaps, now - pd.Timedelta(seconds=60))
+    old_5m = _at(snaps, now - pd.Timedelta(seconds=300))
+    if old_1m is not None and old_1m[3] > 0 and q.oi > 0:
+        oi_1m_chg_pct = (q.oi / old_1m[3] - 1) * 100
+    if old_5m is not None and old_5m[3] > 0 and q.oi > 0:
+        oi_5m_chg_pct = (q.oi / old_5m[3] - 1) * 100
+    # OI acceleration: how much faster is OI changing over 1m vs 3m window?
+    # Positive = OI accumulating faster recently (momentum in OI change)
+    oi_3m_rate = oi_chg * 100 / 3.0  # % per minute over 3m window
+    oi_1m_rate = oi_1m_chg_pct       # % over 1 minute
+    if abs(oi_1m_rate) > 0.001:      # only meaningful when there's real OI movement
+        oi_acc = oi_1m_rate - oi_3m_rate
+
     return Eval(side, not f, f, activity, comps, vel, vel1, burst, rvol, oi_chg * 100, oi_state,
-                ext, vwap_atr, imb, opening)
+                ext, vwap_atr, imb, opening,
+                oi_1m_chg_pct=round(oi_1m_chg_pct, 4),
+                oi_5m_chg_pct=round(oi_5m_chg_pct, 4),
+                oi_acc=round(oi_acc, 4))
 
 
 # ----------------------------------------------------------------------------------- signals
@@ -318,6 +346,12 @@ class LiveSignal:
     ended: pd.Timestamp | None = None
     t1_latch: T1Latch = T1Latch.UNSEEN
     signal_id: str = ""    # stable UUID assigned at first confirmation; preserved on revival
+    # ── Phase 2: Signal Intelligence additions ──────────────────────────────
+    detailed_regime: DetailedRegimeState = DetailedRegimeState.SIDEWAYS
+    opportunity_type: OpportunityType = OpportunityType.UNCLASSIFIED
+    ce_directional_factor: float = 0.0   # CE-specific OI quality: -1..+1
+    pe_directional_factor: float = 0.0   # PE-specific OI quality: -1..+1
+    source: SignalSourceType = SignalSourceType.FORMING_CANDLE   # live engine always uses forming candle
 
 
 def underlying_plan(side: str, ltp: float, ctx: Ctx, snaps: deque, now: pd.Timestamp, cfg: Config) -> dict:
@@ -711,6 +745,16 @@ class LiveEngine:
             sig.ev, sig.mood_adj, sig.rel_strength, sig.last_pass = ev, adj, rs, now
             sig.base_composite = ctx.base.composite if ctx.base else 0.0
             sig.rank = ev.activity + 0.25 * max(0.0, s * sig.base_composite) + adj
+            # ── Phase 2: Populate detailed regime + opportunity from candle context ─
+            if ctx.base is not None:
+                sig.detailed_regime = ctx.base.detailed_regime
+                opp = ctx.base.opportunity(ev.side)
+                sig.opportunity_type = opp
+                # CE/PE directional factors from candle engine
+                if ev.side == "LONG":
+                    sig.ce_directional_factor = ctx.base.ce_directional_factor
+                else:
+                    sig.pe_directional_factor = ctx.base.pe_directional_factor
         for key, sig in list(self.active.items()):
             if self._confirmation_state(key) == SignalConfirmationState.DROPPED:
                 del self.active[key]
@@ -748,6 +792,9 @@ class LiveEngine:
             opt = pick_option(data, sig.side, sig.plan["risk"], st.lot_size, expiry, self.cfg, early=sig.ev.opening)
             if opt is not None:
                 opt["segment"], opt["instrument"] = st.opt_segment, st.opt_instrument
+                # Phase 2 fix: store the timestamp when the option plan was built.
+                # This enables papertrader._open() to detect and warn on stale opt["entry"].
+                opt["plan_time"] = now.isoformat()
             if opt is None:
                 self.dropped[sig.stock.symbol] = "no liquid strike with acceptable reward/risk"
                 del self.active[(sig.side, sig.stock.symbol)]
@@ -785,7 +832,17 @@ class LiveEngine:
                     "context_composite": round(sig.base_composite, 1), "status": sig.status,
                     "option_ltp": sig.option_ltp, "option_vwap": sig.option_vwap,
                     "opt_quality": sig.opt_quality, "live": True,
-                    "future_plan": sig.plan, "option": sig.option, "chain_oi": sig.chain}
+                    "future_plan": sig.plan, "option": sig.option, "chain_oi": sig.chain,
+                    # ── Phase 2: Signal Intelligence fields ──────────────────────────
+                    "detailed_regime": sig.detailed_regime,
+                    "opportunity_type": sig.opportunity_type,
+                    "ce_directional_factor": round(sig.ce_directional_factor, 2),
+                    "pe_directional_factor": round(sig.pe_directional_factor, 2),
+                    "source": sig.source,
+                    "oi_1m_chg_pct": round(ev.oi_1m_chg_pct, 3),
+                    "oi_5m_chg_pct": round(ev.oi_5m_chg_pct, 3),
+                    "oi_acc": round(ev.oi_acc, 3),
+                    }
 
         m = self.mood
         # Compute feed health: how many instruments have stale quotes

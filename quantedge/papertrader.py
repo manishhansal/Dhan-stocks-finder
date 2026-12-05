@@ -1377,6 +1377,20 @@ class PaperTrader:
                     return
 
         # 1. Entry fill with configurable slippage
+        # Phase 2 fix: use the live option_ltp as a more current price estimate when
+        # the recorded ask (opt["entry"]) is stale. The option_ltp is refreshed every
+        # 5s from the quote feed while opt["entry"] is set once at attach_options() time.
+        # Only update if live_ltp is significantly higher than the recorded ask (option
+        # has moved against us) and within a 20% bound (prevents unrealistic fills).
+        # We never fill LOWER than the recorded ask — that would understate entry costs.
+        live_ltp = getattr(sig, "option_ltp", None)
+        if (live_ltp is not None and live_ltp > MIN_ENTRY_PX
+                and live_ltp > entry_ask * 1.02):        # only update if LTP > ask (option moved up)
+            # Estimate current ask = live_ltp + half-spread (conservative for buyer)
+            half_spread_rs = (opt.get("spread_pct", 0) or 0) / 200.0 * live_ltp
+            live_ask_est = round(live_ltp + half_spread_rs, 2)
+            if live_ask_est <= entry_ask * 1.20:          # sanity bound: max 20% above recorded ask
+                entry_ask = live_ask_est
         slippage_rs_pu = entry_ask * self.cfg.paper_entry_slippage_pct / 100.0
         entry_fill = round(entry_ask + slippage_rs_pu, 2)
 

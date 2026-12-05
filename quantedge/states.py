@@ -547,3 +547,96 @@ class BarAlignmentState(Enum):
 
     UNINITIALIZED = auto()   # round_bar is None; no bar boundary has been seen yet
     TRACKING      = auto()   # round_bar is set to a bar-floor Timestamp; detecting new bars
+
+
+# ─── Phase 2: Signal Intelligence additions ─────────────────────────────────────
+
+
+class DetailedRegimeState(StrEnum):
+    """10-state detailed market regime (Phase 2 Signal Intelligence).
+
+    Builds on RegimeState (4 states) by adding directional bias, session context,
+    and special conditions.  RegimeState remains unchanged for backward compatibility
+    with the backtester feature cache.
+
+    Classification priority (first match wins):
+        OPENING_RANGE   : n_bars < or_bars × 2  (before the opening range is established)
+        COMPRESSION     : ATR_ratio < compress_thr  (maps RegimeState.COMPRESSION)
+        HIGH_VOLATILITY : ATR_ratio > expand_thr × 1.5  (extreme volatility, data unreliable)
+        EXPANSION       : ATR_ratio > expand_thr  (maps RegimeState.EXPANSION)
+        STRONG_BULLISH  : composite > 60, ER > 0.40, ZLEMA_slope > 0
+        STRONG_BEARISH  : composite < -60, ER > 0.40, ZLEMA_slope < 0
+        WEAK_BULLISH    : composite > 20, 15 < ER ≤ 0.40 or moderate slope
+        WEAK_BEARISH    : composite < -20, 0.15 < ER ≤ 0.40 or moderate slope
+        SIDEWAYS        : |composite| ≤ 20, ER < 0.25  (range-bound, avoid)
+        TREND           : fallback when ER and slope indicate directionality
+
+    Stored in Candidate.feats["detailed_regime"] and LiveSignal.detailed_regime.
+    Written to signal JSON output for dashboard display and audit trail.
+    """
+
+    STRONG_BULLISH      = "STRONG_BULLISH"       # high conviction uptrend
+    STRONG_BEARISH      = "STRONG_BEARISH"       # high conviction downtrend
+    WEAK_BULLISH        = "WEAK_BULLISH"         # uptrend losing strength or early
+    WEAK_BEARISH        = "WEAK_BEARISH"         # downtrend losing strength or early
+    SIDEWAYS            = "SIDEWAYS"             # range-bound, low efficiency
+    COMPRESSION         = "COMPRESSION"          # ATR below threshold (from RegimeState.COMPRESSION)
+    EXPANSION           = "EXPANSION"            # ATR above threshold (from RegimeState.EXPANSION)
+    HIGH_VOLATILITY     = "HIGH_VOLATILITY"      # extreme ATR, unreliable signals
+    OPENING_RANGE       = "OPENING_RANGE"        # before opening range established
+    FAILED_BREAKOUT     = "FAILED_BREAKOUT"      # breakout rejected within session
+
+
+class OpportunityType(StrEnum):
+    """Type of setup that triggered the signal (Phase 2 Signal Intelligence).
+
+    Each opportunity type has distinct entry characteristics, historical performance
+    profiles, and invalidation conditions.  Stored on Candidate and LiveSignal.
+
+    Detection rules (applied after regime classification, using existing feats):
+        LIQUIDITY_SWEEP_REVERSAL  : bull/bear sweep in the last bar → strong reversal
+        OPENING_RANGE_BREAKOUT    : n_bars ≤ or_bars × 2 and price above/below OR
+        VWAP_RECLAIM              : vwap_dist crossed from negative to positive recently
+        VWAP_REJECTION            : vwap_dist crossed from positive to negative recently
+        VOLATILITY_EXPANSION      : regime == EXPANSION and momentum spike
+        TREND_CONTINUATION        : regime == TREND and pullback then resume
+        PULLBACK_CONTINUATION     : momentum dip then resumes with VWAP support
+        FAILED_BREAKOUT_REVERSAL  : bear_sweep (for LONG) or bull_sweep (for SHORT)
+        MOMENTUM_ACCELERATION     : momentum score > 70 and oi_score aligned
+        UNCLASSIFIED              : none of the above specifically detected
+
+    Signal reports should always include the opportunity type so a trader knows
+    what kind of setup they are trading.
+    """
+
+    TREND_CONTINUATION        = "TREND_CONTINUATION"
+    OPENING_RANGE_BREAKOUT    = "OPENING_RANGE_BREAKOUT"
+    VWAP_RECLAIM              = "VWAP_RECLAIM"
+    VWAP_REJECTION            = "VWAP_REJECTION"
+    PULLBACK_CONTINUATION     = "PULLBACK_CONTINUATION"
+    FAILED_BREAKOUT_REVERSAL  = "FAILED_BREAKOUT_REVERSAL"
+    LIQUIDITY_SWEEP_REVERSAL  = "LIQUIDITY_SWEEP_REVERSAL"
+    VOLATILITY_EXPANSION      = "VOLATILITY_EXPANSION"
+    MOMENTUM_ACCELERATION     = "MOMENTUM_ACCELERATION"
+    UNCLASSIFIED              = "UNCLASSIFIED"
+
+
+class SignalSourceType(StrEnum):
+    """Whether a signal uses a closed candle or a forming (incomplete) candle.
+
+    The live engine generates FORMING_CANDLE signals in real time using the
+    current incomplete 5-minute bar.  The candle scanner generates CLOSED_CANDLE
+    signals after bar close.
+
+    FORMING_CANDLE signals are provisional: the bar's final values may differ
+    from intrabar readings.  They are confirmed by streak counters (live_persist_polls)
+    but the underlying candle data is not yet final.
+
+    CLOSED_CANDLE signals use bar-close data and are more reliable, but arrive
+    5-7 minutes later.
+
+    Stored in Candidate.source (candle scanner) and LiveSignal.source (live engine).
+    """
+
+    CLOSED_CANDLE  = "CLOSED_CANDLE"    # 5m closed candle scanner (scanner.py)
+    FORMING_CANDLE = "FORMING_CANDLE"   # live engine using the incomplete forming bar
