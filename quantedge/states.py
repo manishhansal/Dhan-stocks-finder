@@ -486,6 +486,30 @@ class CooldownState(Enum):
     COOLING = auto()   # stopped out recently; re-entry blocked until cooldown expires
 
 
+class EntryRejectionReason(StrEnum):
+    """Explicit rejection reason recorded in the signal-level audit log (papertrader.py).
+
+    Every paper-trade entry attempt is classified with one of these reasons.
+    Dashboard / post-session analysis can filter by rejection reason.
+    """
+    SIGNAL_ALREADY_TRADED   = "SIGNAL_ALREADY_TRADED"    # signal_id already consumed this session
+    DUPLICATE_SIGNAL_EVENT  = "DUPLICATE_SIGNAL_EVENT"   # same event delivered twice
+    SIGNAL_NOT_CONFIRMED    = "SIGNAL_NOT_CONFIRMED"      # streak < live_persist_polls
+    SIGNAL_COOLDOWN         = "SIGNAL_COOLDOWN"           # time-based cooldown still active
+    POSITION_ALREADY_OPEN   = "POSITION_ALREADY_OPEN"    # (side, symbol) already in open positions
+    DAILY_LOSS_LIMIT        = "DAILY_LOSS_LIMIT"          # daily net P&L breached -Rs 5,000
+    INSUFFICIENT_CAPITAL    = "INSUFFICIENT_CAPITAL"      # not enough available capital
+    RISK_BUDGET_EXCEEDED    = "RISK_BUDGET_EXCEEDED"      # planned risk > Rs 1,000
+    INVALID_OPTION          = "INVALID_OPTION"            # option below MIN_ENTRY_PX or other viability check
+    STALE_QUOTE             = "STALE_QUOTE"               # quote age > paper_max_quote_age_s
+    STOP_TOO_TIGHT          = "STOP_TOO_TIGHT"            # stop distance < MIN_STOP_PCT of premium
+    ZERO_LOTS_AFFORDABLE    = "ZERO_LOTS_AFFORDABLE"      # index: premium_per_lot > index_position_budget_rs
+    AFTER_LAST_ENTRY        = "AFTER_LAST_ENTRY"          # now > cfg.last_entry
+    MAX_POSITIONS_REACHED   = "MAX_POSITIONS_REACHED"     # open_count >= max_positions
+    AGGREGATE_RISK_CAP      = "AGGREGATE_RISK_CAP"        # would exceed paper_max_aggregate_risk_rs
+    SIGNAL_CONSUMED         = "SIGNAL_CONSUMED"           # audit: trade opened, signal now consumed
+
+
 class BarAlignmentState(Enum):
     """Bar-alignment initialisation state of LiveEngine (read via LiveEngine.bar_alignment_state).
 

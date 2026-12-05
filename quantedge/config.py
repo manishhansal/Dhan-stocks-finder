@@ -122,9 +122,18 @@ class Config:
     m15_lookback_days: int = 3        # history needed for 15m warm-up
 
     # paper trading risk management
-    paper_max_daily_loss_pct: float = 6.0  # halt new entries when daily realised loss > this % of starting capital
-                                           # Rs 1000 stop × 3 positions × 1.5 bad streaks = Rs 4,500 ≈ 6% of Rs 75k
+    paper_max_daily_loss_pct: float = 6.0  # LEGACY — overridden by paper_max_daily_loss_rs when > 0
+                                           # kept for backward-compat with tests that instantiate Config(paper_max_daily_loss_pct=…)
     paper_pending_timeout_s: float = 90.0  # max wait for option data before abandoning a pending entry
+
+    # ── Phase 2: single-source-of-truth risk configuration ───────────────────
+    # These explicit Rs limits take precedence over the pct-based settings above.
+    paper_max_loss_per_trade_rs: float = 1_000.0   # maximum planned loss per paper trade (Rs)
+    paper_max_daily_loss_rs: float     = 5_000.0   # maximum daily net loss (Rs); overrides pct when > 0
+    index_position_budget_rs: float    = 20_000.0  # premium capital per index trade (Rs)
+    paper_max_positions: int           = 3         # maximum concurrent open paper positions
+    paper_max_trades_per_signal: int   = 1         # max paper trades per confirmed signal lifecycle
+    paper_allow_same_signal_reentry: bool = False  # block re-entry for consumed signal IDs
 
     # paper trading execution quality and slippage
     # Slippage defaults to 0 so existing test baselines are unchanged.

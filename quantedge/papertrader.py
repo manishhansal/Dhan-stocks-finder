@@ -42,7 +42,7 @@ import pandas as pd
 
 
 # ─── strategy/application version helpers ────────────────────────────────────────
-STRATEGY_VERSION = "v2.0"   # increment when entry/exit logic changes materially
+STRATEGY_VERSION = "v2.1"   # Phase 2: signal dedup, risk budget, index sizing
 
 def _git_sha() -> str:
     """Return the current git commit short SHA (7 chars), or 'unknown' on failure."""
@@ -58,7 +58,110 @@ def _git_sha() -> str:
 
 from .config import Config
 from .dhan_client import IST
-from .states import CooldownState, ExecutionQuality, LivePositionStatus, OptionQuality, PaperOutcome, PaperPhase
+from .states import CooldownState, EntryRejectionReason, ExecutionQuality, LivePositionStatus, OptionQuality, PaperOutcome, PaperPhase
+
+
+
+
+# --- consumed-signal registry ------------------------------------------------
+
+class ConsumedSignalRegistry:
+    # Persistent per-session registry: one paper trade per signal lifecycle.
+    # Loaded at startup; persisted atomically on each trade open.
+    # Restart-safe: today's consumed IDs are restored from disk on reload.
+
+    def __init__(self, out_dir, session_date, log=print):
+        self.out_dir = out_dir
+        self.session_date = session_date
+        self.log = log
+        self._consumed = {}
+        self.duplicates_prevented = 0
+        self._audit = []
+        self._load()
+
+    @property
+    def _path(self):
+        return self.out_dir / "consumed_signals.json"
+
+    def _load(self):
+        if not self._path.exists():
+            return
+        try:
+            import json as _j
+            data = _j.loads(self._path.read_text())
+            for record in data.get("consumed", []):
+                if record.get("session_date") == self.session_date:
+                    sid = record.get("signal_id")
+                    if sid:
+                        self._consumed[sid] = record
+            if self._consumed:
+                self.log(
+                    f"  SIGNAL REGISTRY: loaded {len(self._consumed)} consumed"
+                    f" signal(s) for {self.session_date}"
+                )
+        except (OSError, ValueError, KeyError):
+            pass
+
+    def is_consumed(self, signal_id):
+        if not signal_id:
+            return False
+        return signal_id in self._consumed
+
+    def mark_consumed(self, signal_id, symbol, side, trade_id, now, strategy_version):
+        if not signal_id or signal_id in self._consumed:
+            return
+        import json as _j
+        record = {
+            "signal_id"       : signal_id,
+            "session_date"    : self.session_date,
+            "symbol"          : symbol,
+            "side"            : side,
+            "trade_id"        : trade_id,
+            "consumed_at"     : str(now),
+            "strategy_version": strategy_version,
+        }
+        self._consumed[signal_id] = record
+        self._persist()
+
+    def _persist(self):
+        import json as _j
+        self.out_dir.mkdir(exist_ok=True)
+        existing_other = []
+        try:
+            if self._path.exists():
+                data = _j.loads(self._path.read_text())
+                existing_other = [
+                    r for r in data.get("consumed", [])
+                    if r.get("session_date") != self.session_date
+                ]
+        except (OSError, ValueError):
+            pass
+        all_records = existing_other + list(self._consumed.values())
+        tmp = self._path.parent / "consumed_signals.json.tmp"
+        tmp.write_text(_j.dumps({"consumed": all_records}, indent=2, default=str))
+        tmp.replace(self._path)
+
+    def add_audit(self, signal_id, symbol, side, decision, reason,
+                  trade_id="", is_duplicate=False, now=None):
+        if is_duplicate:
+            self.duplicates_prevented += 1
+        self._audit.append({
+            "signal_id"   : signal_id,
+            "symbol"      : symbol,
+            "side"        : side,
+            "decision"    : decision,
+            "reason"      : reason,
+            "trade_id"    : trade_id,
+            "is_duplicate": is_duplicate,
+            "timestamp"   : str(now) if now else "",
+        })
+
+    def stats(self):
+        return {
+            "consumed_today"      : len(self._consumed),
+            "duplicates_prevented": self.duplicates_prevented,
+            "audit_events"        : len(self._audit),
+        }
 
 
 # ─── hard-coded defaults (overridable in PaperTrader.__init__) ───────────────────
@@ -104,6 +207,13 @@ PAPER_JOURNAL_FIELDS = [
     "gross_pnl_rs", "trade_costs_rs", "net_pnl_rs",
     "pnl_rs",               # kept for backward compat (= gross_pnl_rs)
     "risk_breach_rs",       # > 0 when actual loss exceeded configured loss_limit_rs
+    "signal_id",            # stable UUID of the originating signal lifecycle
+    "planned_risk_rs",      # calculated planned risk at entry (should be <= risk_budget_rs)
+    "risk_budget_rs",       # configured max planned loss per trade
+    "signal_stop_px",       # signal delta-adjusted stop from option plan
+    "risk_cap_stop_px",     # stop derived from the risk budget
+    "n_lots",               # number of option contract lots
+    "is_index_trade",       # 1 if sized via index_position_budget_rs
     "status",
     "trail_activated", "trail_count", "locked_pnl_rs",
     "rank", "quality", "rvol", "spread_pct",
@@ -156,6 +266,19 @@ class PaperPosition:
     # Internal log-deduplication sentinels (not stored in journal)
     _logged_trail_start: bool = False   # True once TRAIL STARTED has been logged
     _logged_trail_count: int = 0        # trail_count value at last TRAIL RATCHET log
+
+    # Signal identity (Phase 2 — deduplication)
+    signal_id: str = ""       # stable UUID of the originating signal lifecycle
+
+    # Risk audit fields (Phase 2 — per-trade risk budget)
+    risk_budget_rs: float = 0.0        # configured max planned loss (Rs 1,000)
+    planned_risk_rs: float = 0.0       # actual planned risk at entry
+    signal_stop_px: float = 0.0        # signal delta-adjusted stop (from option plan)
+    risk_cap_stop_px: float = 0.0      # stop derived from risk budget alone
+    # Index sizing fields (Phase 2)
+    n_lots: int = 1                    # number of option contract lots
+    is_index_trade: bool = False       # True when sized by index_position_budget_rs
+    index_budget_rs: float = 0.0      # budget used for sizing (0 = stock trade)
 
     # Closed state
     status: PaperOutcome = PaperOutcome.OPEN
@@ -329,8 +452,16 @@ class PaperTrader:
         self._option_ltp_time: dict[str, pd.Timestamp] = {}
         # Last reconciliation result (written to JSON for dashboard health display)
         self._last_recon: dict = {"ok": True, "issues": [], "timestamp": ""}
-        # Daily loss limit (Rs): computed from starting_capital × paper_max_daily_loss_pct
-        self._max_daily_loss_rs: float = starting_capital * cfg.paper_max_daily_loss_pct / 100.0
+        # Daily loss limit: prefer the explicit Rs amount from config (Phase 2).
+        # Fall back to the legacy pct-based calculation if paper_max_daily_loss_rs == 0.
+        self._max_daily_loss_rs: float = (
+            cfg.paper_max_daily_loss_rs
+            if cfg.paper_max_daily_loss_rs > 0
+            else starting_capital * cfg.paper_max_daily_loss_pct / 100.0
+        )
+        # Signal deduplication registry (Phase 2)
+        _today = pd.Timestamp.now(tz=IST).strftime("%Y-%m-%d")
+        self._signal_registry = ConsumedSignalRegistry(out_dir, _today, log)
 
     # ── shortcuts ────────────────────────────────────────────────────────────────
 
@@ -343,6 +474,10 @@ class PaperTrader:
         not exist or cannot be parsed the method returns a fresh empty trader.
         """
         trader = cls(cfg, out_dir, **kwargs)
+        # Restore signal registry for today (already initialized in __init__,
+        # just re-create with the same date to pick up persisted consumed signals)
+        _today = pd.Timestamp.now(tz=IST).strftime("%Y-%m-%d")
+        trader._signal_registry = ConsumedSignalRegistry(out_dir, _today, trader.log)
         path = out_dir / "paper_trades.json"
         if not path.exists():
             return trader
@@ -507,13 +642,33 @@ class PaperTrader:
 
     @property
     def _daily_loss_rs(self) -> float:
-        """Realised loss so far today (positive number, Rs)."""
+        """Gross realised loss so far today (positive number, Rs). Legacy property."""
         return -min(0.0, self.total_pnl_rs)
 
     @property
+    def _daily_net_pnl_rs(self) -> float:
+        """Today's net P&L = net realised + net unrealised (using last-cached LTPs).
+
+        Conservative: estimated exit costs are deducted from open-position unrealised P&L.
+        """
+        net_realised = self.total_pnl_rs - self.total_costs_rs
+        unr = 0.0
+        for pos in self.positions:
+            if not pos.is_open:
+                continue
+            ltp = (self._extra_ltp.get(pos.security_id)
+                   or self._ltp_cache.get(pos.security_id))
+            if ltp and ltp > 0:
+                gross = (ltp - pos.entry_px) * pos.lot_size
+                est_costs = self._calc_costs_rs(pos.entry_px, ltp,
+                                                pos.lot_size, pos.opt_segment)
+                unr += gross - est_costs
+        return net_realised + unr
+
+    @property
     def _daily_limit_breached(self) -> bool:
-        """True when today's realised loss has reached the max_daily_loss threshold."""
-        return self._daily_loss_rs >= self._max_daily_loss_rs
+        """True when today's net P&L (realised + unrealised) is at or below -daily_loss_limit."""
+        return self._daily_net_pnl_rs <= -self._max_daily_loss_rs
 
     @property
     def _open_keys(self) -> set[tuple[str, str]]:
@@ -621,16 +776,54 @@ class PaperTrader:
             self._option_ltp_time[sid] = now
         self._refresh_ltp_cache(active, recent, now)
         self._update_open_positions(now, active, recent)
+        self._enforce_daily_loss_limit(now, active, recent)
         self._update_pending(now, active)
         self._try_open_positions(now, active)
+
+    def _enforce_daily_loss_limit(
+        self, now: pd.Timestamp, active: dict, recent: list
+    ) -> None:
+        """Trigger protective liquidation when the daily net loss limit is breached."""
+        if not self._daily_limit_breached:
+            return
+        open_pos = [p for p in self.positions if p.is_open]
+        if not open_pos:
+            return
+        self.log(
+            f"  DAILY LOSS LIMIT BREACHED"
+            f"  net Rs {self._daily_net_pnl_rs:,.0f}"
+            f" (limit -Rs {self._max_daily_loss_rs:,.0f})"
+            f"  -- PROTECTIVE LIQUIDATION of {len(open_pos)} position(s)"
+        )
+        exit_sf = 1.0 - self.cfg.paper_exit_slippage_pct / 100.0
+        for pos in list(open_pos):
+            ltp = self._get_option_ltp(pos, active, recent) or pos.entry_px
+            if pos.is_trailing:
+                ltp = max(ltp, pos.trail_stop_px)
+            exit_px  = round(ltp * exit_sf, 2)
+            pos.exit_fill = exit_px
+            costs = self._calc_costs_rs(
+                pos.entry_px, exit_px, pos.lot_size, pos.opt_segment)
+            pos.close(exit_px, now, PaperOutcome.MARKET_CLOSE, trade_costs_rs=costs)
+            self.capital       += pos.cost_rs + pos.pnl_rs
+            self.total_pnl_rs  += pos.pnl_rs
+            self.total_costs_rs += costs
+            self.closed.append(pos)
+            self.positions.remove(pos)
+            self.log(
+                f"  PROTECTIVE LIQUIDATION  {pos.side} {pos.symbol}"
+                f"  entry {pos.entry_px:.2f} -> {exit_px:.2f}"
+                f"  P&L Rs {pos.pnl_rs:+,.0f}  net Rs {pos.net_pnl_rs:+,.0f}"
+            )
 
     def _update_pending(self, now: pd.Timestamp, active: dict) -> None:
         """Track signals that qualify but have no option yet. Enter immediately when option arrives."""
         if now.time() >= self.cfg.last_entry:
             self._pending.clear()   # no new entries after last_entry — just manage open positions
             return
-        # Daily loss limit also blocks pending entries.
+        # Daily loss limit: block and clear pending entries.
         if self._daily_limit_breached:
+            self._pending.clear()
             return
         open_keys = self._open_keys
         to_remove = []
@@ -876,119 +1069,233 @@ class PaperTrader:
         if max_loss_rs > 2.5 * self.profit_target_rs:                 return False
         return True
     def _open(self, sig, now: pd.Timestamp) -> None:
-        opt      = sig.option
-        lot      = opt["lot"]
-        entry_ask = opt["entry"]   # ask price from option plan (the ask-side quote)
+        opt       = sig.option
+        lot       = opt["lot"]          # contract lot size
+        entry_ask = opt["entry"]        # ask price from option plan
 
-        # ── Phase C: Realistic entry fill with configurable slippage ─────────────────
-        # Apply adverse slippage above the ask (simulates market impact for a buy order).
-        # Default slippage = 0 (preserves existing test baselines; activate in Config).
+        # 0. Signal deduplication (FIRST gate)
+        signal_id = getattr(sig, "signal_id", "") or ""
+        if signal_id and self._signal_registry.is_consumed(signal_id):
+            self.log(
+                f"  PAPER SKIP [SIGNAL_ALREADY_TRADED]"
+                f"  {sig.side} {sig.stock.symbol}  id={signal_id[:8]}"
+            )
+            self._signal_registry.add_audit(
+                signal_id, sig.stock.symbol, sig.side,
+                "REJECTED", EntryRejectionReason.SIGNAL_ALREADY_TRADED,
+                is_duplicate=True, now=now,
+            )
+            return
+
+        # 1. Entry fill with configurable slippage
         slippage_rs_pu = entry_ask * self.cfg.paper_entry_slippage_pct / 100.0
         entry_fill = round(entry_ask + slippage_rs_pu, 2)
 
-        # ── Phase E: Quote freshness check ───────────────────────────────────────────
-        # Determine execution quality and reject stale entries.
-        sid = str(opt.get("security_id", ""))
+        # 2. Quote freshness
+        sid         = str(opt.get("security_id", ""))
         quote_age_s = self._get_quote_age_s(sid, now) if sid else float("inf")
-        spread_pct = opt.get("spread_pct", 0) or 0
+        spread_pct  = opt.get("spread_pct", 0) or 0
 
         if quote_age_s < float("inf") and quote_age_s <= self.cfg.paper_max_quote_age_s:
             eq = ExecutionQuality.LIVE_BOOK_VALID
         elif quote_age_s == float("inf"):
-            # Quote age unknown → came from option plan REST call, not live feed
             eq = ExecutionQuality.LTP_ONLY
         else:
-            # Quote age exceeded threshold — still open, but flag as stale
             eq = ExecutionQuality.LIVE_BOOK_STALE
             self.log(
-                f"  📋 PAPER ENTRY (stale quote {quote_age_s:.0f}s > {self.cfg.paper_max_quote_age_s:.0f}s)"
-                f"  {sig.side} {sig.stock.symbol}  {opt['name']}"
-                f"  entry {entry_ask:.2f}  — proceeding as LTP_ONLY"
+                f"  PAPER ENTRY (stale quote {quote_age_s:.0f}s"
+                f" > {self.cfg.paper_max_quote_age_s:.0f}s)"
+                f"  {sig.side} {sig.stock.symbol}  LTP_ONLY"
             )
 
-        cost_rs  = entry_fill * lot
+        # 3. Index position sizing (Rs 20,000 premium budget)
+        is_index          = getattr(sig.stock, "is_index", False)
+        index_budget_rs   = self.cfg.index_position_budget_rs
+        max_loss_per_trade = self.cfg.paper_max_loss_per_trade_rs
 
-        # ── Phase D: Aggregate risk check ────────────────────────────────────────────
-        # If max_aggregate_risk_rs is configured, verify we don't exceed it.
-        if self.cfg.paper_max_aggregate_risk_rs > 0:
-            new_risk = max(0.0, (entry_fill - opt.get("stop", entry_fill * 0.85)) * lot)
-            current_aggregate = self._aggregate_open_risk_rs
-            if current_aggregate + new_risk > self.cfg.paper_max_aggregate_risk_rs:
+        if is_index and index_budget_rs > 0:
+            premium_per_lot = entry_ask * lot
+            if premium_per_lot <= 0:
+                return
+            n_lots = int(index_budget_rs // premium_per_lot)
+            if n_lots == 0:
                 self.log(
-                    f"  📋 PAPER SKIP (aggregate risk cap)"
+                    f"  PAPER SKIP [ZERO_LOTS_AFFORDABLE:"
+                    f" cost/lot Rs {premium_per_lot:,.0f} > budget Rs {index_budget_rs:,.0f}]"
                     f"  {sig.side} {sig.stock.symbol}"
-                    f"  open_risk Rs {current_aggregate:,.0f}"
-                    f"  + new_risk Rs {new_risk:,.0f}"
-                    f"  > cap Rs {self.cfg.paper_max_aggregate_risk_rs:,.0f}"
                 )
+                self._signal_registry.add_audit(
+                    signal_id, sig.stock.symbol, sig.side,
+                    "REJECTED", EntryRejectionReason.ZERO_LOTS_AFFORDABLE, now=now)
+                return
+            total_qty = n_lots * lot
+        else:
+            n_lots    = 1
+            total_qty = lot   # stock: always 1 contract lot
+
+        total_cost = entry_fill * total_qty
+
+        # 4. Capital check
+        if total_cost > self.capital:
+            if is_index and n_lots > 1:
+                n_lots = max(0, int(self.capital // (entry_fill * lot)))
+                if n_lots == 0:
+                    self.log(f"  PAPER SKIP [INSUFFICIENT_CAPITAL]  {sig.side} {sig.stock.symbol}")
+                    self._signal_registry.add_audit(
+                        signal_id, sig.stock.symbol, sig.side,
+                        "REJECTED", EntryRejectionReason.INSUFFICIENT_CAPITAL, now=now)
+                    return
+                total_qty  = n_lots * lot
+                total_cost = entry_fill * total_qty
+            else:
+                self.log(f"  PAPER SKIP [INSUFFICIENT_CAPITAL]  {sig.side} {sig.stock.symbol}")
+                self._signal_registry.add_audit(
+                    signal_id, sig.stock.symbol, sig.side,
+                    "REJECTED", EntryRejectionReason.INSUFFICIENT_CAPITAL, now=now)
                 return
 
-        # Generate a unique, human-readable trade ID for ledger tracing
+        # 5. Risk-budget-aware stop calculation
+        # risk_cap_stop = entry - max_loss / total_qty  (the HIGHEST viable stop price)
+        # final_stop    = max(signal_stop, risk_cap_stop) = tighter of the two
+        sig_stop_px    = opt.get("stop", entry_fill * 0.85)
+        pct_floor_stop = max(entry_fill * (1 - self.cfg.opt_max_loss_pct / 100), 0.05)
+        risk_cap_stop  = max(entry_fill - max_loss_per_trade / total_qty, pct_floor_stop)
+        final_stop     = round(max(sig_stop_px, risk_cap_stop), 2)
+        final_stop     = max(final_stop, 0.05)
+
+        stop_dist     = entry_fill - final_stop
+        stop_dist_pct = stop_dist / entry_fill * 100 if entry_fill > 0 else 0.0
+        planned_risk  = round(stop_dist * total_qty, 2)
+        spread_rs     = (spread_pct / 100.0) * entry_fill
+
+        # 6. Viability checks
+        if entry_fill < MIN_ENTRY_PX:
+            self._signal_registry.add_audit(
+                signal_id, sig.stock.symbol, sig.side,
+                "REJECTED", EntryRejectionReason.INVALID_OPTION, now=now)
+            return
+
+        if stop_dist <= 0 or stop_dist_pct < MIN_STOP_PCT:
+            self.log(
+                f"  PAPER SKIP [STOP_TOO_TIGHT: {stop_dist_pct:.1f}%"
+                f" < {MIN_STOP_PCT}%]  {sig.side} {sig.stock.symbol}"
+            )
+            self._signal_registry.add_audit(
+                signal_id, sig.stock.symbol, sig.side,
+                "REJECTED", EntryRejectionReason.STOP_TOO_TIGHT, now=now)
+            return
+
+        if spread_rs > 0 and stop_dist < spread_rs:
+            self.log(
+                f"  PAPER SKIP [STOP_TOO_TIGHT: stop inside spread"
+                f" dist={stop_dist:.2f} spread={spread_rs:.2f}]  {sig.side} {sig.stock.symbol}"
+            )
+            self._signal_registry.add_audit(
+                signal_id, sig.stock.symbol, sig.side,
+                "REJECTED", EntryRejectionReason.STOP_TOO_TIGHT, now=now)
+            return
+
+        if planned_risk > max_loss_per_trade + 1.0:  # 1 Rs float guard
+            self.log(
+                f"  PAPER SKIP [RISK_BUDGET_EXCEEDED:"
+                f" Rs {planned_risk:.0f} > Rs {max_loss_per_trade:.0f}]"
+                f"  {sig.side} {sig.stock.symbol}"
+            )
+            self._signal_registry.add_audit(
+                signal_id, sig.stock.symbol, sig.side,
+                "REJECTED", EntryRejectionReason.RISK_BUDGET_EXCEEDED, now=now)
+            return
+
+        # 7. Aggregate risk check
+        if self.cfg.paper_max_aggregate_risk_rs > 0:
+            if self._aggregate_open_risk_rs + planned_risk > self.cfg.paper_max_aggregate_risk_rs:
+                self.log(f"  PAPER SKIP [AGGREGATE_RISK_CAP]  {sig.side} {sig.stock.symbol}")
+                self._signal_registry.add_audit(
+                    signal_id, sig.stock.symbol, sig.side,
+                    "REJECTED", EntryRejectionReason.AGGREGATE_RISK_CAP, now=now)
+                return
+
+        # 8. Create unique trade ID
         trade_id = (
             f"{now.strftime('%Y%m%d')}_{sig.stock.symbol}_{sig.side[0]}_"
             f"{now.strftime('%H%M%S')}_{str(_uuid.uuid4())[:8]}"
         )
 
-        stop_px = round(
-            max(
-                opt.get("stop", entry_fill * 0.85),   # signal's delta-adjusted stop
-                entry_fill * (1 - self.cfg.opt_max_loss_pct / 100),  # 35% max loss cap
-            ),
-            2,
-        )
+        # 9. Mark signal consumed (atomic with trade creation)
+        if signal_id:
+            self._signal_registry.mark_consumed(
+                signal_id, sig.stock.symbol, sig.side,
+                trade_id, now, STRATEGY_VERSION,
+            )
+            self._signal_registry.add_audit(
+                signal_id, sig.stock.symbol, sig.side,
+                "OPENED", EntryRejectionReason.SIGNAL_CONSUMED,
+                trade_id=trade_id, now=now,
+            )
 
+        # 10. Create position
         pos = PaperPosition(
-            side=sig.side,
-            symbol=sig.stock.symbol,
-            contract_name=opt["name"],
-            security_id=sid,
-            opt_segment=opt.get("segment", "NSE_FNO"),
-            entry_time=now,
-            entry_px=entry_fill,          # fill price (ask + slippage) used for P&L
-            lot_size=lot,
-            cost_rs=cost_rs,
-            profit_target_rs=self.profit_target_rs,
-            loss_limit_rs=self.loss_limit_rs,
-            profit_target_px=round(entry_fill + self.profit_target_rs / lot, 2),
-            # ── SIGNAL-BASED STOP (fix for tight-stop bug) ───────────────────────────
-            # Use the option plan's delta-adjusted stop price (opt["stop"]).
-            # The flat budget formula (entry - Rs500/lot) creates stops of 1-3% for
-            # expensive options — these get hit by bid-ask noise, not by real signals.
-            # The signal stop is calibrated to delta × underlying risk (typically 10-25%).
-            # Safety cap: never allow a loss > opt_max_loss_pct (35%) of the premium.
-            stop_px=stop_px,
-            trade_id=trade_id,
-            trail_step_rs=self.trail_step_rs,
-            rank=sig.rank,
-            quality=str(sig.opt_quality),
-            rvol=round(sig.ev.rvol, 2),
-            spread_pct=round(spread_pct, 2),
-            # Execution quality fields
-            entry_ask_recorded=entry_ask,
-            entry_fill=entry_fill,
-            execution_quality=str(eq),
-            quote_age_s_at_entry=round(quote_age_s if quote_age_s != float("inf") else -1.0, 1),
+            side             = sig.side,
+            symbol           = sig.stock.symbol,
+            contract_name    = opt["name"],
+            security_id      = sid,
+            opt_segment      = opt.get("segment", "NSE_FNO"),
+            entry_time       = now,
+            entry_px         = entry_fill,
+            lot_size         = total_qty,
+            cost_rs          = total_cost,
+            profit_target_rs = self.profit_target_rs,
+            loss_limit_rs    = self.loss_limit_rs,
+            profit_target_px = round(entry_fill + self.profit_target_rs / total_qty, 2),
+            stop_px          = final_stop,
+            trade_id         = trade_id,
+            trail_step_rs    = self.trail_step_rs,
+            signal_id        = signal_id,
+            risk_budget_rs   = max_loss_per_trade,
+            planned_risk_rs  = planned_risk,
+            signal_stop_px   = round(sig_stop_px, 2),
+            risk_cap_stop_px = round(risk_cap_stop, 2),
+            n_lots           = n_lots,
+            is_index_trade   = is_index,
+            index_budget_rs  = index_budget_rs if is_index else 0.0,
+            entry_ask_recorded   = entry_ask,
+            entry_fill           = entry_fill,
+            execution_quality    = str(eq),
+            quote_age_s_at_entry = round(
+                quote_age_s if quote_age_s != float("inf") else -1.0, 1),
+            rank       = sig.rank,
+            quality    = str(sig.opt_quality),
+            rvol       = round(sig.ev.rvol, 2),
+            spread_pct = round(spread_pct, 2),
         )
-        self.capital -= cost_rs
+        self.capital -= total_cost
         self.positions.append(pos)
 
+        # 11. Log
         pref = {
-            OptionQuality.SHORT_COVERING_BLAST: "✓✓ SC BLAST",
-            OptionQuality.ABOVE_VWAP:           "✓  ABOVE VWAP",
+            OptionQuality.SHORT_COVERING_BLAST: "SC BLAST",
+            OptionQuality.ABOVE_VWAP:           "ABOVE VWAP",
         }.get(sig.opt_quality, str(sig.opt_quality) or "UNKNOWN")
-        actual_loss = max(0.0, (entry_fill - pos.stop_px) * lot)
-        loss_pu_pct = (entry_fill - pos.stop_px) / entry_fill * 100 if entry_fill > 0 else 0
-
-        slippage_note = f"  entry_ask {entry_ask:.2f} → fill {entry_fill:.2f}" if entry_fill != entry_ask else ""
+        index_note = (
+            f"  [{n_lots} lots x {lot} = {total_qty} units"
+            f"  budget Rs {index_budget_rs:,.0f}"
+            f"  deployed Rs {total_cost:,.0f}]"
+        ) if is_index else ""
+        slip_note = (
+            f"  ask {entry_ask:.2f} -> fill {entry_fill:.2f}"
+            if entry_fill != entry_ask else ""
+        )
         self.log(
-            f"  📋 PAPER OPEN"
-            f"  {sig.side} {sig.stock.symbol}  {opt['name']}"
-            f"  entry {entry_fill:.2f}{slippage_note}"
-            f"  SL {pos.stop_px:.2f} (−Rs {actual_loss:,.0f} actual · stop {loss_pu_pct:.1f}% of premium)"
-            f"  TGT {pos.profit_target_px:.2f} (+Rs {self.profit_target_rs:,.0f})"
-            f"  → trail Rs {self.trail_step_rs:,.0f}/step after TGT"
-            f"  lot {lot}  cost Rs {cost_rs:,.0f}  rank {sig.rank:.1f}  {pref}  [{eq}]"
+            f"  PAPER OPEN  {sig.side} {sig.stock.symbol}  {opt['name']}"
+            f"  entry {entry_fill:.2f}{slip_note}"
+            f"  SL {final_stop:.2f}"
+            f" (-Rs {planned_risk:,.0f} / budget Rs {max_loss_per_trade:,.0f}  stop {stop_dist_pct:.1f}%)"
+            f"  TGT {pos.profit_target_px:.2f}"
+            f"{index_note}"
+            f"  lot {total_qty}  cost Rs {total_cost:,.0f}"
+            f"  rank {sig.rank:.1f}  {pref}  [{eq}]"
             f"  |  capital Rs {self.capital:,.0f}"
+            + (f"  sig={signal_id[:8]}" if signal_id else "")
         )
 
     # ── session end ───────────────────────────────────────────────────────────────
@@ -1166,7 +1473,13 @@ class PaperTrader:
                 "exit_slippage_pct"      : self.cfg.paper_exit_slippage_pct,
                 "max_quote_age_s"        : self.cfg.paper_max_quote_age_s,
                 "max_aggregate_risk_rs"  : self.cfg.paper_max_aggregate_risk_rs,
+                "max_loss_per_trade_rs"  : self.cfg.paper_max_loss_per_trade_rs,
+                "max_daily_loss_rs"      : self._max_daily_loss_rs,
+                "index_position_budget_rs": self.cfg.index_position_budget_rs,
             },
+            # Signal deduplication stats (Phase 2)
+            "signal_dedup"       : self._signal_registry.stats(),
+            "daily_net_pnl_rs"   : round(self._daily_net_pnl_rs, 2),
         }
 
     def write(self, now: pd.Timestamp, active: dict, recent: list) -> None:
@@ -1233,6 +1546,14 @@ class PaperTrader:
                 "max_risk_rs"     : f"{max(0.0, (pos.entry_px - pos.stop_px) * pos.lot_size):.0f}",
                 "execution_quality": pos.execution_quality or ExecutionQuality.LTP_ONLY,
                 "simulator_id"    : "LIVE_PAPER_v1",
+                # Phase 2 fields
+                "signal_id"       : pos.signal_id or "",
+                "planned_risk_rs" : f"{pos.planned_risk_rs:.0f}",
+                "risk_budget_rs"  : f"{pos.risk_budget_rs:.0f}",
+                "signal_stop_px"  : f"{pos.signal_stop_px:.2f}",
+                "risk_cap_stop_px": f"{pos.risk_cap_stop_px:.2f}",
+                "n_lots"          : pos.n_lots,
+                "is_index_trade"  : "1" if pos.is_index_trade else "0",
             })
 
         with path.open("w", newline="") as f:

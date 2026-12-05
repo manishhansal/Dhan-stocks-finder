@@ -429,16 +429,17 @@ class DailyLossLimitTests(unittest.TestCase):
         """When total losses exceed paper_max_daily_loss_pct of starting capital,
         _try_open_positions must return immediately without opening any new position."""
         with tempfile.TemporaryDirectory() as d:
-            # 0.5% limit on 75k = Rs 375. Close at a price far below stop to exceed this.
-            cfg = Config(paper_max_daily_loss_pct=0.5)
+            # Phase 2: hard Rs 5,000 daily loss limit (overrides pct-based setting).
+            # A Rs 5,000 loss exactly hits the new hard limit.
+            cfg = Config(paper_max_daily_loss_rs=5000.0)
             trader = PaperTrader(cfg, out_dir=Path(d))
             # Simulate a closed losing trade: entry 20, exit at 10 → loss = Rs 5000
             pos = _make_pos(entry_px=20.0, lot=500)
             pos.close(10.0, NOW, PaperOutcome.STOP_HIT, trade_costs_rs=0.0)
             trader.closed.append(pos)
             trader.total_pnl_rs += pos.pnl_rs   # -5000 Rs
-            # Verify the daily loss exceeds the limit (Rs 375)
-            self.assertGreater(trader._daily_loss_rs, trader._max_daily_loss_rs)
+            # Rs 5,000 loss must meet the Rs 5,000 hard limit
+            self.assertGreaterEqual(trader._daily_loss_rs, trader._max_daily_loss_rs)
             self.assertTrue(trader._daily_limit_breached)
             # Trying to open new positions should do nothing
             before = trader._open_count

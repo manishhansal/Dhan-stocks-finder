@@ -17,6 +17,7 @@ import json
 import math
 import sys
 import time
+import uuid as _uuid
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -316,6 +317,7 @@ class LiveSignal:
     last_pass: pd.Timestamp | None = None
     ended: pd.Timestamp | None = None
     t1_latch: T1Latch = T1Latch.UNSEEN
+    signal_id: str = ""    # stable UUID assigned at first confirmation; preserved on revival
 
 
 def underlying_plan(side: str, ltp: float, ctx: Ctx, snaps: deque, now: pd.Timestamp, cfg: Config) -> dict:
@@ -694,10 +696,12 @@ class LiveEngine:
                     if prior.status == LivePositionStatus.FADED:
                         prior.status = LivePositionStatus.ACTIVE
                     sig = prior
+                    # signal_id is preserved from the original signal (revival, not a new lifecycle)
                 else:
                     q = self.quotes[u.symbol]
                     sig = LiveSignal(side=ev.side, stock=u, detected=now, entry_px=q.ltp,
-                                     plan=underlying_plan(ev.side, q.ltp, ctx, self.snaps[u.symbol], now, cfg), ev=ev)
+                                     plan=underlying_plan(ev.side, q.ltp, ctx, self.snaps[u.symbol], now, cfg), ev=ev,
+                                     signal_id=str(_uuid.uuid4()))   # new lifecycle → new stable ID
                 self.active[key] = sig
                 # Critical fix: a prior "no liquid strike" should not permanently block a stock.
                 # Remove it from dropped so attach_options re-attempts a fresh option lookup
