@@ -1,0 +1,32 @@
+{
+  "schema_version": "3.0",
+  "run_id": "20261206_001740_PROD_current_product_2ccb31d_c41456b5",
+  "status": "COMPLETED",
+  "strategy_version": "QuantEdge v2.0R/1.5R-3.0R",
+  "git_sha": "2ccb31dcbeebd5624524d7ce3860b01ff5bf2d5c",
+  "created_at": "2026-12-06T00:17:40.377002",
+  "variant_name": "PROD current production rules",
+  "cost_multiplier": 1.0,
+  "data_range": {
+    "start_date": "2026-10-06",
+    "end_date": "2026-12-04",
+    "sessions": 42,
+    "instruments": 221,
+    "is_sessions": 26,
+    "oos_sessions": 16,
+    "split_day": "2026-11-12"
+  },
+  "is_sample": false,
+  "sample_warning": "",
+  "data_quality": {
+    "note": "Backtester uses underlying future candles + estimated option cost model. Real option OHLC is NOT available from the Dhan historical API. P&L is in R-multiples on the underlying future, not on actual option premium. Entry/exit at candle open/close prices; real option fills differ due to gamma, theta, bid-ask spread, and liquidity. Results are labelled DATA_INCOMPLETE where option OHLC would be required.",
+    "sessions_expected": 42,
+    "sessions_complete": 42,
+    "pct_complete": 100.0,
+    "missing_option_data": "ALL (not downloaded \u2014 estimated cost model used)",
+    "option_ohlc_available": false,
+    "underlying_ohlc_available": true,
+    "cost_model": "estimated flat + theta_per_hour (see COST dict in backtest.py)",
+    "accuracy_note": "Index signals: moderate confidence (tighter spreads, weekly expiries). Stock signals: lower confidence (wider spreads, less liquid strikes). Do not promote a strategy based on in-sample performance alone."
+  }
+}

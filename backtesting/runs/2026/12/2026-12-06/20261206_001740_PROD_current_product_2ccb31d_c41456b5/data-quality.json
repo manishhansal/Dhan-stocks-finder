@@ -1,0 +1,35 @@
+{
+  "schema_version": "3.0",
+  "run_id": "20261206_001740_PROD_current_product_2ccb31d_c41456b5",
+  "data_quality_summary": {
+    "note": "Backtester uses underlying future candles + estimated option cost model. Real option OHLC is NOT available from the Dhan historical API. P&L is in R-multiples on the underlying future, not on actual option premium. Entry/exit at candle open/close prices; real option fills differ due to gamma, theta, bid-ask spread, and liquidity. Results are labelled DATA_INCOMPLETE where option OHLC would be required.",
+    "sessions_expected": 42,
+    "sessions_complete": 42,
+    "pct_complete": 100.0,
+    "missing_option_data": "ALL (not downloaded \u2014 estimated cost model used)",
+    "option_ohlc_available": false,
+    "underlying_ohlc_available": true,
+    "cost_model": "estimated flat + theta_per_hour (see COST dict in backtest.py)",
+    "accuracy_note": "Index signals: moderate confidence (tighter spreads, weekly expiries). Stock signals: lower confidence (wider spreads, less liquid strikes). Do not promote a strategy based on in-sample performance alone."
+  },
+  "cost_model_parameters": {
+    "STOCK": {
+      "fixed_r": 0.00066,
+      "theta_hr_r": 0.0002,
+      "note": "Estimated bid-ask + brokerage + taxes, converted through delta ~0.55"
+    },
+    "INDEX": {
+      "fixed_r": 0.0003,
+      "theta_hr_r": 0.00025,
+      "note": "Tighter spreads for index options"
+    }
+  },
+  "limitations": [
+    "No real option OHLC data \u2014 Dhan historical API does not provide option candles.",
+    "Entry/exit simulated at underlying future open/close; actual option fills differ.",
+    "Stop gaps are not modelled (stop assumed filled at stop price).",
+    "Corporate actions and lot size changes are not modelled.",
+    "December contract uses next-month future (thinner liquidity pre-rollover)."
+  ],
+  "reliability_grade": "INDICATIVE_ONLY"
+}
