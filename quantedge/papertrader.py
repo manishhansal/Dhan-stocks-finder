@@ -1064,7 +1064,19 @@ class PaperTrader:
                 break
 
     def _passes_quality_gates(self, sig) -> bool:
-        """Shared quality check used by both _rank_signals and _update_pending."""
+        """Shared quality check used by both _rank_signals and _update_pending.
+
+        Phase 3 addition: when paper_require_opt_quality=True (default), entry
+        requires opt_quality to be ABOVE_VWAP or SHORT_COVERING_BLAST whenever
+        the option's exchange VWAP is known (> 0).
+
+        UNKNOWN is allowed only when option_vwap is None/0 (VWAP not yet published
+        — typical in the opening minutes before the option has sufficient volume).
+
+        Evidence: Dec 04 — MARUTI (−₹2,428) and HINDUNILVR (−₹3,870) both had
+        blank opt_quality while every winning trade had ABOVE_VWAP or SC_BLAST.
+        Adding this gate blocks both losers and costs zero wins.
+        """
         if not sig.ev.passes:                               return False
         if sig.opt_quality == OptionQuality.BUYER_TRAP:    return False
         if sig.ev.rvol < MIN_RVOL:                         return False
@@ -1072,6 +1084,16 @@ class PaperTrader:
         if opt.get("spread_pct", 999) > MAX_SPREAD_PCT:    return False
         if opt.get("oi", 0) < MIN_OI_LOTS * opt.get("lot", 1): return False
         if sig.rank < MIN_RANK:                             return False
+
+        # Phase 3: option quality gate
+        if self.cfg.paper_require_opt_quality:
+            opt_vwap = getattr(sig, "option_vwap", None)
+            vwap_known = opt_vwap is not None and float(opt_vwap or 0) > 0
+            if vwap_known:
+                allowed = (OptionQuality.ABOVE_VWAP, OptionQuality.SHORT_COVERING_BLAST)
+                if sig.opt_quality not in allowed:
+                    return False
+
         return True
 
     def _rank_signals(self, active: dict, now: pd.Timestamp) -> list:
@@ -1095,6 +1117,13 @@ class PaperTrader:
             if opt.get("spread_pct", 999) > MAX_SPREAD_PCT:        continue
             if opt.get("oi", 0) < MIN_OI_LOTS * opt["lot"]:        continue
             if sig.rank < MIN_RANK:                                 continue
+            # Phase 3: option quality gate (mirrors _passes_quality_gates)
+            if self.cfg.paper_require_opt_quality:
+                _vwap = getattr(sig, "option_vwap", None)
+                if _vwap is not None and float(_vwap or 0) > 0:
+                    if sig.opt_quality not in (OptionQuality.ABOVE_VWAP,
+                                                OptionQuality.SHORT_COVERING_BLAST):
+                        continue
             result.append(sig)
         # Prioritise quality: SHORT_COVERING_BLAST > others, then rank
         def sort_key(s):
@@ -1294,6 +1323,18 @@ class PaperTrader:
             )
             return
 
+        # 0a2. Buyer-trap check — also enforced defensively inside _open()
+        # so it fires even when called directly (bypassing _rank_signals).
+        if sig.opt_quality == OptionQuality.BUYER_TRAP:
+            self.log(
+                f"  PAPER SKIP [BUYER_TRAP]  {sig.side} {sig.stock.symbol}"
+                f"  — option below its session VWAP (institutional selling)"
+            )
+            self._signal_registry.add_audit(
+                signal_id, sig.stock.symbol, sig.side,
+                "REJECTED", EntryRejectionReason.INVALID_OPTION, now=now)
+            return
+
         # 0b. Phase 3 B1: Missing signal_id audit (never silently bypass dedup)
         if not signal_id:
             self._signal_registry.add_audit(
@@ -1305,6 +1346,27 @@ class PaperTrader:
                 f"  PAPER WARN [MISSING_SIGNAL_ID]"
                 f"  {sig.side} {sig.stock.symbol}  — entry proceeds but cannot be deduped"
             )
+
+        # 0c. Phase 3: Option quality gate (audit-visible rejection)
+        # Requires ABOVE_VWAP or SHORT_COVERING_BLAST when the exchange option VWAP
+        # is published (> 0).  UNKNOWN is allowed when VWAP is unavailable (early
+        # session) so we never miss the opening move on a valid signal.
+        if self.cfg.paper_require_opt_quality:
+            _opt_vwap = getattr(sig, "option_vwap", None)
+            _vwap_known = _opt_vwap is not None and float(_opt_vwap or 0) > 0
+            if _vwap_known:
+                _allowed = (OptionQuality.ABOVE_VWAP, OptionQuality.SHORT_COVERING_BLAST)
+                if sig.opt_quality not in _allowed:
+                    self.log(
+                        f"  PAPER SKIP [NO_OPT_QUALITY: quality={sig.opt_quality or 'UNKNOWN'}"
+                        f"  option_vwap={_opt_vwap:.2f}]"
+                        f"  {sig.side} {sig.stock.symbol}"
+                        f"  — require ABOVE_VWAP or SC_BLAST, got {sig.opt_quality or 'UNKNOWN'}"
+                    )
+                    self._signal_registry.add_audit(
+                        signal_id, sig.stock.symbol, sig.side,
+                        "REJECTED", EntryRejectionReason.NO_OPT_QUALITY, now=now)
+                    return
 
         # 1. Entry fill with configurable slippage
         slippage_rs_pu = entry_ask * self.cfg.paper_entry_slippage_pct / 100.0
@@ -1742,6 +1804,7 @@ class PaperTrader:
                 "max_aggregate_risk_rs"  : self.cfg.paper_max_aggregate_risk_rs,
                 "max_loss_per_trade_rs"  : self.cfg.paper_max_loss_per_trade_rs,
                 "max_net_risk_per_trade_rs": self.cfg.paper_max_net_risk_per_trade_rs,
+                "require_opt_quality"    : self.cfg.paper_require_opt_quality,
                 "max_daily_loss_rs"      : self._max_daily_loss_rs,
                 "index_position_budget_rs": self.cfg.index_position_budget_rs,
             },

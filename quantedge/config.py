@@ -177,6 +177,15 @@ class Config:
     opt_wall_oi_guard: bool = True     # penalise when OI is RISING at the opposing wall (institutional selling)
     live_opt_vwap_gate: bool = True    # live engine: flag/downgrade option that is below its own session VWAP
 
+    # Phase 3: paper-trade entry quality gate
+    # Requires opt_quality to be ABOVE_VWAP or SHORT_COVERING_BLAST when the
+    # option's exchange VWAP is known (> 0).  UNKNOWN is allowed only when VWAP
+    # is unavailable (early session, option not yet tracked).
+    # Evidence: Dec 04 — MARUTI and HINDUNILVR both had blank opt_quality and
+    # produced the two largest losses (₹-2,428, ₹-3,870).  Every winning trade
+    # had ABOVE_VWAP or SHORT_COVERING_BLAST.  This gate costs zero wins.
+    paper_require_opt_quality: bool = True
+
     # live engine (market-quote polling; "highly active" signals)
     live_poll_s: float = 5.0          # quote poll interval (Dhan quote API allows 1 call/s)
     live_window_s: int = 180          # momentum / volume / OI measured over the last 3 minutes
