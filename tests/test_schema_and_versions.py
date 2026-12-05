@@ -239,6 +239,8 @@ class DashboardBuildStateTests(unittest.TestCase):
             state = build_state(out_dir=Path(d), now=datetime.now(IST_ZI))
             self.assertIsNotNone(state)
             self.assertFalse(state.get("has_data", True))
+            # Paper is None when file is absent
+            self.assertIsNone(state.get("paper"))
 
     def test_build_state_reads_paper_journal(self):
         """When paper_journal.csv exists, build_state() populates paper_journal."""
@@ -285,6 +287,7 @@ class DashboardBuildStateTests(unittest.TestCase):
             tmp = Path(d)
             (tmp / "paper_trades.json").write_text("{corrupt json[[[")
             state = build_state(out_dir=tmp, now=datetime.now(IST_ZI))
+            # _read_json returns None on parse failure
             self.assertIsNone(state.get("paper"))
 
     def test_build_state_reconciliation_status_exposed(self):
@@ -292,7 +295,6 @@ class DashboardBuildStateTests(unittest.TestCase):
         from quantedge.dashboard import build_state
         with tempfile.TemporaryDirectory() as d:
             tmp = Path(d)
-            # Write paper_trades.json with a reconciliation_status block
             payload = {
                 "asof": REAL_TODAY + " 11:00:00",
                 "starting_capital": STARTING_CAPITAL,
@@ -304,6 +306,78 @@ class DashboardBuildStateTests(unittest.TestCase):
             recon = (state.get("paper") or {}).get("reconciliation_status")
             self.assertIsNotNone(recon)
             self.assertTrue(recon.get("ok"))
+
+    def test_build_state_forwards_coverage_fields_from_live_state(self):
+        """When live_state.json is fresh, build_state() must forward all coverage/health fields."""
+        from quantedge.dashboard import build_state
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            # Write a signals file so has_data=True and state["day"] is set
+            sig_day = REAL_TODAY.replace("-", "")
+            sig_time = "1100"
+            sig = {"asof": f"{REAL_TODAY} 11:00:00", "LONG": [], "SHORT": [], "INDEX": []}
+            (tmp / f"signals_{sig_day}_{sig_time}.json").write_text(json.dumps(sig))
+
+            # Write live_state.json with the new coverage fields
+            live_state = {
+                "asof"               : f"{REAL_TODAY} 11:05:00",
+                "engine"             : "live",
+                "universe_size"      : 220,
+                "last_poll_received" : 215,
+                "last_poll_usable"   : 210,
+                "ctx_loaded"         : 198,
+                "scanned"            : 198,
+                "usable"             : 210,
+                "skipped"            : 22,
+                "errors"             : 0,
+                "feed_health"        : {"stale_count": 0, "healthy": True, "no_quote_count": 0},
+                "feed_age_s"         : 2.1,
+                "feed_mode"          : "websocket",
+                "stats"              : {"polls": 42},
+                "LONG": [], "SHORT": [], "INDEX": [], "index_watch": [], "recent": [],
+                "mood": None, "no_option_reason": {},
+            }
+            live_path = tmp / "live_state.json"
+            live_path.write_text(json.dumps(live_state))
+
+            # live_state.json must be newer than the signals file
+            import time as _time
+            _time.sleep(0.01)
+            live_path.touch()
+
+            state = build_state(out_dir=tmp, now=datetime.now(IST_ZI))
+
+            # All coverage fields must be forwarded
+            self.assertEqual(state.get("universe_size"),       220)
+            self.assertEqual(state.get("last_poll_received"),  215)
+            self.assertEqual(state.get("last_poll_usable"),    210)
+            self.assertEqual(state.get("ctx_loaded"),          198)
+            self.assertAlmostEqual(state.get("feed_age_s"),    2.1, delta=0.01)
+            self.assertEqual(state.get("feed_mode"),           "websocket")
+            fh = state.get("feed_health")
+            self.assertIsNotNone(fh, "feed_health must be forwarded")
+            self.assertEqual(fh.get("stale_count"), 0)
+            self.assertTrue(fh.get("healthy"))
+
+    def test_build_state_reads_paper_json_exactly_once(self):
+        """paper_trades.json must be read only once (no duplicate assignment)."""
+        from quantedge.dashboard import build_state
+        import unittest.mock as mock
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            payload = {"asof": REAL_TODAY + " 11:00:00", "total_pnl_rs": 0, "strategy_version": "v2.0"}
+            (tmp / "paper_trades.json").write_text(json.dumps(payload))
+            # Patch _read_json to count calls
+            original_read = __import__("quantedge.dashboard", fromlist=["_read_json"])._read_json
+            call_count = {"n": 0}
+            def counting_read(p):
+                if p.name == "paper_trades.json":
+                    call_count["n"] += 1
+                return original_read(p)
+            with mock.patch("quantedge.dashboard._read_json", side_effect=counting_read):
+                build_state(out_dir=tmp, now=datetime.now(IST_ZI))
+            self.assertEqual(call_count["n"], 1,
+                f"paper_trades.json read {call_count['n']} times, expected 1")
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -396,6 +470,101 @@ class StartupReconciliationTests(unittest.TestCase):
             pnl_after = trader.total_pnl_rs
             self.assertEqual(pnl_before, pnl_after,
                 "reconcile() must not modify total_pnl_rs")
+
+
+class OpenPositionAuditFieldsTests(unittest.TestCase):
+    """summary() open_positions must include entry_ask_recorded and entry_fill."""
+
+    def test_open_positions_includes_entry_ask_recorded(self):
+        """When entry_ask_recorded is set, summary() must expose it in open_positions."""
+        with tempfile.TemporaryDirectory() as d:
+            t = PaperTrader(Config(), Path(d))
+            pos = PaperPosition(
+                side="LONG", symbol="TEST", contract_name="X",
+                security_id="1",
+                entry_time=NOW,
+                entry_px=20.10,       # fill = ask + 0.10 slippage
+                lot_size=500, cost_rs=10050.0,
+                profit_target_rs=1500.0, loss_limit_rs=1000.0,
+                profit_target_px=23.10, stop_px=18.0, trail_step_rs=300.0,
+                entry_ask_recorded=20.0,   # original ask
+                entry_fill=20.10,
+                execution_quality="LIVE_BOOK_VALID",
+            )
+            t.capital -= pos.cost_rs
+            t.positions.append(pos)
+            summary = t.summary(NOW, {}, [])
+            self.assertEqual(len(summary["open_positions"]), 1)
+            op = summary["open_positions"][0]
+            self.assertAlmostEqual(op["entry_ask_recorded"], 20.0, delta=0.01)
+            self.assertAlmostEqual(op["entry_fill"], 20.10, delta=0.01)
+
+    def test_open_positions_entry_fill_defaults_to_entry_px_when_unset(self):
+        """If entry_fill is 0 (old position), entry_fill in summary falls back to entry_px."""
+        with tempfile.TemporaryDirectory() as d:
+            t = PaperTrader(Config(), Path(d))
+            pos = PaperPosition(
+                side="LONG", symbol="TEST", contract_name="X",
+                security_id="1", entry_time=NOW,
+                entry_px=20.0, lot_size=500, cost_rs=10000.0,
+                profit_target_rs=1500.0, loss_limit_rs=1000.0,
+                profit_target_px=23.0, stop_px=18.0, trail_step_rs=300.0,
+                # entry_fill defaults to 0.0 (not set, old-schema position)
+            )
+            t.capital -= pos.cost_rs
+            t.positions.append(pos)
+            summary = t.summary(NOW, {}, [])
+            op = summary["open_positions"][0]
+            # entry_fill should fall back to entry_px when it's 0.0
+            self.assertAlmostEqual(op["entry_fill"], 20.0, delta=0.01)
+
+    def test_extrasaction_ignore_on_dict_writer(self):
+        """DictWriter must not raise on rows with keys outside PAPER_JOURNAL_FIELDS."""
+        import csv as _csv
+        import io
+        # Simulate an old-schema row with an EXTRA unknown key
+        old_row = {f: "" for f in PAPER_JOURNAL_FIELDS[:8]}
+        old_row["UNKNOWN_FUTURE_FIELD"] = "some_value"
+        buf = io.StringIO()
+        try:
+            w = _csv.DictWriter(buf, fieldnames=PAPER_JOURNAL_FIELDS,
+                                restval="", extrasaction="ignore")
+            w.writeheader()
+            w.writerow(old_row)
+            # Also verify that write() uses extrasaction="ignore"
+            with tempfile.TemporaryDirectory() as d:
+                t = PaperTrader(Config(), Path(d))
+                pos = PaperPosition(
+                    side="LONG", symbol="X", contract_name="Y",
+                    security_id="1", entry_time=NOW,
+                    entry_px=20.0, lot_size=500, cost_rs=10000.0,
+                    profit_target_rs=1500.0, loss_limit_rs=1000.0,
+                    profit_target_px=23.0, stop_px=18.0, trail_step_rs=300.0,
+                    trade_id="extrasaction_test",
+                )
+                pos.close(23.0, NOW, PaperOutcome.TARGET_HIT, 0.0)
+                t.closed.append(pos)
+                t.total_pnl_rs += pos.pnl_rs
+                t.capital = t.starting_capital + t.total_pnl_rs
+                # Write once to create journal, then write an extra-key row to prior_other
+                t.write(NOW, {}, [])
+                # Inject an extra key into the existing journal
+                import csv as _csv2
+                rows = []
+                with (Path(d) / "paper_journal.csv").open() as f:
+                    rows = list(_csv2.DictReader(f))
+                for r in rows:
+                    r["EXTRA_KEY_FROM_FUTURE"] = "should_be_ignored"
+                # Rewrite with extra key
+                all_fields = PAPER_JOURNAL_FIELDS + ["EXTRA_KEY_FROM_FUTURE"]
+                with (Path(d) / "paper_journal.csv").open("w", newline="") as f:
+                    w2 = _csv2.DictWriter(f, fieldnames=all_fields, restval="")
+                    w2.writeheader()
+                    w2.writerows(rows)
+                # Now t.write() must not crash on the extra-key prior_other rows
+                t.write(NOW + pd.Timedelta(seconds=1), {}, [])
+        except ValueError as e:
+            self.fail(f"DictWriter raised ValueError with extra keys: {e}")
 
 
 if __name__ == "__main__":

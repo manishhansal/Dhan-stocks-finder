@@ -1043,23 +1043,25 @@ class PaperTrader:
             # Include ALL fields required for restart recovery in addition to display fields
             item: dict = {
                 # display fields
-                "side"             : pos.side,
-                "symbol"           : pos.symbol,
-                "contract"         : pos.contract_name,
-                "entry_px"         : round(pos.entry_px, 2),
-                "ltp"              : round(ltp, 2) if ltp else None,
-                "lot"              : pos.lot_size,
-                "cost_rs"          : int(pos.cost_rs),
-                "unrealised_pnl_rs": int(upnl),
-                "profit_target_px" : pos.profit_target_px,
-                "stop_px"          : pos.stop_px,
-                "max_risk_rs"      : round(max(0.0, (pos.entry_px - pos.stop_px) * pos.lot_size)),
-                "phase"            : pos.phase,
-                "rank"             : round(pos.rank, 1),
-                "quality"          : pos.quality,
-                "execution_quality": pos.execution_quality,
-                "quote_age_s"      : self._get_quote_age_s(pos.security_id, now) if pos.security_id else -1,
-                "entry_time"       : pos.entry_time.strftime("%H:%M:%S"),
+                "side"               : pos.side,
+                "symbol"             : pos.symbol,
+                "contract"           : pos.contract_name,
+                "entry_px"           : round(pos.entry_px, 2),
+                "entry_ask_recorded" : round(pos.entry_ask_recorded, 2) if pos.entry_ask_recorded else None,
+                "entry_fill"         : round(pos.entry_fill, 2) if pos.entry_fill else round(pos.entry_px, 2),
+                "ltp"                : round(ltp, 2) if ltp else None,
+                "lot"                : pos.lot_size,
+                "cost_rs"            : int(pos.cost_rs),
+                "unrealised_pnl_rs"  : int(upnl),
+                "profit_target_px"   : pos.profit_target_px,
+                "stop_px"            : pos.stop_px,
+                "max_risk_rs"        : round(max(0.0, (pos.entry_px - pos.stop_px) * pos.lot_size)),
+                "phase"              : pos.phase,
+                "rank"               : round(pos.rank, 1),
+                "quality"            : pos.quality,
+                "execution_quality"  : pos.execution_quality,
+                "quote_age_s"        : self._get_quote_age_s(pos.security_id, now) if pos.security_id else -1,
+                "entry_time"         : pos.entry_time.strftime("%H:%M:%S"),
                 # recovery fields — needed by load()
                 "entry_time_iso"   : pos.entry_time.isoformat(),
                 "security_id"      : pos.security_id,
@@ -1234,7 +1236,8 @@ class PaperTrader:
             })
 
         with path.open("w", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=PAPER_JOURNAL_FIELDS, restval="")
+            w = csv.DictWriter(f, fieldnames=PAPER_JOURNAL_FIELDS, restval="",
+                               extrasaction="ignore")  # ignore unknown cols from old schema rows
             w.writeheader()
             w.writerows(prior_other + rows)
 

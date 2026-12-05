@@ -63,9 +63,30 @@ def build_state(out_dir: Path = OUT_DIR, log_file: Path = LOG_FILE, now: datetim
             lj = _read_json(live)
             if lj and lj.get("asof", "")[:10] == state["day"]:
                 latest, asof = lj, lj.get("asof", "")
-                state.update({"asof": asof, "mood": lj.get("mood"), "LONG": lj.get("LONG", []),
-                              "SHORT": lj.get("SHORT", []), "dropped": lj.get("no_option_reason", {}),
-                              "usable": lj.get("usable"), "scanned": lj.get("scanned")})
+                # Forward every useful field from live_state.json so the dashboard
+                # health panel, coverage pill, and feed status have real data.
+                state.update({
+                    "asof"               : asof,
+                    "mood"               : lj.get("mood"),
+                    "LONG"               : lj.get("LONG", []),
+                    "SHORT"              : lj.get("SHORT", []),
+                    "dropped"            : lj.get("no_option_reason", {}),
+                    # Legacy coverage fields (kept for backward compat)
+                    "usable"             : lj.get("usable"),
+                    "scanned"            : lj.get("scanned"),
+                    # Phase E: detailed coverage metrics
+                    "universe_size"      : lj.get("universe_size"),
+                    "last_poll_received" : lj.get("last_poll_received"),
+                    "last_poll_usable"   : lj.get("last_poll_usable"),
+                    "ctx_loaded"         : lj.get("ctx_loaded"),
+                    # Phase E/C: feed health and latency
+                    "feed_health"        : lj.get("feed_health"),
+                    "feed_age_s"         : lj.get("feed_age_s"),
+                    "feed_mode"          : lj.get("feed_mode"),
+                    # Scan performance stats
+                    "stats"              : lj.get("stats"),
+                    "candle_queue"       : lj.get("candle_queue"),
+                })
         state["INDEX"] = latest.get("INDEX", [])
         state["index_watch"] = latest.get("index_watch", [])
         state["engine"] = latest.get("engine", "candle")
@@ -105,20 +126,7 @@ def build_state(out_dir: Path = OUT_DIR, log_file: Path = LOG_FILE, now: datetim
                         "stats_today": journal_stats([r for r in rows if r["date"] == today])}
 
     # ── paper trader state ────────────────────────────────────────────────────────
-    pp = out_dir / "paper_trades.json"
-    state["paper"] = None
-    if pp.exists():
-        try:
-            state["paper"] = json.loads(pp.read_text())
-        except (OSError, ValueError):
-            state["paper"] = None
-
-    try:
-        state["log_tail"] = log_file.read_text(errors="replace").splitlines()[-40:]
-    except OSError:
-        state["log_tail"] = []
-
-    # ── paper trading state ───────────────────────────────────────────────────────
+    # Read paper_trades.json once; _read_json returns None on missing/corrupt file.
     paper_path = out_dir / "paper_trades.json"
     state["paper"] = _read_json(paper_path)
     # paper journal stats — today filter: use state["day"] if set, else today's date
@@ -133,6 +141,11 @@ def build_state(out_dir: Path = OUT_DIR, log_file: Path = LOG_FILE, now: datetim
         except OSError:
             pass
     # ─────────────────────────────────────────────────────────────────────────────
+
+    try:
+        state["log_tail"] = log_file.read_text(errors="replace").splitlines()[-40:]
+    except OSError:
+        state["log_tail"] = []
 
     return state
 
