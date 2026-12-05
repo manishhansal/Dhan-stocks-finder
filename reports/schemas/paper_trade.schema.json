@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "QuantEdge Paper Trade Event",
+  "version": "3.0",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "event_id",
+    "trade_id",
+    "signal_id",
+    "symbol",
+    "side",
+    "event_type",
+    "session_date"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string"
+    },
+    "event_id": {
+      "type": "string"
+    },
+    "trade_id": {
+      "type": "string"
+    },
+    "signal_id": {
+      "type": "string"
+    },
+    "symbol": {
+      "type": "string"
+    },
+    "side": {
+      "type": "string",
+      "enum": [
+        "LONG",
+        "SHORT"
+      ]
+    },
+    "event_type": {
+      "type": "string"
+    },
+    "entry_fill": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "planned_risk_rs": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "net_pnl_rs": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "session_date": {
+      "type": "string"
+    }
+  }
+}

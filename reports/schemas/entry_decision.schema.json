@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "QuantEdge Entry Decision",
+  "version": "3.0",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "event_id",
+    "trade_id",
+    "signal_id",
+    "symbol",
+    "side",
+    "decision",
+    "session_date"
+  ]
+}

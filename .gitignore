@@ -19,3 +19,4 @@ __pycache__/
 
 # Archives in legacy
 *.zip
+dashboard/node_modules

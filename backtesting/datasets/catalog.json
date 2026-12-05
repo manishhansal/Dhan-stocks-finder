@@ -1,0 +1,13 @@
+{
+  "schema_version": "3.0",
+  "description": "Available backtesting datasets",
+  "datasets": [],
+  "note": "Datasets are populated by 'python -m quantedge.backtest --download'",
+  "cache_location": ".cache/bt/",
+  "data_limitations": [
+    "Only underlying future OHLC + OI candles are stored; option OHLC is not available.",
+    "Backtester uses an estimated cost model; actual option premium P&L will differ.",
+    "December contract has thinner liquidity before the November rollover.",
+    "Corporate actions and lot size changes are not modelled."
+  ]
+}

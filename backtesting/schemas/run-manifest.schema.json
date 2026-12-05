@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "QuantEdge Backtest Run Manifest",
+  "version": "3.0",
+  "type": "object",
+  "required": ["run_id", "status", "strategy_version", "git_sha", "created_at", "data_range"],
+  "properties": {
+    "run_id":            {"type": "string", "description": "Unique run identifier"},
+    "status":            {"type": "string", "enum": ["RUNNING", "COMPLETED", "FAILED"]},
+    "strategy_version":  {"type": "string"},
+    "git_sha":           {"type": "string"},
+    "created_at":        {"type": "string", "format": "date-time"},
+    "completed_at":      {"type": ["string", "null"], "format": "date-time"},
+    "data_range": {
+      "type": "object",
+      "properties": {
+        "start_date":    {"type": "string"},
+        "end_date":      {"type": "string"},
+        "sessions":      {"type": "integer"},
+        "instruments":   {"type": "integer"}
+      }
+    },
+    "variant_name":      {"type": "string"},
+    "is_sample":         {"type": "boolean", "description": "True when < 30 trades (small sample)"},
+    "data_quality": {
+      "type": "object",
+      "properties": {
+        "sessions_expected":   {"type": "integer"},
+        "sessions_complete":   {"type": "integer"},
+        "pct_complete":        {"type": "number"},
+        "missing_instruments": {"type": "array"}
+      }
+    }
+  }
+}

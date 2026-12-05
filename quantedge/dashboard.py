@@ -1,23 +1,38 @@
-"""Local, read-only dashboard. Reads the scanner's out/ files and logs; makes no Dhan calls and holds no credentials.
+"""Local, read-only dashboard server for QuantEdge.
 
+Serves the React frontend build and provides a comprehensive REST API
+for the trading dashboard. Makes no Dhan API calls and holds no credentials.
+
+Usage:
     python -m quantedge.dashboard            # http://127.0.0.1:8080
+    python -m quantedge.dashboard --port 9090
 """
 from __future__ import annotations
 
 import argparse
 import csv
 import json
+import os
 import re
 import sys
-from datetime import datetime
+import threading
+import time
+from datetime import datetime, date as _date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from queue import Empty, Queue
+from typing import Any
+from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT_DIR = ROOT / "out"
 LOG_FILE = ROOT / "logs" / "quantedge.log"
 HTML_FILE = Path(__file__).resolve().parent / "dashboard.html"
+REPORTS_ROOT = ROOT / "reports"
+BACKTEST_ROOT = ROOT / "backtesting"
+# React build output — served when it exists
+REACT_BUILD_DIR = ROOT / "dashboard" / "dist"
 IST = ZoneInfo("Asia/Kolkata")
 _FILE_RE = re.compile(r"signals_(\d{8})_(\d{4}|\d{6})\.json$")
 
@@ -150,6 +165,168 @@ def build_state(out_dir: Path = OUT_DIR, log_file: Path = LOG_FILE, now: datetim
     return state
 
 
+# ---------------------------------------------------------------------------
+# API helper functions
+# ---------------------------------------------------------------------------
+
+def _market_status() -> str:
+    now = datetime.now(IST)
+    t = now.hour * 60 + now.minute
+    if now.weekday() >= 5:
+        return "CLOSED_WEEKEND"
+    if t < 9 * 60:
+        return "PRE_MARKET"
+    if t < 9 * 60 + 15:
+        return "PRE_OPEN"
+    if t <= 15 * 60 + 30:
+        return "OPEN"
+    return "CLOSED"
+
+
+def _mime(ext: str) -> str:
+    return {
+        ".html": "text/html; charset=utf-8", ".js": "application/javascript",
+        ".css": "text/css", ".json": "application/json", ".ico": "image/x-icon",
+        ".svg": "image/svg+xml", ".png": "image/png", ".woff2": "font/woff2",
+    }.get(ext, "application/octet-stream")
+
+
+def _tail_log(log_file: Path, n: int = 40) -> list[str]:
+    try:
+        return log_file.read_text(errors="replace").splitlines()[-n:]
+    except OSError:
+        return []
+
+
+def _read_paper_journal(out_dir: Path, session_str: str | None) -> list[dict]:
+    path = out_dir / "paper_journal.csv"
+    if not path.exists():
+        return []
+    try:
+        with path.open() as f:
+            rows = list(csv.DictReader(f))
+        if session_str:
+            rows = [r for r in rows if r.get("date") == session_str]
+        return rows
+    except (OSError, csv.Error):
+        return []
+
+
+def _read_signal_history(out_dir: Path, session_str: str) -> dict:
+    day_compact = session_str.replace("-", "")
+    files = sorted(
+        (p for p in out_dir.glob(f"signals_{day_compact}*.json") if _FILE_RE.search(p.name)),
+        key=lambda p: p.name,
+    )
+    history = []
+    for f in files:
+        j = _read_json(f) or {}
+        hhmm = _FILE_RE.search(f.name).group(2)
+        t = f"{hhmm[:2]}:{hhmm[2:4]}"
+        history.append({"time": t, "asof": j.get("asof"), "mood": j.get("mood"),
+                        "LONG": j.get("LONG", []), "SHORT": j.get("SHORT", []),
+                        "INDEX": j.get("INDEX", [])})
+    return {"session_date": session_str, "file_count": len(files), "history": history}
+
+
+def _read_jsonl_report(
+    reports_root: Path, category: str, session_str: str | None, filename: str
+) -> dict:
+    if not session_str:
+        session_str = datetime.now(IST).strftime("%Y-%m-%d")
+    try:
+        d = _date.fromisoformat(session_str)
+    except (ValueError, TypeError):
+        return {"error": f"Invalid date: {session_str}", "events": []}
+    path = (reports_root / category
+            / f"{d.year:04d}" / f"{d.month:02d}" / str(d) / filename)
+    events: list[dict] = []
+    if path.exists():
+        try:
+            with path.open() as f:
+                for line in f:
+                    try:
+                        events.append(json.loads(line))
+                    except ValueError:
+                        pass
+        except OSError:
+            pass
+    return {"session_date": session_str, "source": str(path),
+            "count": len(events), "events": events}
+
+
+def _list_daily_reports() -> dict:
+    if not REPORTS_ROOT.exists():
+        return {"reports": []}
+    reports = []
+    daily_dir = REPORTS_ROOT / "daily"
+    if daily_dir.exists():
+        for p in sorted(daily_dir.rglob("daily-report.json"), reverse=True):
+            try:
+                data = json.loads(p.read_text())
+                reports.append({
+                    "session_date": data.get("session_date"),
+                    "total_trades": data.get("total_trades"),
+                    "daily_net_pnl_rs": data.get("daily_net_pnl_rs"),
+                    "win_rate": data.get("win_rate"),
+                    "path": str(p.relative_to(REPORTS_ROOT)),
+                })
+            except (OSError, ValueError):
+                pass
+    return {"total": len(reports), "reports": reports[:90]}
+
+
+def _read_daily_report(session_str: str) -> dict | None:
+    try:
+        d = _date.fromisoformat(session_str)
+    except (ValueError, TypeError):
+        return None
+    path = (REPORTS_ROOT / "daily"
+            / f"{d.year:04d}" / f"{d.month:02d}" / str(d) / "daily-report.json")
+    return _read_json(path)
+
+
+def _find_backtest_run(run_id: str) -> dict | None:
+    if not BACKTEST_ROOT.exists():
+        return None
+    for manifest_path in BACKTEST_ROOT.rglob("manifest.json"):
+        try:
+            m = json.loads(manifest_path.read_text())
+            if m.get("run_id") == run_id:
+                run_dir = manifest_path.parent
+                result: dict = {"manifest": m}
+                for name in ("metrics.json", "configuration.json",
+                             "walk-forward.json", "data-quality.json"):
+                    p = run_dir / name
+                    if p.exists():
+                        result[name.replace(".json", "").replace("-", "_")] = _read_json(p)
+                return result
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def _to_csv(rows: list[dict]) -> str:
+    if not rows:
+        return ""
+    import io
+    buf = io.StringIO()
+    w = csv.DictWriter(buf, fieldnames=list(rows[0].keys()), extrasaction="ignore")
+    w.writeheader()
+    w.writerows(rows)
+    return buf.getvalue()
+
+
+_FALLBACK_HTML = b"""<!doctype html>
+<html><head><meta charset=utf-8><title>QuantEdge Dashboard</title>
+<style>body{background:#0e1116;color:#e6edf3;font-family:sans-serif;padding:40px}
+h1{color:#58a6ff}code{color:#2ea043}a{color:#58a6ff}</style></head>
+<body><h1>QuantEdge Dashboard</h1>
+<p>API: <a href="/api/v1/overview">/api/v1/overview</a></p>
+<p>React build not found. Run <code>cd dashboard &amp;&amp; npm run build</code>.</p>
+</body></html>"""
+
+
 class Handler(BaseHTTPRequestHandler):
     out_dir: Path = OUT_DIR
     log_file: Path = LOG_FILE
@@ -159,21 +336,332 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(body)
 
-    def do_GET(self) -> None:                                   # noqa: N802
-        path = self.path.split("?", 1)[0]
-        if path in ("/", "/index.html"):
-            self._send(200, HTML_FILE.read_bytes(), "text/html; charset=utf-8")
-        elif path == "/api/state":
-            self._send(200, json.dumps(build_state(self.out_dir, self.log_file), default=str).encode(),
-                       "application/json")
-        else:
-            self._send(404, b"not found", "text/plain")
+    def _send_json(self, code: int, data: Any) -> None:
+        body = json.dumps(data, default=str).encode()
+        self._send(code, body, "application/json")
 
-    def log_message(self, *args) -> None:                       # keep the terminal quiet
+    def _send_error(self, code: int, message: str) -> None:
+        self._send_json(code, {"error": message, "code": code})
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.end_headers()
+
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        path = parsed.path
+        params = parse_qs(parsed.query)
+
+        # ── Legacy endpoints (backward compat) ───────────────────────────────
+        if path in ("/", "/index.html"):
+            self._serve_frontend()
+            return
+        if path == "/api/state":
+            self._send_json(200, build_state(self.out_dir, self.log_file))
+            return
+
+        # ── New v1 API ────────────────────────────────────────────────────────
+        if path.startswith("/api/v1/"):
+            self._handle_v1(path[8:], params)
+            return
+
+        # ── Static assets (React build or fallback HTML) ─────────────────────
+        if path.startswith("/assets/") and REACT_BUILD_DIR.exists():
+            asset = REACT_BUILD_DIR / path.lstrip("/")
+            if asset.exists() and asset.is_file():
+                ctype = _mime(asset.suffix)
+                self._send(200, asset.read_bytes(), ctype)
+                return
+
+        self._send_error(404, f"Not found: {path}")
+
+    def _serve_frontend(self) -> None:
+        """Serve React build if available, else fall back to legacy dashboard.html."""
+        react_index = REACT_BUILD_DIR / "index.html"
+        if react_index.exists():
+            self._send(200, react_index.read_bytes(), "text/html; charset=utf-8")
+        elif HTML_FILE.exists():
+            self._send(200, HTML_FILE.read_bytes(), "text/html; charset=utf-8")
+        else:
+            self._send(200, _FALLBACK_HTML, "text/html; charset=utf-8")
+
+    def _handle_v1(self, endpoint: str, params: dict) -> None:
+        """Route /api/v1/<endpoint> requests."""
+        out = self.out_dir
+
+        # ── Overview ──────────────────────────────────────────────────────────
+        if endpoint == "overview":
+            state = build_state(out, self.log_file)
+            paper = state.get("paper") or {}
+            self._send_json(200, {
+                "asof"           : state.get("asof"),
+                "session_date"   : state.get("day"),
+                "market_status"  : _market_status(),
+                "feed_mode"      : state.get("feed_mode", "unknown"),
+                "feed_age_s"     : state.get("feed_age_s"),
+                "mood"           : state.get("mood"),
+                "paper"          : {k: paper.get(k) for k in (
+                    "starting_capital", "total_equity_rs", "available_capital",
+                    "deployed_capital", "daily_net_pnl_rs", "net_realised_pnl_rs",
+                    "unrealised_pnl_rs", "total_trades", "wins", "losses",
+                    "win_rate_pct", "profit_factor", "daily_loss_limit_rs",
+                    "daily_limit_active", "strategy_version", "git_sha",
+                )},
+                "open_positions" : paper.get("open_positions", []),
+                "signal_dedup"   : paper.get("signal_dedup"),
+                "universe_size"  : state.get("universe_size"),
+                "ctx_loaded"     : state.get("ctx_loaded"),
+                "usable"         : state.get("usable"),
+                "scanned"        : state.get("scanned"),
+            })
+
+        # ── Market status ─────────────────────────────────────────────────────
+        elif endpoint == "market/status":
+            self._send_json(200, {
+                "asof"         : datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S"),
+                "market_status": _market_status(),
+                "ist_time"     : datetime.now(IST).strftime("%H:%M:%S"),
+                "session_date" : datetime.now(IST).strftime("%Y-%m-%d"),
+            })
+
+        # ── Feed health ───────────────────────────────────────────────────────
+        elif endpoint == "feed/health":
+            state = build_state(out, self.log_file)
+            self._send_json(200, {
+                "asof"            : state.get("asof"),
+                "feed_mode"       : state.get("feed_mode", "unknown"),
+                "feed_age_s"      : state.get("feed_age_s"),
+                "feed_health"     : state.get("feed_health"),
+                "universe_size"   : state.get("universe_size"),
+                "last_poll_received": state.get("last_poll_received"),
+                "last_poll_usable": state.get("last_poll_usable"),
+                "ctx_loaded"      : state.get("ctx_loaded"),
+                "usable"          : state.get("usable"),
+                "scanned"         : state.get("scanned"),
+                "stats"           : state.get("stats"),
+                "candle_queue"    : state.get("candle_queue"),
+                "dropped"         : state.get("dropped", {}),
+            })
+
+        # ── Live signals ─────────────────────────────────────────────────────
+        elif endpoint == "signals/live":
+            state = build_state(out, self.log_file)
+            direction = params.get("direction", [None])[0]
+            symbol = (params.get("symbol", [None])[0] or "").upper()
+            long_sigs  = state.get("LONG", [])
+            short_sigs = state.get("SHORT", [])
+            index_sigs = state.get("INDEX", [])
+            if direction == "LONG":
+                sigs = long_sigs
+            elif direction == "SHORT":
+                sigs = short_sigs
+            elif direction == "INDEX":
+                sigs = index_sigs
+            else:
+                sigs = long_sigs + short_sigs + index_sigs
+            if symbol:
+                sigs = [s for s in sigs if s.get("symbol", "").upper() == symbol]
+            self._send_json(200, {
+                "asof"    : state.get("asof"),
+                "LONG"    : long_sigs,
+                "SHORT"   : short_sigs,
+                "INDEX"   : index_sigs,
+                "signals" : sigs,
+                "total"   : len(sigs),
+                "mood"    : state.get("mood"),
+                "recent"  : state.get("recent", []),
+            })
+
+        # ── Signal history ────────────────────────────────────────────────────
+        elif endpoint == "signals/history":
+            session_str = params.get("date", [None])[0]
+            if not session_str:
+                session_str = datetime.now(IST).strftime("%Y-%m-%d")
+            self._send_json(200, _read_signal_history(out, session_str))
+
+        # ── Paper trading summary ─────────────────────────────────────────────
+        elif endpoint == "paper/summary":
+            self._send_json(200, _read_json(out / "paper_trades.json") or {})
+
+        # ── Open positions ────────────────────────────────────────────────────
+        elif endpoint == "paper/positions/open":
+            paper = _read_json(out / "paper_trades.json") or {}
+            self._send_json(200, {
+                "asof"           : paper.get("asof"),
+                "open_positions" : paper.get("open_positions", []),
+                "daily_net_pnl_rs": paper.get("daily_net_pnl_rs"),
+                "deployed_capital": paper.get("deployed_capital"),
+            })
+
+        # ── Closed positions ──────────────────────────────────────────────────
+        elif endpoint == "paper/positions/closed":
+            page = int((params.get("page", ["1"])[0]) or 1)
+            per_page = int((params.get("per_page", ["50"])[0]) or 50)
+            closed = _read_paper_journal(out, params.get("date", [None])[0])
+            total = len(closed)
+            start = (page - 1) * per_page
+            self._send_json(200, {
+                "total"    : total,
+                "page"     : page,
+                "per_page" : per_page,
+                "trades"   : closed[start: start + per_page],
+            })
+
+        # ── Trade detail ──────────────────────────────────────────────────────
+        elif endpoint.startswith("paper/trades/"):
+            trade_id = endpoint.split("/")[-1]
+            closed = _read_paper_journal(out, None)
+            trade = next((t for t in closed if t.get("trade_id") == trade_id), None)
+            if trade:
+                self._send_json(200, trade)
+            else:
+                self._send_error(404, f"Trade {trade_id} not found")
+
+        # ── Entry decisions ───────────────────────────────────────────────────
+        elif endpoint == "paper/entry-decisions":
+            session_str = params.get("date", [None])[0]
+            self._send_json(200, _read_jsonl_report(
+                REPORTS_ROOT, "paper-trades", session_str, "entry-decisions.jsonl"))
+
+        # ── Risk events ───────────────────────────────────────────────────────
+        elif endpoint == "risk/events":
+            session_str = params.get("date", [None])[0]
+            self._send_json(200, _read_jsonl_report(
+                REPORTS_ROOT, "paper-trades", session_str, "risk-events.jsonl"))
+
+        # ── Risk status ───────────────────────────────────────────────────────
+        elif endpoint == "risk/status":
+            paper = _read_json(out / "paper_trades.json") or {}
+            settings = paper.get("settings", {})
+            self._send_json(200, {
+                "asof"                   : paper.get("asof"),
+                "daily_net_pnl_rs"       : paper.get("daily_net_pnl_rs"),
+                "daily_loss_limit_rs"    : settings.get("max_daily_loss_rs"),
+                "daily_limit_active"     : paper.get("daily_limit_active", False),
+                "remaining_daily_budget" : max(0.0, (settings.get("max_daily_loss_rs") or 5000)
+                                               + (paper.get("daily_net_pnl_rs") or 0)),
+                "open_positions"         : len(paper.get("open_positions", [])),
+                "max_positions"          : settings.get("max_positions"),
+                "max_risk_per_trade_rs"  : settings.get("max_loss_per_trade_rs"),
+                "index_budget_rs"        : settings.get("index_position_budget_rs"),
+                "deployed_capital"       : paper.get("deployed_capital"),
+                "available_capital"      : paper.get("available_capital"),
+                "signal_dedup"           : paper.get("signal_dedup"),
+                "reconciliation_status"  : paper.get("reconciliation_status"),
+                "settings"               : settings,
+            })
+
+        # ── Dedup audit ───────────────────────────────────────────────────────
+        elif endpoint == "audit/deduplication":
+            session_str = params.get("date", [None])[0]
+            self._send_json(200, _read_jsonl_report(
+                REPORTS_ROOT, "audit", session_str, "deduplication.jsonl"))
+
+        # ── Daily reports list ────────────────────────────────────────────────
+        elif endpoint == "reports/list":
+            self._send_json(200, _list_daily_reports())
+
+        # ── Daily report ──────────────────────────────────────────────────────
+        elif endpoint == "reports/daily":
+            session_str = params.get("date", [None])[0]
+            if not session_str:
+                session_str = datetime.now(IST).strftime("%Y-%m-%d")
+            report = _read_daily_report(session_str)
+            if report is None:
+                # Generate on-the-fly from paper_trades.json
+                paper = _read_json(out / "paper_trades.json") or {}
+                self._send_json(200, {"generated": True, "paper_summary": paper,
+                                      "session_date": session_str, "note": "No saved daily report"})
+            else:
+                self._send_json(200, report)
+
+        # ── Report export ─────────────────────────────────────────────────────
+        elif endpoint == "reports/export":
+            fmt = params.get("format", ["json"])[0]
+            session_str = params.get("date", [None])[0]
+            closed = _read_paper_journal(out, session_str)
+            if fmt == "csv":
+                body = _to_csv(closed).encode()
+                self._send(200, body, "text/csv; charset=utf-8")
+            else:
+                self._send_json(200, closed)
+
+        # ── Backtest catalog ──────────────────────────────────────────────────
+        elif endpoint == "backtest/catalog":
+            catalog = _read_json(BACKTEST_ROOT / "catalog.json") or {"runs": []}
+            self._send_json(200, catalog)
+
+        # ── Backtest run detail ───────────────────────────────────────────────
+        elif endpoint.startswith("backtest/runs/"):
+            run_id = endpoint.split("/", 2)[-1]
+            run = _find_backtest_run(run_id)
+            if run:
+                self._send_json(200, run)
+            else:
+                self._send_error(404, f"Backtest run {run_id} not found")
+
+        # ── System configuration ──────────────────────────────────────────────
+        elif endpoint == "config":
+            paper = _read_json(out / "paper_trades.json") or {}
+            self._send_json(200, {
+                "strategy_version": paper.get("strategy_version"),
+                "git_sha"         : paper.get("git_sha"),
+                "settings"        : paper.get("settings", {}),
+                "mode"            : "PAPER_ONLY",
+                "live_orders"     : False,
+                "note"            : "Live order placement is not supported.",
+            })
+
+        # ── System diagnostics ────────────────────────────────────────────────
+        elif endpoint == "diagnostics":
+            paper = _read_json(out / "paper_trades.json") or {}
+            self._send_json(200, {
+                "asof"                 : paper.get("asof"),
+                "reconciliation_status": paper.get("reconciliation_status", {}),
+                "signal_dedup"         : paper.get("signal_dedup", {}),
+                "mode"                 : "PAPER_ONLY",
+                "live_orders"          : False,
+                "reports_root"         : str(REPORTS_ROOT),
+                "backtest_root"        : str(BACKTEST_ROOT),
+                "out_dir"              : str(out),
+                "reports_exist"        : REPORTS_ROOT.exists(),
+                "backtest_exists"      : BACKTEST_ROOT.exists(),
+                "log_tail"             : _tail_log(self.log_file, 20),
+            })
+
+        # ── Index watch ───────────────────────────────────────────────────────
+        elif endpoint == "market/indices":
+            state = build_state(out, self.log_file)
+            self._send_json(200, {
+                "asof"        : state.get("asof"),
+                "index_watch" : state.get("index_watch", []),
+                "mood"        : state.get("mood"),
+            })
+
+        # ── Stats ─────────────────────────────────────────────────────────────
+        elif endpoint == "stats":
+            state = build_state(out, self.log_file)
+            self._send_json(200, {
+                "asof"           : state.get("asof"),
+                "stats"          : state.get("stats", {}),
+                "candle_queue"   : state.get("candle_queue"),
+                "journal"        : state.get("journal", {}),
+                "history_length" : len(state.get("history", [])),
+            })
+
+        # ── Unknown endpoint ──────────────────────────────────────────────────
+        else:
+            self._send_error(404, f"Unknown API endpoint: /api/v1/{endpoint}")
+
+    def log_message(self, *args) -> None:  # keep the terminal quiet
         pass
 
 

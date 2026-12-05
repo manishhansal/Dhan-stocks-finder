@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "QuantEdge Backtest Metrics",
+  "version": "3.0",
+  "type": "object",
+  "properties": {
+    "period":          {"type": "string", "enum": ["IS", "OOS", "COMBINED"]},
+    "n_signals":       {"type": "integer"},
+    "n_eligible":      {"type": "integer"},
+    "n_trades":        {"type": "integer"},
+    "wins":            {"type": "integer"},
+    "losses":          {"type": "integer"},
+    "win_rate":        {"type": "number"},
+    "gross_pnl_r":     {"type": "number"},
+    "total_costs_r":   {"type": "number"},
+    "net_pnl_r":       {"type": "number"},
+    "avg_win_r":       {"type": "number"},
+    "avg_loss_r":      {"type": "number"},
+    "expectancy_r":    {"type": "number"},
+    "profit_factor":   {"type": "number"},
+    "max_drawdown_r":  {"type": "number"},
+    "max_consec_loss": {"type": "integer"},
+    "avg_hold_bars":   {"type": "number"},
+    "risk_breaches":   {"type": "integer"},
+    "sample_warning":  {"type": "string", "description": "Warning when n_trades < 30"},
+    "data_quality":    {"type": "string"},
+    "is_index":        {"type": "object"},
+    "is_stock":        {"type": "object"},
+    "ce_trades":       {"type": "object"},
+    "pe_trades":       {"type": "object"}
+  }
+}

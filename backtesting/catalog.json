@@ -1,0 +1,7 @@
+{
+  "schema_version": "3.0",
+  "description": "QuantEdge backtesting run catalog",
+  "runs": [],
+  "created_at": "2026-12-05T00:00:00+05:30",
+  "note": "New runs are appended by quantedge.backtest when --save-run is specified"
+}

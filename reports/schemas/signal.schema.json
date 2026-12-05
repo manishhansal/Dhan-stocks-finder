@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "QuantEdge Signal Event",
+  "version": "3.0",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "event_id",
+    "signal_id",
+    "symbol",
+    "direction",
+    "event_type",
+    "detected_at",
+    "session_date"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string"
+    },
+    "event_id": {
+      "type": "string"
+    },
+    "signal_id": {
+      "type": "string"
+    },
+    "symbol": {
+      "type": "string"
+    },
+    "instrument_type": {
+      "type": "string",
+      "enum": [
+        "STOCK",
+        "INDEX"
+      ]
+    },
+    "direction": {
+      "type": "string",
+      "enum": [
+        "LONG",
+        "SHORT"
+      ]
+    },
+    "event_type": {
+      "type": "string"
+    },
+    "detected_at": {
+      "type": "string"
+    },
+    "confirmed_at": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "session_date": {
+      "type": "string"
+    }
+  }
+}

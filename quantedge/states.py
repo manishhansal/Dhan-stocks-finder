@@ -486,6 +486,28 @@ class CooldownState(Enum):
     COOLING = auto()   # stopped out recently; re-entry blocked until cooldown expires
 
 
+class EntryState(StrEnum):
+    """Lifecycle state of a paper-trade entry transaction (crash-safe entry protocol).
+
+    The entry protocol ensures that signal consumption and position creation are
+    recoverable after a process crash at any point in the sequence.
+
+    State graph:
+        PENDING  — entry attempt started; viability checks in progress
+        RESERVED — entry checkpoint written atomically; signal_id about to be consumed
+        COMMITTED — position in self.positions, signal consumed, paper_trades.json written
+        REJECTED — entry failed a viability gate; signal NOT consumed; no position created
+
+    After restart:
+        RESERVED checkpoints with no matching committed trade → position is reconstructed
+        COMMITTED checkpoints → cleaned up (already in state)
+    """
+    PENDING   = "PENDING"
+    RESERVED  = "RESERVED"
+    COMMITTED = "COMMITTED"
+    REJECTED  = "REJECTED"
+
+
 class EntryRejectionReason(StrEnum):
     """Explicit rejection reason recorded in the signal-level audit log (papertrader.py).
 
@@ -493,6 +515,7 @@ class EntryRejectionReason(StrEnum):
     Dashboard / post-session analysis can filter by rejection reason.
     """
     SIGNAL_ALREADY_TRADED   = "SIGNAL_ALREADY_TRADED"    # signal_id already consumed this session
+    MISSING_SIGNAL_ID       = "MISSING_SIGNAL_ID"         # signal has no stable signal_id (audit only)
     DUPLICATE_SIGNAL_EVENT  = "DUPLICATE_SIGNAL_EVENT"   # same event delivered twice
     SIGNAL_NOT_CONFIRMED    = "SIGNAL_NOT_CONFIRMED"      # streak < live_persist_polls
     SIGNAL_COOLDOWN         = "SIGNAL_COOLDOWN"           # time-based cooldown still active
@@ -500,6 +523,7 @@ class EntryRejectionReason(StrEnum):
     DAILY_LOSS_LIMIT        = "DAILY_LOSS_LIMIT"          # daily net P&L breached -Rs 5,000
     INSUFFICIENT_CAPITAL    = "INSUFFICIENT_CAPITAL"      # not enough available capital
     RISK_BUDGET_EXCEEDED    = "RISK_BUDGET_EXCEEDED"      # planned risk > Rs 1,000
+    NET_RISK_BUDGET_EXCEEDED = "NET_RISK_BUDGET_EXCEEDED" # planned risk + estimated costs > Rs 1,000
     INVALID_OPTION          = "INVALID_OPTION"            # option below MIN_ENTRY_PX or other viability check
     STALE_QUOTE             = "STALE_QUOTE"               # quote age > paper_max_quote_age_s
     STOP_TOO_TIGHT          = "STOP_TOO_TIGHT"            # stop distance < MIN_STOP_PCT of premium
@@ -508,6 +532,7 @@ class EntryRejectionReason(StrEnum):
     MAX_POSITIONS_REACHED   = "MAX_POSITIONS_REACHED"     # open_count >= max_positions
     AGGREGATE_RISK_CAP      = "AGGREGATE_RISK_CAP"        # would exceed paper_max_aggregate_risk_rs
     SIGNAL_CONSUMED         = "SIGNAL_CONSUMED"           # audit: trade opened, signal now consumed
+    CHECKPOINT_RECOVERY     = "CHECKPOINT_RECOVERY"       # audit: position recovered from crash checkpoint
 
 
 class BarAlignmentState(Enum):

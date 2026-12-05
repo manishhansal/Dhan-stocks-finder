@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "QuantEdge Daily Report",
+  "version": "3.0",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "session_date",
+    "strategy_version"
+  ]
+}

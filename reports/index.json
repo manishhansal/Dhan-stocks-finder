@@ -1,0 +1,12 @@
+{
+  "schema_version": "3.0",
+  "description": "QuantEdge reports root",
+  "structure": {
+    "signals": "signals/YYYY/MM/YYYY-MM-DD/",
+    "paper-trades": "paper-trades/YYYY/MM/YYYY-MM-DD/",
+    "daily": "daily/YYYY/MM/YYYY-MM-DD/",
+    "audit": "audit/YYYY/MM/YYYY-MM-DD/",
+    "schemas": "schemas/"
+  },
+  "created_at": "2026-12-05T21:35:23.120087+05:30"
+}

@@ -720,3 +720,220 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+# ---------------------------------------------------------------------------
+# Backtesting directory artifacts (Phase 3 D)
+# ---------------------------------------------------------------------------
+
+BACKTEST_ROOT = ROOT / "backtesting"
+
+
+def save_run(
+    variant: Variant,
+    trades_df: "pd.DataFrame",
+    summary: dict,
+    cfg: Config,
+    data: dict,
+    cost_multiplier: float = 1.0,
+    split_day: "date | None" = None,
+    *,
+    run_id: str | None = None,
+) -> Path:
+    """Persist a completed backtest run to backtesting/runs/YYYY/MM/YYYY-MM-DD/RUN_ID/.
+
+    Returns the run directory path.
+    Every completed run is immutable: a new config or code version must produce a new run_id.
+    """
+    import hashlib
+    import subprocess
+    from datetime import datetime as _dt
+
+    now = _dt.now()
+    run_date = now.date()
+    if run_id is None:
+        # Deterministic ID: variant name + git SHA + config hash
+        cfg_hash = hashlib.md5(str(cfg).encode()).hexdigest()[:8]
+        try:
+            sha = subprocess.run(
+                ["git", "rev-parse", "--short", "HEAD"],
+                capture_output=True, text=True, timeout=3, cwd=ROOT,
+            ).stdout.strip() or "unknown"
+        except Exception:
+            sha = "unknown"
+        safe_name = "".join(c if c.isalnum() else "_" for c in variant.name[:20])
+        run_id = f"{now.strftime('%Y%m%d_%H%M%S')}_{safe_name}_{sha}_{cfg_hash}"
+
+    run_dir = (BACKTEST_ROOT / "runs"
+               / f"{run_date.year:04d}" / f"{run_date.month:02d}"
+               / str(run_date) / run_id)
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    frames = data.get("frames", {})
+    uni = data.get("universe", [])
+    sess = sessions(frames)
+
+    # Determine git SHA
+    try:
+        git_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=3, cwd=ROOT,
+        ).stdout.strip() or "unknown"
+    except Exception:
+        git_sha = "unknown"
+
+    # --- manifest.json ---
+    split = split_day or (sess[int(len(sess) * 0.6)] if len(sess) > 1 else None)
+    n_is  = sum(1 for d in sess if split is None or d <  split)
+    n_oos = sum(1 for d in sess if split is not None and d >= split)
+
+    manifest = {
+        "schema_version": "3.0",
+        "run_id"        : run_id,
+        "status"        : "COMPLETED",
+        "strategy_version": f"QuantEdge v{cfg.risk_scale:.1f}R/{cfg.t1_r:.1f}R-{cfg.t2_r:.1f}R",
+        "git_sha"       : git_sha,
+        "created_at"    : now.isoformat(),
+        "variant_name"  : variant.name,
+        "cost_multiplier": cost_multiplier,
+        "data_range"    : {
+            "start_date"  : str(sess[0])  if sess else None,
+            "end_date"    : str(sess[-1]) if sess else None,
+            "sessions"    : len(sess),
+            "instruments" : len(uni),
+            "is_sessions" : n_is,
+            "oos_sessions": n_oos,
+            "split_day"   : str(split) if split else None,
+        },
+        "is_sample"     : (len(trades_df) < 30) if not trades_df.empty else True,
+        "sample_warning": (
+            f"Only {len(trades_df)} trades — far too few to judge strategy viability."
+            if not trades_df.empty and len(trades_df) < 30 else ""
+        ),
+        "data_quality"  : {
+            "note": (
+                "Backtester uses underlying future candles + estimated option cost model. "
+                "Real option OHLC is NOT available. P&L is in R-multiples, not rupees."
+            ),
+            "sessions_expected": len(sess),
+            "sessions_complete": len(sess),  # all sessions with candle data
+            "pct_complete"     : 100.0,
+            "missing_option_data": "ALL (not downloaded — cost model used)",
+        },
+    }
+
+    tmp = (run_dir / "manifest.json").with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(manifest, indent=2, default=str))
+    tmp.replace(run_dir / "manifest.json")
+
+    # --- configuration.json ---
+    cfg_dict = {k: str(v) for k, v in cfg.__dict__.items()}
+    tmp = (run_dir / "configuration.json").with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({"schema_version": "3.0", "config": cfg_dict,
+                               "variant": str(variant)}, indent=2))
+    tmp.replace(run_dir / "configuration.json")
+
+    # --- trades.csv ---
+    if not trades_df.empty:
+        trades_df.to_csv(run_dir / "trades.csv", index=False)
+
+    # --- metrics.json ---
+    metrics = {"schema_version": "3.0", "run_id": run_id}
+    for period, s_dict in summary.items():
+        if isinstance(s_dict, dict):
+            metrics[period] = s_dict
+    tmp = (run_dir / "metrics.json").with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(metrics, indent=2, default=str))
+    tmp.replace(run_dir / "metrics.json")
+
+    # --- equity-curve.csv ---
+    if not trades_df.empty and "day" in trades_df.columns and "net_r" in trades_df.columns:
+        eq = (trades_df.sort_values("day")
+              .groupby("day")["net_r"].sum()
+              .cumsum()
+              .reset_index()
+              .rename(columns={"net_r": "cumulative_net_r"}))
+        eq.to_csv(run_dir / "equity-curve.csv", index=False)
+
+    # --- report.md ---
+    n = len(trades_df) if not trades_df.empty else 0
+    wins_col = "net_r" if "net_r" in (trades_df.columns if not trades_df.empty else []) else None
+    n_wins = int((trades_df[wins_col] > 0).sum()) if wins_col and not trades_df.empty else 0
+
+    md = [
+        f"# Backtest Run: {variant.name}",
+        "",
+        f"**Run ID**: `{run_id}`",
+        f"**Git SHA**: `{git_sha}`",
+        f"**Status**: COMPLETED",
+        f"**Data**: {manifest['data_range']['start_date']} → {manifest['data_range']['end_date']}"
+        f" ({manifest['data_range']['sessions']} sessions)",
+        "",
+        "## ⚠️ Data Limitations",
+        "",
+        "This backtest uses underlying future candles with an estimated option cost model.",
+        "**Real option OHLC data is not available.** Results are in R-multiples.",
+        "Only out-of-sample (OOS) performance should be used for forward estimates.",
+        "",
+        "## Results",
+        "",
+        f"| Period | Trades | Win Rate | Net R |",
+        f"|--------|--------|----------|-------|",
+    ]
+    for period, s_dict in summary.items():
+        if isinstance(s_dict, dict):
+            trades_n = s_dict.get("n", 0)
+            wr = s_dict.get("win_rate", "?")
+            net = s_dict.get("net", "?")
+            if isinstance(wr, float):
+                wr = f"{wr:.1%}"
+            if isinstance(net, float):
+                net = f"{net:+.3f}R"
+            md.append(f"| {period} | {trades_n} | {wr} | {net} |")
+
+    if manifest["is_sample"]:
+        md += [
+            "",
+            f"⚠️ **Small sample warning**: {n} trades — insufficient to draw conclusions.",
+            "A minimum of 100 trades (preferably 200+) across different market conditions",
+            "is needed before strategy viability can be assessed.",
+        ]
+
+    (run_dir / "report.md").write_text("\n".join(md))
+
+    # --- Update catalog ---
+    _update_backtest_catalog(run_id, variant.name, run_date, manifest, run_dir)
+
+    return run_dir
+
+
+def _update_backtest_catalog(
+    run_id: str, variant_name: str, run_date: "date", manifest: dict, run_dir: Path
+) -> None:
+    """Append the run to backtesting/catalog.json."""
+    catalog_path = BACKTEST_ROOT / "catalog.json"
+    try:
+        catalog = json.loads(catalog_path.read_text()) if catalog_path.exists() else {
+            "schema_version": "3.0", "runs": []
+        }
+    except (OSError, ValueError):
+        catalog = {"schema_version": "3.0", "runs": []}
+
+    # Update existing entry or append new one
+    entry = {
+        "run_id"       : run_id,
+        "variant_name" : variant_name,
+        "run_date"     : str(run_date),
+        "run_dir"      : str(run_dir.relative_to(BACKTEST_ROOT)),
+        "status"       : "COMPLETED",
+        "is_sample"    : manifest.get("is_sample", True),
+        "sessions"     : manifest.get("data_range", {}).get("sessions"),
+        "added_at"     : manifest.get("created_at", ""),
+    }
+    runs = [r for r in catalog.get("runs", []) if r.get("run_id") != run_id]
+    runs.append(entry)
+    catalog["runs"] = runs
+
+    tmp = catalog_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(catalog, indent=2, default=str))
+    tmp.replace(catalog_path)

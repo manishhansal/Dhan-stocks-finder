@@ -58,7 +58,10 @@ def _git_sha() -> str:
 
 from .config import Config
 from .dhan_client import IST
-from .states import CooldownState, EntryRejectionReason, ExecutionQuality, LivePositionStatus, OptionQuality, PaperOutcome, PaperPhase
+from .states import (
+    CooldownState, EntryRejectionReason, EntryState,
+    ExecutionQuality, LivePositionStatus, OptionQuality, PaperOutcome, PaperPhase,
+)
 
 
 
@@ -440,6 +443,14 @@ class PaperTrader:
         self.closed: list[PaperPosition]    = []
         self.total_pnl_rs: float            = 0.0
         self.total_costs_rs: float          = 0.0   # cumulative transaction costs
+        # ── Session-date P&L tracking (Phase 3 B2) ───────────────────────────────
+        # Separates today's P&L from any prior-session P&L inherited via stale JSON.
+        # _session_start_* is the cumulative P&L at the START of this trading session.
+        # daily_net_pnl = (total_pnl - start_pnl) - (total_costs - start_costs) + unrealised
+        _today = pd.Timestamp.now(tz=IST).strftime("%Y-%m-%d")
+        self._session_date: str = _today
+        self._session_start_total_pnl_rs: float   = 0.0
+        self._session_start_total_costs_rs: float = 0.0
         self._ltp_cache: dict[str, float]   = {}
         # stop-cooldown: (side, symbol) → earliest timestamp for re-entry after a stop-out
         # prevents the live engine from jumping back into a signal that just gapped through its stop.
@@ -462,6 +473,8 @@ class PaperTrader:
         # Signal deduplication registry (Phase 2)
         _today = pd.Timestamp.now(tz=IST).strftime("%Y-%m-%d")
         self._signal_registry = ConsumedSignalRegistry(out_dir, _today, log)
+        # Entry-checkpoint registry for crash-safe entry (Phase 3)
+        self._entry_checkpoints: dict[str, dict] = {}  # trade_id → checkpoint data
 
     # ── shortcuts ────────────────────────────────────────────────────────────────
 
@@ -480,11 +493,21 @@ class PaperTrader:
         trader._signal_registry = ConsumedSignalRegistry(out_dir, _today, trader.log)
         path = out_dir / "paper_trades.json"
         if not path.exists():
+            # No saved state — recover from entry checkpoints if any
+            trader._recover_entry_checkpoints()
             return trader
         try:
             state = json.loads(path.read_text())
         except (OSError, ValueError):
+            trader._recover_entry_checkpoints()
             return trader
+
+        # ── Phase 3 B2: Session-date guard ───────────────────────────────────────
+        # If the saved JSON is from a different session date, the total_pnl_rs it
+        # contains belongs to a prior day.  Record the loaded values as session-start
+        # offsets so _daily_net_pnl_rs correctly shows only today's P&L.
+        saved_session_date = state.get("session_date", "")
+
         # Restore running totals
         # Prefer available_capital (net of open-position costs, accurate after Step-4 format upgrade).
         # Fall back to current_capital for old JSON where available_capital didn't exist.
@@ -492,6 +515,15 @@ class PaperTrader:
                                                state.get("current_capital", trader.starting_capital)))
         trader.total_pnl_rs  = float(state.get("total_pnl_rs",       0.0))
         trader.total_costs_rs = 0.0  # will be summed from journal below; reset to avoid double-counting
+
+        # If loaded from a prior session, record those totals as session-start offsets
+        if saved_session_date and saved_session_date != _today:
+            trader._session_start_total_pnl_rs   = trader.total_pnl_rs
+            trader._session_start_total_costs_rs = 0.0  # will be corrected below
+            trader.log(
+                f"  SESSION DATE MISMATCH: loaded state from {saved_session_date},"
+                f" today is {_today}. Session P&L tracking starts at Rs {trader.total_pnl_rs:,.0f}."
+            )
         # Restore open positions
         for item in state.get("open_positions", []):
             try:
@@ -615,6 +647,9 @@ class PaperTrader:
         if trader.closed:
             trader.log(f"  📋 PAPER RECOVERY: restored {len(trader.closed)} closed trade(s) from journal for today")
 
+        # ── Phase 3 B1: Recover any uncommitted entry checkpoints ────────────────
+        trader._recover_entry_checkpoints()
+
         return trader
 
     def _calc_costs_rs(self, entry_px: float, exit_px: float, lot: int, opt_segment: str = "NSE_FNO") -> float:
@@ -642,16 +677,25 @@ class PaperTrader:
 
     @property
     def _daily_loss_rs(self) -> float:
-        """Gross realised loss so far today (positive number, Rs). Legacy property."""
-        return -min(0.0, self.total_pnl_rs)
+        """Today's gross realised loss (positive number, Rs). Session-date scoped."""
+        today_gross_realised = self.total_pnl_rs - self._session_start_total_pnl_rs
+        return -min(0.0, today_gross_realised)
 
     @property
     def _daily_net_pnl_rs(self) -> float:
-        """Today's net P&L = net realised + net unrealised (using last-cached LTPs).
+        """Today's net P&L = today's net realised + current net unrealised.
+
+        Session-date scoped (Phase 3 B2): only P&L earned THIS session is counted.
+        If the system restarted with a stale paper_trades.json from a prior session,
+        _session_start_* offsets prevent cross-session contamination.
 
         Conservative: estimated exit costs are deducted from open-position unrealised P&L.
         """
-        net_realised = self.total_pnl_rs - self.total_costs_rs
+        # Today's net realised = total since start − what we inherited from prior sessions
+        today_net_realised = (
+            (self.total_pnl_rs  - self._session_start_total_pnl_rs)
+            - (self.total_costs_rs - self._session_start_total_costs_rs)
+        )
         unr = 0.0
         for pos in self.positions:
             if not pos.is_open:
@@ -663,7 +707,7 @@ class PaperTrader:
                 est_costs = self._calc_costs_rs(pos.entry_px, ltp,
                                                 pos.lot_size, pos.opt_segment)
                 unr += gross - est_costs
-        return net_realised + unr
+        return today_net_realised + unr
 
     @property
     def _daily_limit_breached(self) -> bool:
@@ -797,7 +841,15 @@ class PaperTrader:
         )
         exit_sf = 1.0 - self.cfg.paper_exit_slippage_pct / 100.0
         for pos in list(open_pos):
-            ltp = self._get_option_ltp(pos, active, recent) or pos.entry_px
+            ltp = self._get_option_ltp(pos, active, recent)
+            # Phase 3 B3: flag when no executable quote
+            if ltp is None or ltp <= 0:
+                ltp = pos.entry_px
+                pos.execution_quality = ExecutionQuality.NO_EXECUTABLE_QUOTE
+                self.log(
+                    f"  ⚠️ NO_EXECUTABLE_QUOTE (daily limit exit): {pos.symbol}"
+                    f" — no LTP available, using entry_px {pos.entry_px:.2f} (P&L = 0)"
+                )
             if pos.is_trailing:
                 ltp = max(ltp, pos.trail_stop_px)
             exit_px  = round(ltp * exit_sf, 2)
@@ -1068,12 +1120,163 @@ class PaperTrader:
         max_loss_rs = stop_pu * lot
         if max_loss_rs > 2.5 * self.profit_target_rs:                 return False
         return True
+
+    # ── Phase 3: Crash-safe entry checkpoint methods ─────────────────────────────
+
+    def _write_entry_checkpoint(
+        self, trade_id: str, signal_id: str, pos: "PaperPosition", now: pd.Timestamp
+    ) -> None:
+        """Write an atomic entry checkpoint for crash recovery.
+
+        Called BEFORE signal consumption so that a crash at any point in _open()
+        leaves a recoverable record. write() and load() clean up committed checkpoints.
+        """
+        try:
+            self.out_dir.mkdir(exist_ok=True)
+            data = {
+                "state": EntryState.RESERVED,
+                "trade_id": trade_id,
+                "signal_id": signal_id,
+                "symbol": pos.symbol,
+                "side": pos.side,
+                "contract": pos.contract_name,
+                "security_id": pos.security_id,
+                "opt_segment": pos.opt_segment,
+                "entry_time_iso": pos.entry_time.isoformat(),
+                "entry_px": pos.entry_px,
+                "entry_fill": pos.entry_fill,
+                "entry_ask_recorded": pos.entry_ask_recorded,
+                "lot_size": pos.lot_size,
+                "cost_rs": pos.cost_rs,
+                "profit_target_rs": pos.profit_target_rs,
+                "loss_limit_rs": pos.loss_limit_rs,
+                "profit_target_px": pos.profit_target_px,
+                "stop_px": pos.stop_px,
+                "trail_step_rs": pos.trail_step_rs,
+                "risk_budget_rs": pos.risk_budget_rs,
+                "planned_risk_rs": pos.planned_risk_rs,
+                "signal_stop_px": pos.signal_stop_px,
+                "risk_cap_stop_px": pos.risk_cap_stop_px,
+                "n_lots": pos.n_lots,
+                "is_index_trade": pos.is_index_trade,
+                "execution_quality": pos.execution_quality,
+                "rank": pos.rank,
+                "quality": pos.quality,
+                "rvol": pos.rvol,
+                "spread_pct": pos.spread_pct,
+                "written_at": now.isoformat(),
+            }
+            cp_path = self.out_dir / f"entry_checkpoint_{trade_id}.json"
+            tmp = cp_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(data, indent=2, default=str))
+            tmp.replace(cp_path)
+        except OSError:
+            pass  # checkpoint write failure is non-fatal (crash safety degrades gracefully)
+
+    def _cleanup_entry_checkpoints(self) -> None:
+        """Delete checkpoints for trades that are now committed in paper_trades.json."""
+        committed_ids = (
+            {p.trade_id for p in self.positions if p.trade_id}
+            | {p.trade_id for p in self.closed if p.trade_id}
+        )
+        for cp in self.out_dir.glob("entry_checkpoint_*.json"):
+            try:
+                data = json.loads(cp.read_text())
+                if data.get("trade_id") in committed_ids:
+                    cp.unlink(missing_ok=True)
+            except (OSError, ValueError):
+                try:
+                    cp.unlink(missing_ok=True)  # corrupt checkpoint, clean it up
+                except OSError:
+                    pass
+
+    def _recover_entry_checkpoints(self) -> None:
+        """On restart: reconstruct positions from uncommitted entry checkpoints.
+
+        Called by load() after restoring paper_trades.json.  Any checkpoint whose
+        trade_id is NOT already in self.positions or self.closed represents a position
+        that was opened but not persisted before the crash.  We reconstruct it.
+        """
+        existing_ids = (
+            {p.trade_id for p in self.positions if p.trade_id}
+            | {p.trade_id for p in self.closed if p.trade_id}
+        )
+        recovered = 0
+        for cp in sorted(self.out_dir.glob("entry_checkpoint_*.json")):
+            try:
+                data = json.loads(cp.read_text())
+                trade_id = data.get("trade_id", "")
+                if trade_id in existing_ids:
+                    cp.unlink(missing_ok=True)  # already committed, clean up
+                    continue
+                # Reconstruct the position from the checkpoint
+                ts_str = data.get("entry_time_iso", "")
+                entry_time = (
+                    pd.Timestamp(ts_str, tz=IST)
+                    if ts_str else pd.Timestamp.now(tz=IST)
+                )
+                pos = PaperPosition(
+                    side             = data.get("side", "LONG"),
+                    symbol           = data.get("symbol", ""),
+                    contract_name    = data.get("contract", ""),
+                    security_id      = str(data.get("security_id", "")),
+                    opt_segment      = data.get("opt_segment", "NSE_FNO"),
+                    entry_time       = entry_time,
+                    entry_px         = float(data.get("entry_px", 0)),
+                    lot_size         = int(data.get("lot_size", 1)),
+                    cost_rs          = float(data.get("cost_rs", 0)),
+                    profit_target_rs = float(data.get("profit_target_rs", self.profit_target_rs)),
+                    loss_limit_rs    = float(data.get("loss_limit_rs",    self.loss_limit_rs)),
+                    profit_target_px = float(data.get("profit_target_px", 0)),
+                    stop_px          = float(data.get("stop_px", 0)),
+                    trade_id         = trade_id,
+                    trail_step_rs    = float(data.get("trail_step_rs", self.trail_step_rs)),
+                    signal_id        = data.get("signal_id", ""),
+                    risk_budget_rs   = float(data.get("risk_budget_rs", 0)),
+                    planned_risk_rs  = float(data.get("planned_risk_rs", 0)),
+                    signal_stop_px   = float(data.get("signal_stop_px", 0)),
+                    risk_cap_stop_px = float(data.get("risk_cap_stop_px", 0)),
+                    n_lots           = int(data.get("n_lots", 1)),
+                    is_index_trade   = bool(data.get("is_index_trade", False)),
+                    entry_ask_recorded = float(data.get("entry_ask_recorded", 0)),
+                    entry_fill       = float(data.get("entry_fill", 0)),
+                    execution_quality = data.get("execution_quality", ExecutionQuality.LTP_ONLY),
+                    rank             = float(data.get("rank", 0)),
+                    quality          = data.get("quality", ""),
+                    rvol             = float(data.get("rvol", 0)),
+                    spread_pct       = float(data.get("spread_pct", 0)),
+                )
+                self.positions.append(pos)
+                self.capital -= pos.cost_rs
+                recovered += 1
+                self.log(
+                    f"  🔄 CHECKPOINT RECOVERY: restored {pos.side} {pos.symbol}"
+                    f"  {pos.contract_name}"
+                    f"  entry {pos.entry_px:.2f}  trade_id={trade_id[:12]}"
+                )
+                self._signal_registry.add_audit(
+                    pos.signal_id, pos.symbol, pos.side,
+                    "CHECKPOINT_RECOVERED", EntryRejectionReason.CHECKPOINT_RECOVERY,
+                    trade_id=trade_id, now=pd.Timestamp.now(tz=IST),
+                )
+                # Mark signal consumed if it has an ID and isn't already
+                if pos.signal_id and not self._signal_registry.is_consumed(pos.signal_id):
+                    self._signal_registry.mark_consumed(
+                        pos.signal_id, pos.symbol, pos.side,
+                        trade_id, entry_time, STRATEGY_VERSION,
+                    )
+                # Keep checkpoint until the next write() confirms persistence
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                self.log(f"  ⚠️ CHECKPOINT READ ERROR: {cp.name}: {e}")
+
+        if recovered:
+            self.log(f"  🔄 CHECKPOINT RECOVERY: {recovered} position(s) recovered from crash checkpoints")
     def _open(self, sig, now: pd.Timestamp) -> None:
         opt       = sig.option
         lot       = opt["lot"]          # contract lot size
         entry_ask = opt["entry"]        # ask price from option plan
 
-        # 0. Signal deduplication (FIRST gate)
+        # 0a. Signal deduplication (FIRST gate)
         signal_id = getattr(sig, "signal_id", "") or ""
         if signal_id and self._signal_registry.is_consumed(signal_id):
             self.log(
@@ -1086,6 +1289,18 @@ class PaperTrader:
                 is_duplicate=True, now=now,
             )
             return
+
+        # 0b. Phase 3 B1: Missing signal_id audit (never silently bypass dedup)
+        if not signal_id:
+            self._signal_registry.add_audit(
+                "", sig.stock.symbol, sig.side,
+                "WARNED", EntryRejectionReason.MISSING_SIGNAL_ID,
+                is_duplicate=False, now=now,
+            )
+            self.log(
+                f"  PAPER WARN [MISSING_SIGNAL_ID]"
+                f"  {sig.side} {sig.stock.symbol}  — entry proceeds but cannot be deduped"
+            )
 
         # 1. Entry fill with configurable slippage
         slippage_rs_pu = entry_ask * self.cfg.paper_entry_slippage_pct / 100.0
@@ -1221,19 +1436,9 @@ class PaperTrader:
             f"{now.strftime('%H%M%S')}_{str(_uuid.uuid4())[:8]}"
         )
 
-        # 9. Mark signal consumed (atomic with trade creation)
-        if signal_id:
-            self._signal_registry.mark_consumed(
-                signal_id, sig.stock.symbol, sig.side,
-                trade_id, now, STRATEGY_VERSION,
-            )
-            self._signal_registry.add_audit(
-                signal_id, sig.stock.symbol, sig.side,
-                "OPENED", EntryRejectionReason.SIGNAL_CONSUMED,
-                trade_id=trade_id, now=now,
-            )
-
-        # 10. Create position
+        # 9a. Create position object FIRST (before consuming signal for crash safety).
+        #     This ensures that if we crash between position creation and signal
+        #     consumption, the position can be recovered from the checkpoint.
         pos = PaperPosition(
             side             = sig.side,
             symbol           = sig.stock.symbol,
@@ -1268,10 +1473,33 @@ class PaperTrader:
             rvol       = round(sig.ev.rvol, 2),
             spread_pct = round(spread_pct, 2),
         )
+
+        # 9b. Write entry checkpoint (crash-safe: if we crash after this but before
+        #     paper_trades.json is written, the checkpoint enables recovery on restart).
+        self._write_entry_checkpoint(trade_id, signal_id, pos, now)
+
+        # 9c. Mark signal consumed AFTER the checkpoint is on disk.
+        #     If we crash between 9b and 9c: checkpoint exists, signal NOT consumed →
+        #     on restart, checkpoint is recovered and signal can be safely consumed then.
+        #     If we crash after 9c but before paper.write(): position in memory, signal
+        #     consumed, paper_trades.json not yet updated → on restart, checkpoint +
+        #     consumed registry allows full recovery.
+        if signal_id:
+            self._signal_registry.mark_consumed(
+                signal_id, sig.stock.symbol, sig.side,
+                trade_id, now, STRATEGY_VERSION,
+            )
+            self._signal_registry.add_audit(
+                signal_id, sig.stock.symbol, sig.side,
+                "OPENED", EntryRejectionReason.SIGNAL_CONSUMED,
+                trade_id=trade_id, now=now,
+            )
+
+        # 9d. Add to positions and deduct capital (in-memory commit).
         self.capital -= total_cost
         self.positions.append(pos)
 
-        # 11. Log
+        # 10. Log the opened position
         pref = {
             OptionQuality.SHORT_COVERING_BLAST: "SC BLAST",
             OptionQuality.ABOVE_VWAP:           "ABOVE VWAP",
@@ -1311,7 +1539,16 @@ class PaperTrader:
         for pos in list(self.positions):
             if not pos.is_open:
                 continue
-            ltp = self._get_option_ltp(pos, active, recent) or pos.entry_px
+            ltp = self._get_option_ltp(pos, active, recent)
+            # Phase 3 B3: flag when no executable quote exists instead of silently using entry_px
+            if ltp is None or ltp <= 0:
+                ltp = pos.entry_px
+                pos.execution_quality = ExecutionQuality.NO_EXECUTABLE_QUOTE
+                self.log(
+                    f"  ⚠️ NO_EXECUTABLE_QUOTE: {pos.symbol} {pos.contract_name}"
+                    f" — no LTP available at session end, using entry_px {pos.entry_px:.2f}"
+                    f" (P&L = 0, flagged for review)"
+                )
             # For trailing positions at session end: exit at max(ltp, trail_stop)
             if pos.is_trailing:
                 ltp = max(ltp, pos.trail_stop_px)
@@ -1428,6 +1665,7 @@ class PaperTrader:
 
         return {
             "asof"               : now.strftime("%Y-%m-%d %H:%M:%S"),
+            "session_date"       : self._session_date,              # Phase 3: session-date guard
             "strategy_version"   : STRATEGY_VERSION,
             "git_sha"            : _git_sha(),
             "starting_capital"   : int(self.starting_capital),
@@ -1490,6 +1728,8 @@ class PaperTrader:
         tmp   = self.out_dir / "paper_trades.json.tmp"
         tmp.write_text(json.dumps(state, indent=2, default=str))
         tmp.replace(self.out_dir / "paper_trades.json")
+        # Phase 3 B1: clean up committed entry checkpoints
+        self._cleanup_entry_checkpoints()
 
         if not self.closed:
             return
