@@ -40,6 +40,37 @@ from .universe import FnoStock
 SESSION_MIN, LAST_BAR_MIN = 9 * 60 + 15, 15 * 60 + 25
 
 
+def _write_signal_event_safe(sig: "LiveSignal", event_type: str, now: "pd.Timestamp") -> None:
+    """Write a signal lifecycle event to the reporter audit trail. Non-blocking."""
+    try:
+        from .reporter import write_signal_event
+        from .papertrader import STRATEGY_VERSION
+        write_signal_event(
+            signal_id=sig.signal_id or "",
+            symbol=sig.stock.symbol,
+            instrument_type="INDEX" if sig.stock.is_index else "STOCK",
+            direction=sig.side,
+            event_type=event_type,
+            detected_at=sig.detected.isoformat(),
+            confirmed_at=now.isoformat() if event_type == "CONFIRMED" else None,
+            underlying_price=sig.entry_px,
+            option_contract=sig.option,
+            engine_scores=sig.ev.comps,
+            oi_state=str(sig.ev.oi_state),
+            rvol=sig.ev.rvol,
+            composite=sig.base_composite,
+            rank=sig.rank,
+            strategy_version=STRATEGY_VERSION,
+            extra={
+                "detailed_regime": str(sig.detailed_regime),
+                "opportunity_type": str(sig.opportunity_type),
+                "source"          : str(sig.source),
+            },
+        )
+    except Exception:
+        pass  # reporter failure must never block trading
+
+
 # ----------------------------------------------------------------------------------- candle context
 @dataclass
 class Ctx:
@@ -763,6 +794,8 @@ class LiveEngine:
                     if sig.status == LivePositionStatus.ACTIVE:
                         sig.status = LivePositionStatus.FADED
                     self.recent.insert(0, sig)
+                    # Phase 5: write FADED signal event to audit trail
+                    _write_signal_event_safe(sig, "FADED", now)
         self.recent = [s for s in self.recent if now - s.detected <= pd.Timedelta(minutes=cfg.live_recent_min)][:30]
 
     def attach_options(self, now: pd.Timestamp, max_calls: int) -> None:
@@ -801,6 +834,8 @@ class LiveEngine:
                 continue
             sig.option, sig.chain = opt, chain_view(data, sig.side, self.ctx[sig.stock.symbol].atr, self.cfg)
             sig.option_ltp = opt["ltp"]
+            # Phase 5: write CONFIRMED signal event once option is attached
+            _write_signal_event_safe(sig, "CONFIRMED", now)
             # Subscribe new option to the WebSocket feed so it gets streaming LTPs
             if self._feed is not None and opt.get("security_id") is not None:
                 new_sub = (opt.get("segment", "NSE_FNO"), str(opt["security_id"]))
@@ -1073,6 +1108,21 @@ def run_live(client: DhanClient, universe: list[FnoStock], cfg: Config, out_dir:
                     f"  📄 Daily report saved → {json_path.relative_to(Path(__file__).resolve().parent.parent)}",
                     flush=True,
                 )
+                # Phase 5: write rejection analytics summary
+                try:
+                    from .reporter import write_rejection_summary
+                    _audit_events = paper._signal_registry._audit
+                    if _audit_events:
+                        _rej_path = write_rejection_summary(
+                            _session_date, _audit_events,
+                            strategy_version=_SV, git_sha=_sha,
+                        )
+                        print(
+                            f"  📊 Rejection analytics → {_rej_path.relative_to(Path(__file__).resolve().parent.parent)}",
+                            flush=True,
+                        )
+                except Exception as _e2:
+                    print(f"  ! Rejection summary failed: {_e2}", file=sys.stderr)
             except Exception as _e:
                 print(f"  ! Daily report generation failed: {_e}", file=sys.stderr)
             # ─────────────────────────────────────────────────────────────────

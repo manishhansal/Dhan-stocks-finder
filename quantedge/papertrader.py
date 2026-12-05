@@ -500,6 +500,42 @@ class PaperTrader:
             self._scorer = ScorerCls(self.cfg)
         return self._scorer
 
+    # ── Phase 5: audit trail helpers ──────────────────────────────────────────────
+
+    def _write_closed_event(self, pos: "PaperPosition", now: pd.Timestamp) -> None:
+        """Write a CLOSED paper trade event to the reporter audit trail.
+
+        Called after every position close (stop, target, trail, session end, daily limit).
+        Non-blocking: reporter failures are silently swallowed.
+        """
+        try:
+            from .reporter import write_paper_trade_event
+            write_paper_trade_event(
+                trade_id=pos.trade_id or "",
+                signal_id=pos.signal_id or "",
+                symbol=pos.symbol,
+                contract=pos.contract_name,
+                side=pos.side,
+                event_type="CLOSED",
+                entry_time=pos.entry_time.isoformat(),
+                entry_fill=pos.entry_fill or pos.entry_px,
+                entry_quantity=pos.lot_size,
+                n_lots=pos.n_lots,
+                stop_px=pos.stop_px,
+                planned_risk_rs=pos.planned_risk_rs,
+                exit_time=pos.exit_time.isoformat() if pos.exit_time else now.isoformat(),
+                exit_fill=pos.exit_fill or pos.exit_px or 0.0,
+                exit_reason=str(pos.status),
+                gross_pnl_rs=pos.pnl_rs,
+                trade_costs_rs=pos.trade_costs_rs,
+                net_pnl_rs=pos.net_pnl_rs,
+                risk_breach_rs=pos.risk_breach_rs if pos.risk_breach_rs else 0.0,
+                execution_quality=pos.execution_quality or "",
+                strategy_version=STRATEGY_VERSION,
+            )
+        except Exception:
+            pass  # reporter failure must never block trading
+
     # ── shortcuts ────────────────────────────────────────────────────────────────
 
     @classmethod
@@ -1021,6 +1057,9 @@ class PaperTrader:
             self.total_costs_rs += costs
             self.closed.append(pos)
             self.positions.remove(pos)
+
+            # Phase 5: write CLOSED event to audit trail
+            self._write_closed_event(pos, now)
 
             # ── cooldown: prevent re-entering the same signal too soon after any exit ──
             if status == PaperOutcome.STOP_HIT:
@@ -1735,6 +1774,44 @@ class PaperTrader:
         self.capital -= total_cost
         self.positions.append(pos)
 
+        # 9e. Phase 5: write OPENED event to audit trail (non-blocking).
+        # Uses the reporter module's idempotent JSONL append.
+        try:
+            from .reporter import write_paper_trade_event, write_entry_decision
+            write_paper_trade_event(
+                trade_id=trade_id,
+                signal_id=signal_id or "",
+                symbol=sig.stock.symbol,
+                contract=opt["name"],
+                side=sig.side,
+                event_type="OPENED",
+                entry_time=now.isoformat(),
+                entry_fill=entry_fill,
+                entry_quantity=total_qty,
+                n_lots=n_lots,
+                stop_px=final_stop,
+                planned_risk_rs=planned_risk,
+                strategy_version=STRATEGY_VERSION,
+            )
+            write_entry_decision(
+                trade_id=trade_id,
+                signal_id=signal_id or "",
+                symbol=sig.stock.symbol,
+                side=sig.side,
+                decision="OPENED",
+                entry_ask=entry_ask,
+                entry_fill=entry_fill,
+                entry_quantity=total_qty,
+                n_lots=n_lots,
+                planned_risk_rs=planned_risk,
+                estimated_costs_rs=estimated_entry_costs,
+                planned_net_risk_rs=planned_net_risk_rs,
+                stop_px=final_stop,
+                strategy_version=STRATEGY_VERSION,
+            )
+        except Exception:
+            pass  # reporter failure must never block trading
+
         # 10. Log the opened position
         pref = {
             OptionQuality.SHORT_COVERING_BLAST: "SC BLAST",
@@ -1816,6 +1893,8 @@ class PaperTrader:
             self.total_pnl_rs += pos.pnl_rs
             self.total_costs_rs += costs
             self.closed.append(pos)
+            # Phase 5: write CLOSED event to audit trail
+            self._write_closed_event(pos, now)
             trail_note = (
                 f"  [trailed {pos.trail_count}× locked Rs {pos.locked_pnl_rs:,.0f}]"
                 if pos.trail_count > 0 or pos.is_trailing else ""

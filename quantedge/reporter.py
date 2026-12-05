@@ -884,3 +884,66 @@ def migrate_legacy_signals(
         "skipped" : skipped,
         "dry_run" : dry_run,
     }
+
+
+# ---------------------------------------------------------------------------
+# Phase 5: Rejection analytics
+# ---------------------------------------------------------------------------
+
+def write_rejection_summary(
+    session: "date",
+    rejections: list[dict],
+    strategy_version: str = "",
+    git_sha: str = "",
+) -> Path:
+    """Write a rejection analytics summary for the session.
+
+    Aggregates all paper-trade entry rejections by reason and symbol.
+    Useful for identifying overly restrictive filters and missed opportunities.
+
+    Parameters
+    ----------
+    rejections : list of audit events from ConsumedSignalRegistry._audit
+    """
+    s = session
+    d = paper_trades_dir(s)
+    d.mkdir(parents=True, exist_ok=True)
+
+    by_reason: dict[str, int] = {}
+    by_symbol: dict[str, int] = {}
+    by_side  : dict[str, int] = {}
+    opened = 0
+
+    for ev in rejections:
+        decision = ev.get("decision", "")
+        reason   = ev.get("reason",   "UNKNOWN")
+        symbol   = ev.get("symbol",   "UNKNOWN")
+        side     = ev.get("side",     "UNKNOWN")
+        if decision == "OPENED":
+            opened += 1
+            continue
+        if decision in ("WARNED", "CHECKPOINT_RECOVERED"):
+            continue
+        by_reason[reason] = by_reason.get(reason, 0) + 1
+        by_symbol[symbol] = by_symbol.get(symbol, 0) + 1
+        by_side[side]     = by_side.get(side,     0) + 1
+
+    total_rejected = sum(by_reason.values())
+
+    summary: dict = {
+        **_make_base("rejection_summary"),
+        "session_date"   : str(s),
+        "strategy_version": strategy_version,
+        "git_sha"        : git_sha,
+        "total_opened"   : opened,
+        "total_rejected" : total_rejected,
+        "rejection_rate" : round(total_rejected / max(1, opened + total_rejected), 3),
+        "by_reason"      : dict(sorted(by_reason.items(), key=lambda x: x[1], reverse=True)),
+        "by_symbol"      : dict(sorted(by_symbol.items(), key=lambda x: x[1], reverse=True)),
+        "by_side"        : by_side,
+        "note"           : "Rejections are pre-entry gate failures (not execution failures).",
+    }
+
+    path = d / "rejection-summary.json"
+    _write_json(path, summary)
+    return path
