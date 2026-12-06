@@ -1080,6 +1080,66 @@ def run_live(client: DhanClient, universe: list[FnoStock], cfg: Config, out_dir:
     )
     # ─────────────────────────────────────────────────────────────────────────────
 
+    # ── live trader: paper-to-live mirroring ──────────────────────────────────────
+    # Initialised regardless of whether live trading is currently enabled.
+    # The LiveTrader starts DISABLED and requires explicit user action via the dashboard.
+    # It wires into PaperTrader's callbacks so paper trade events auto-mirror when enabled.
+    live_trader = None
+    _live_snapshot_tick = 0   # snapshot every N polls
+    try:
+        import os as _os
+        _cid = _os.getenv("DHAN_CLIENT_ID", "")
+        _tok = _os.getenv("DHAN_ACCESS_TOKEN", "")
+        if _cid and _tok:
+            from .dhan_trading_client import DhanTradingClient as _DTC
+            from .live_config import LiveConfig as _LC
+            from .live_trader import LiveTrader as _LT
+
+            _live_cfg = _LC.load(out_dir / "live_config.json")
+            _trading_client = _DTC(_cid, _tok)
+            live_trader = _LT(
+                trading_client   = _trading_client,
+                live_config      = _live_cfg,
+                out_dir          = out_dir,
+                log              = print,
+            )
+            live_trader.start_session(now)
+
+            # Startup broker reconciliation for live trading.
+            # Must complete before any live orders can be placed.
+            # Runs even when live trading is currently DISABLED so the state is fresh on enable.
+            try:
+                from .live_reconciliation import LiveReconciliation as _LR
+                _live_recon = _LR(_trading_client, live_trader._get_reports_dir(), log=print)
+                _safe, _msg = _live_recon.startup_reconciliation(live_trader, now)
+                if not _safe:
+                    live_trader._reconciliation_blocked = True
+                    live_trader._persist_state()
+                    print(f"  ⚠  Live startup reconciliation issue: {_msg}", flush=True)
+            except Exception as _recon_err:
+                print(f"  ! Live startup reconciliation failed (non-fatal): {_recon_err}",
+                      file=sys.stderr, flush=True)
+
+            # Register paper trader callbacks — these are non-blocking and cannot raise
+            paper.on_trade_opened_callback = live_trader.on_paper_trade_opened
+            paper.on_trade_closed_callback = live_trader.on_paper_trade_closed
+            paper.on_stop_changed_callback = live_trader.on_paper_stop_changed
+
+            # Start Order Update WebSocket (Section 10.2G) — optional, REST fallback active
+            live_trader.start_order_update_feed(_cid, _tok)
+
+            print(
+                f"  ⚡ Live trader ready: status={live_trader._status} "
+                f"| Enable via dashboard Live Trading tab.",
+                flush=True,
+            )
+        else:
+            print("  ℹ  Live trader disabled: DHAN_CLIENT_ID or DHAN_ACCESS_TOKEN not set.", flush=True)
+    except Exception as _lt_err:
+        print(f"  ! Live trader init failed (non-fatal): {_lt_err}", file=sys.stderr, flush=True)
+        live_trader = None
+    # ─────────────────────────────────────────────────────────────────────────────
+
     last_hb = None
     # Run until opt_hard_exit (15:15) so paper positions are managed right up to close.
     # No new signals after cfg.last_entry (14:45) — _try_open_positions returns early then.
@@ -1096,6 +1156,16 @@ def run_live(client: DhanClient, universe: list[FnoStock], cfg: Config, out_dir:
             if not recon["ok"]:
                 for issue in recon["issues"]:
                     print(f"  ⚠️ LEDGER: {issue}", file=sys.stderr)
+
+            # ── live trader: session-end handling ──────────────────────────────
+            if live_trader is not None:
+                try:
+                    live_trader.close_session(now)
+                    print(f"  ⚡ Live trader session closed.", flush=True)
+                except Exception as _lt_end_err:
+                    print(f"  ! live trader session-end error: {_lt_end_err}",
+                          file=sys.stderr, flush=True)
+            # ──────────────────────────────────────────────────────────────────
             # ── Phase 3: auto-generate daily report at session end ────────────
             try:
                 from .reporter import generate_daily_report, bootstrap_reports_dir
@@ -1179,6 +1249,24 @@ def run_live(client: DhanClient, universe: list[FnoStock], cfg: Config, out_dir:
             paper.on_poll(now, eng.active, eng.recent, eng.paper_ltp,
                          mood_score=(eng.mood.score if eng.mood else 0.0))
             paper.write(now, eng.active, eng.recent)
+            # ─────────────────────────────────────────────────────────────────────
+
+            # ── live trader: command queue + poll cycle ───────────────────────────
+            if live_trader is not None:
+                try:
+                    # 1. Process any dashboard commands (enable/disable/emergency-stop)
+                    live_trader.process_commands(now)
+                    # 2. Update live LTP cache with the latest eng.paper_ltp
+                    live_trader.on_poll(now, eng.paper_ltp)
+                    # 3. Periodic account snapshot (every ~60s = 12 polls at 5s)
+                    _live_snapshot_tick += 1
+                    if _live_snapshot_tick >= 12:
+                        _live_snapshot_tick = 0
+                        live_trader.write_account_snapshot(now)
+                        live_trader.write_positions_snapshot(now)
+                except Exception as _lt_poll_err:
+                    print(f"  ! live trader poll error (non-fatal): {_lt_poll_err}",
+                          file=sys.stderr, flush=True)
             # ─────────────────────────────────────────────────────────────────────
 
             top = eng.top()
