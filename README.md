@@ -46,7 +46,7 @@ open http://127.0.0.1:8080
 | **Quote freshness** | Stale option quote (> 30s) blocks paper entry |
 | **Scorer** | 5-dimension TradeOpportunityScorer with UNCALIBRATED EV estimate |
 | **Dashboard** | React/TypeScript trading terminal at `127.0.0.1:8080` |
-| **Tests** | **772 pass, 1 skipped** (zero regressions) |
+| **Tests** | **793 pass, 1 skipped** (zero regressions) |
 | **Mode** | 🔒 READ ONLY — no live orders, no broker API execution |
 
 ---
@@ -116,7 +116,7 @@ Market Data (Dhan WS/REST)
 │
 ├── dashboard/              React/TypeScript trading terminal
 ├── scripts/                Analysis scripts (backtest, counterfactuals, missed signals)
-├── tests/                  772 tests across 25 test files
+├── tests/                  793 tests across 26 test files
 └── .env                    Credentials (never committed)
 ```
 
@@ -169,6 +169,22 @@ Market Data (Dhan WS/REST)
 ### Phase 6 — Production Hardening
 - 33 new tests covering: restart recovery, capital invariant, signal registry session guard, stale feed, WS fallback, daily limit kill-switch, aggregate risk cap, session-end close, hard-exit timing, stock-disabled mode, configuration consistency, reconciliation.
 - Verified: **no live trading code paths exist** — DhanClient has no order endpoints.
+
+### Blocker Fixes (post-Phase 6)
+
+**FIX-1: Paper profit target now uses signal T1**
+- `_open()` sets `profit_target_px = opt["t1"]` (the delta-projected target from the option plan).
+- `profit_target_rs` is derived as `(T1 − entry) × qty`, so the trailing stop activates at the correct profit level.
+- **Before:** entry=50, T1=60, lot=100 → paper target was `50 + 1500/100 = 65` (60% beyond the signal's intent).
+- **After:** paper target is `60` — exactly what the signal planned.
+- Automatic fallback to fixed-Rs target when T1 is missing, ≤ entry, > 5× entry, or < 1.5% move.
+- `Config.paper_use_signal_t1_target = False` restores the legacy fixed-Rs behaviour.
+
+**FIX-2: SESSION_MIN now from cfg.session_open**
+- `build_ctx()` and `scan_times()` previously hard-coded `09:15` and `09:20`. Both now read from `cfg.session_open` and `cfg.first_signal_bars`. Changing the session open time in Config now propagates everywhere.
+
+**FIX-3: Dead Config fields removed**
+- `paper_max_trades_per_signal` and `paper_allow_same_signal_reentry` were defined but never read by any code path. Removed. `ConsumedSignalRegistry` already enforces the described semantics.
 
 ---
 
@@ -235,10 +251,11 @@ All parameters in `quantedge/config.py` — one authoritative source.
 | `paper_max_net_risk_per_trade_rs` | 0 (disabled) | Net risk gate: gross + costs |
 | `paper_max_daily_loss_rs` | **₹5,000** | Daily net loss limit — kills all positions |
 | `index_position_budget_rs` | **₹20,000** | Premium budget per index trade |
-| `paper_max_positions` | **3** | Maximum concurrent open positions |
+| `paper_max_positions` | **3** | Maximum concurrent open positions (Config.paper_max_positions) |
 | `paper_max_per_underlying` | **1** | Prevent double-stacking same stock/index |
 | `paper_max_quote_age_s` | **30s** | Stale quote threshold — older quotes reject entry |
 | `paper_require_opt_quality` | **True** | Require `ABOVE_VWAP` or `SC_BLAST` |
+| `paper_use_signal_t1_target` | **True** | Use opt["t1"] as profit target (aligns paper P&L with signal intent) |
 | `paper_cooldown_stop_min` | **25 min** | Cooldown after STOP_HIT |
 | `paper_cooldown_trail_min` | **15 min** | Cooldown after TRAIL_STOP |
 | `paper_cooldown_target_min` | **15 min** | Cooldown after TARGET_HIT |
@@ -375,10 +392,11 @@ python3 -m pytest tests/test_phase6_production_hardening.py -v
 python3 -m pytest tests/test_api_contract.py -v
 ```
 
-**772 pass, 1 skipped** across 25 test files.
+**793 pass, 1 skipped** across 26 test files.
 
 | Test file | What it covers |
 |---|---|
+| `test_blocker_fixes.py` | Signal T1 target, session_open from cfg, dead field removal |
 | `test_phase1_fixes.py` | Stale quote rejection, max_positions wiring, cache fingerprint, _fvs columns, cooldowns |
 | `test_phase2_signal_intelligence.py` | 10-state regime, 10 opportunity types, CE/PE directional factors, OI multi-timeframe |
 | `test_phase3_opportunity_selection.py` | Scorer dimensions, EV model, portfolio gates, mood score |
@@ -391,7 +409,7 @@ python3 -m pytest tests/test_api_contract.py -v
 | `test_ledger_integrity.py` | Restart recovery, reconciliation, capital invariant |
 | `test_opt_quality_gate.py` | ABOVE_VWAP / SC_BLAST gate: 24 deterministic tests |
 | `test_api_contract.py` | 131 live API contract tests (25 endpoints) |
-| *(13 more files)* | Indices, gates, blockers, schema validation, WS feed, … |
+| *(12 more files)* | Indices, gates, blockers, schema validation, WS feed, … |
 
 ---
 
@@ -425,4 +443,4 @@ This is a **research and paper trading system only**.
 
 ---
 
-*QuantEdge · strategy v2.1 · Phases 1–6 complete · **772 tests** · commit `0d423c0`*
+*QuantEdge · strategy v2.1 · Phases 1–6 + blocker fixes · **793 tests** · commit `701b7e1`*
