@@ -1506,12 +1506,33 @@ def make_server(host: str = "127.0.0.1", port: int = 8080) -> ThreadingHTTPServe
     return ThreadingHTTPServer((host, port), Handler)
 
 
+def _load_dotenv() -> None:
+    """Load key=value pairs from .env into os.environ (best-effort).
+
+    The dashboard is often started directly (python3 -m quantedge.dashboard)
+    without going through scanner.py which normally loads the .env file.
+    Without this, DHAN_CLIENT_ID and DHAN_ACCESS_TOKEN are not available
+    for live trading credential checks.
+    """
+    env_path = ROOT / ".env"
+    try:
+        for raw in env_path.read_text().splitlines():
+            line = raw.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, _, v = line.partition("=")
+                # setdefault: never overrides an already-set env var
+                os.environ.setdefault(k.strip(), v.strip())
+    except OSError:
+        pass
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(prog="quantedge.dashboard")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--out", type=Path, default=OUT_DIR, help="scanner output folder (default ./out)")
     ap.add_argument("--log", type=Path, default=LOG_FILE)
     a = ap.parse_args()
+    _load_dotenv()   # load .env so DHAN_* credentials are available for live trading
     Handler.out_dir, Handler.log_file = a.out, a.log
     try:
         srv = make_server(port=a.port)

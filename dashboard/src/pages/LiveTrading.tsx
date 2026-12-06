@@ -1056,7 +1056,12 @@ export function LiveTradingPage() {
     finally { setActionLoading(false) }
   }
 
-  // Auto-refresh account data every 60s when live trading is active
+  // Clear informational message once broker data has arrived
+  React.useEffect(() => {
+    if (summary?.funds?.available_balance != null && actionMessage) {
+      setActionMessage(null)
+    }
+  }, [summary?.funds?.available_balance])
   React.useEffect(() => {
     if (liveStatus !== 'ENABLED' && liveStatus !== 'STARTING') return
     const refreshAccount = async () => {
@@ -1138,19 +1143,49 @@ export function LiveTradingPage() {
         </div>
       )}
 
-      {/* ── Engine offline warning (shown when user tries to enable but engine not running) ── */}
-      {!engineActive && (liveStatus === 'STARTING' || liveStatus === 'ENABLED') && (
-        <div style={{ background: 'rgba(210,153,34,0.08)', border: '1px solid rgba(210,153,34,0.3)',
-                      borderRadius: 8, padding: '10px 14px', marginBottom: 14, fontSize: 13, color: '#d29922' }}>
-          ⚠ Live engine is not running. Live orders cannot be placed until the engine is started.
-          <span style={{ display: 'block', marginTop: 4, fontSize: 12, fontFamily: 'var(--font-mono)',
-                         color: 'var(--mut)' }}>
-            Start with: python3 -m quantedge --auto
-          </span>
-        </div>
-      )}
+      {/* ── Status banner — single, context-aware message ────────────────── */}
+      {(liveStatus === 'STARTING' || liveStatus === 'ENABLED') && (() => {
+        const funds = summary?.funds
+        const hasBrokerData = funds?.available_balance != null
+        const credsMissing  = !engineActive && !hasBrokerData && !actionError
+        const engineOffline = !engineActive && (hasBrokerData || liveStatus === 'ENABLED')
 
-      {/* ── Informational message (e.g. "queued, engine not running") ── */}
+        if (credsMissing) {
+          return (
+            <div style={{
+              background: 'rgba(248,81,73,0.08)', border: '1px solid rgba(248,81,73,0.3)',
+              borderRadius: 8, padding: '10px 14px', marginBottom: 14, fontSize: 13, color: '#f85149',
+            }}>
+              ⚠ Dhan credentials not found. Add to <code style={{ fontFamily: 'var(--font-mono)', background: 'rgba(255,255,255,0.08)', padding: '1px 5px', borderRadius: 3 }}>.env</code>:
+              <span style={{ display: 'block', marginTop: 6, fontFamily: 'var(--font-mono)', fontSize: 12, color: 'var(--mut)' }}>
+                DHAN_CLIENT_ID=your_id<br/>
+                DHAN_ACCESS_TOKEN=your_token
+              </span>
+              <span style={{ display: 'block', marginTop: 4, fontSize: 12, color: 'var(--mut)' }}>
+                Then restart the dashboard: <code style={{ fontFamily: 'var(--font-mono)' }}>python3 -m quantedge.dashboard</code>
+              </span>
+            </div>
+          )
+        }
+
+        if (engineOffline) {
+          return (
+            <div style={{
+              background: 'rgba(210,153,34,0.08)', border: '1px solid rgba(210,153,34,0.3)',
+              borderRadius: 8, padding: '10px 14px', marginBottom: 14, fontSize: 13, color: '#d29922',
+            }}>
+              ⚙ Broker connected. Live orders require the trading engine to be running.
+              <span style={{ display: 'block', marginTop: 4, fontSize: 12, fontFamily: 'var(--font-mono)', color: 'var(--mut)' }}>
+                python3 -m quantedge --auto
+              </span>
+            </div>
+          )
+        }
+
+        return null
+      })()}
+
+      {/* ── Informational message from server ── */}
       {actionMessage && !actionError && (
         <div style={{ background: 'rgba(88,166,255,0.08)', border: '1px solid rgba(88,166,255,0.3)',
                       borderRadius: 8, padding: '10px 14px', marginBottom: 14, fontSize: 13,
