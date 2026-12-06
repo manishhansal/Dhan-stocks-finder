@@ -491,6 +491,13 @@ class PaperTrader:
         self._counterfactuals: dict[str, dict] = {}
         # Phase 3: last market mood score — set by on_poll from the live engine
         self._last_mood_score: float = 0.0
+        # ── Live trading callbacks (Phase 2 — live execution mirroring) ──────────
+        # Set by LiveTrader to receive paper trade lifecycle events.
+        # These are plain callables: on_trade_opened(pos, now), on_trade_closed(pos, now)
+        # They must NEVER raise — any error is logged and ignored.
+        self.on_trade_opened_callback = None   # Callable[[PaperPosition, pd.Timestamp], None] | None
+        self.on_trade_closed_callback = None   # Callable[[PaperPosition, pd.Timestamp], None] | None
+        self.on_stop_changed_callback = None   # Callable[[PaperPosition, float, pd.Timestamp], None] | None
 
     # ── Phase 3: scorer accessor ──────────────────────────────────────────────────
     @property
@@ -1080,6 +1087,13 @@ class PaperTrader:
 
             # Phase 5: write CLOSED event to audit trail
             self._write_closed_event(pos, now)
+
+            # -- Live trading callback (Phase 2) ---------------------------------
+            if self.on_trade_closed_callback is not None:
+                try:
+                    self.on_trade_closed_callback(pos, now)
+                except Exception as _cb_err:
+                    self.log(f"  ! live on_trade_closed error: {_cb_err}")
 
             # ── cooldown: prevent re-entering the same signal too soon after any exit ──
             if status == PaperOutcome.STOP_HIT:
@@ -1825,6 +1839,15 @@ class PaperTrader:
         self.capital -= total_cost
         self.positions.append(pos)
 
+        # ── Live trading callback (Phase 2) ────────────────────────────────────────
+        # Fire on_trade_opened_callback so LiveTrader can mirror this paper trade.
+        # Non-blocking: callback failures must never disrupt paper trading.
+        if self.on_trade_opened_callback is not None:
+            try:
+                self.on_trade_opened_callback(pos, now)
+            except Exception as _cb_err:
+                self.log(f"  ! live callback on_trade_opened error: {_cb_err}")
+
         # 9e. Phase 5: write OPENED event to audit trail (non-blocking).
         # Uses the reporter module's idempotent JSONL append.
         try:
@@ -1946,6 +1969,14 @@ class PaperTrader:
             self.closed.append(pos)
             # Phase 5: write CLOSED event to audit trail
             self._write_closed_event(pos, now)
+
+            # -- Live trading callback (Phase 2) ---------------------------------
+            if self.on_trade_closed_callback is not None:
+                try:
+                    self.on_trade_closed_callback(pos, now)
+                except Exception as _cb_err:
+                    self.log(f"  ! live on_trade_closed error: {_cb_err}")
+
             trail_note = (
                 f"  [trailed {pos.trail_count}× locked Rs {pos.locked_pnl_rs:,.0f}]"
                 if pos.trail_count > 0 or pos.is_trailing else ""
