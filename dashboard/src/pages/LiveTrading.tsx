@@ -106,13 +106,18 @@ const fmtTime  = (s: string | undefined) => s ? s.slice(11, 19) : '—'
 const fmtDate  = (s: string | undefined) => s ? s.slice(0, 10) : '—'
 
 const statusColor = (s: string) =>
-  s === 'ENABLED' ? '#2ea043' : s === 'EMERGENCY_STOP' ? '#f85149'
-  : s === 'DEGRADED' || s === 'RECONCILIATION_REQUIRED' ? '#d29922' : '#8b96a5'
+  s === 'ENABLED' ? '#2ea043'
+  : s === 'EMERGENCY_STOP' ? '#f85149'
+  : s === 'DEGRADED' || s === 'RECONCILIATION_REQUIRED' || s === 'STARTING' || s === 'STOPPING' ? '#d29922'
+  : '#8b96a5'
 
 const statusLabel = (s: string) =>
-  s === 'ENABLED' ? '● LIVE' : s === 'STARTING' ? '◌ STARTING'
-  : s === 'STOPPING' ? '◌ STOPPING' : s === 'DEGRADED' ? '⚠ DEGRADED'
-  : s === 'EMERGENCY_STOP' ? '🚨 EMERGENCY STOP' : s === 'RECONCILIATION_REQUIRED' ? '⚠ RECONCILE'
+  s === 'ENABLED'   ? '● LIVE'
+  : s === 'STARTING'  ? '◌ STARTING'
+  : s === 'STOPPING'  ? '◌ STOPPING'
+  : s === 'DEGRADED'  ? '⚠ DEGRADED'
+  : s === 'EMERGENCY_STOP' ? '🚨 EMERGENCY STOP'
+  : s === 'RECONCILIATION_REQUIRED' ? '⚠ RECONCILE'
   : '○ DISABLED'
 
 function Pill({ label, variant }: { label: string; variant?: 'ok'|'warn'|'bad'|'info'|'' }) {
@@ -1107,10 +1112,15 @@ export function LiveTradingPage() {
             {status?.broker_connection
               ? <span style={{ color: '#2ea043' }}>● Dhan Connected</span>
               : <span style={{ color: 'var(--mut)' }}>○ Dhan Disconnected</span>}
-            {/* Engine status indicator */}
-            {engineActive
-              ? <span style={{ color: '#2ea043' }}>⚙ Engine Running</span>
-              : <span style={{ color: '#d29922' }} title="Start with: python3 -m quantedge --auto">⚙ Engine Offline</span>}
+            {/* Engine status — only show when live trading is active */}
+            {(isEnabled || isStarting) && (
+              engineActive
+                ? <span style={{ color: '#2ea043' }}>⚙ Engine Running</span>
+                : <span style={{ color: '#d29922', cursor: 'default' }}
+                    title="Start with: python3 -m quantedge --auto">
+                    ⚙ Engine Offline
+                  </span>
+            )}
           </div>
         </div>
 
@@ -1143,45 +1153,29 @@ export function LiveTradingPage() {
         </div>
       )}
 
-      {/* ── Status banner — single, context-aware message ────────────────── */}
+      {/* ── Status banner — only for genuine problems ───────────────────── */}
       {(liveStatus === 'STARTING' || liveStatus === 'ENABLED') && (() => {
         const funds = summary?.funds
         const hasBrokerData = funds?.available_balance != null
-        const credsMissing  = !engineActive && !hasBrokerData && !actionError
-        const engineOffline = !engineActive && (hasBrokerData || liveStatus === 'ENABLED')
-
-        if (credsMissing) {
+        // Only show a banner when credentials are genuinely missing/invalid
+        // and broker data hasn't arrived. Engine-offline is shown in the header chip.
+        if (!hasBrokerData && liveStatus === 'STARTING') {
           return (
             <div style={{
               background: 'rgba(248,81,73,0.08)', border: '1px solid rgba(248,81,73,0.3)',
               borderRadius: 8, padding: '10px 14px', marginBottom: 14, fontSize: 13, color: '#f85149',
             }}>
-              ⚠ Dhan credentials not found. Add to <code style={{ fontFamily: 'var(--font-mono)', background: 'rgba(255,255,255,0.08)', padding: '1px 5px', borderRadius: 3 }}>.env</code>:
-              <span style={{ display: 'block', marginTop: 6, fontFamily: 'var(--font-mono)', fontSize: 12, color: 'var(--mut)' }}>
-                DHAN_CLIENT_ID=your_id<br/>
-                DHAN_ACCESS_TOKEN=your_token
-              </span>
-              <span style={{ display: 'block', marginTop: 4, fontSize: 12, color: 'var(--mut)' }}>
-                Then restart the dashboard: <code style={{ fontFamily: 'var(--font-mono)' }}>python3 -m quantedge.dashboard</code>
-              </span>
-            </div>
-          )
-        }
-
-        if (engineOffline) {
-          return (
-            <div style={{
-              background: 'rgba(210,153,34,0.08)', border: '1px solid rgba(210,153,34,0.3)',
-              borderRadius: 8, padding: '10px 14px', marginBottom: 14, fontSize: 13, color: '#d29922',
-            }}>
-              ⚙ Broker connected. Live orders require the trading engine to be running.
-              <span style={{ display: 'block', marginTop: 4, fontSize: 12, fontFamily: 'var(--font-mono)', color: 'var(--mut)' }}>
-                python3 -m quantedge --auto
+              ⚠ Unable to connect to Dhan. Check credentials in{' '}
+              <code style={{ fontFamily: 'var(--font-mono)', background: 'rgba(255,255,255,0.08)',
+                             padding: '1px 5px', borderRadius: 3 }}>.env</code>
+              {' '}and restart the dashboard.
+              <span style={{ display: 'block', marginTop: 5, fontFamily: 'var(--font-mono)',
+                             fontSize: 11, color: 'var(--mut)' }}>
+                DHAN_CLIENT_ID=your_id &nbsp; DHAN_ACCESS_TOKEN=your_token
               </span>
             </div>
           )
         }
-
         return null
       })()}
 

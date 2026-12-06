@@ -1326,11 +1326,12 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 broker_msg = "Set DHAN_CLIENT_ID and DHAN_ACCESS_TOKEN in .env to fetch live data"
 
-            _write_state_patch({"status": "STARTING", "funds": funds_data})
+            _write_state_patch({"status": "STARTING" if not broker_ok else "ENABLED",
+                                "funds": funds_data})
             _queue_command("ENABLE", {"confirmed": True})
             engine_up = _is_engine_running()
             self._send_json(200, {
-                "status"           : "STARTING",
+                "status"           : "ENABLED" if broker_ok else "STARTING",
                 "queued"           : True,
                 "command"          : "ENABLE",
                 "engine_active"    : engine_up,
@@ -1338,10 +1339,8 @@ class Handler(BaseHTTPRequestHandler):
                 "broker_message"   : broker_msg,
                 "funds"            : funds_data,
                 "message"          : (
-                    "Live trading is starting. The engine is verifying broker "
-                    "connectivity, funds, and reconciliation. Status will update "
-                    "to ENABLED once all pre-flight checks pass."
-                    if engine_up else
+                    None if broker_ok else
+                    broker_msg if not broker_ok and not engine_up else
                     "Command queued. Start the live engine to complete enabling: "
                     "python3 -m quantedge --auto"
                 ),
