@@ -34,7 +34,7 @@ open http://127.0.0.1:8080
 | **Market data** | Dhan WebSocket v2 (binary) → REST fallback every 5s |
 | **Signal engine** | 7 engines, regime-adaptive, confirmed on 2 consecutive polls |
 | **Regime classifier** | 4-state (backtest) + 10-state DetailedRegimeState (live) |
-| **Opportunity types** | 10 classified setups per direction (sweep, VWAP reclaim, etc.) |
+| **State machines** | 34 named enums in `states.py` (all implicit machines formalised) || **Opportunity types** | 10 classified setups per direction (sweep, VWAP reclaim, etc.) |
 | **CE/PE logic** | Independent directional factors per OI state (not symmetric) |
 | **Paper trader** | Scorer-ranked entry, portfolio-aware, restart-safe |
 | **Starting capital** | ₹75,000 |
@@ -169,6 +169,47 @@ Market Data (Dhan WS/REST)
 ### Phase 6 — Production Hardening
 - 33 new tests covering: restart recovery, capital invariant, signal registry session guard, stale feed, WS fallback, daily limit kill-switch, aggregate risk cap, session-end close, hard-exit timing, stock-disabled mode, configuration consistency, reconciliation.
 - Verified: **no live trading code paths exist** — DhanClient has no order endpoints.
+
+### State Machine Formalization
+
+All implicit state machines identified and promoted to named, documented enums.
+`states.py` now contains **34 enums** (up from 30); every transition rule is documented inline.
+
+**Backend — 4 new enums:**
+
+- **`BackoffState`** (`ws_feed.py`) — Names the three states encoded in `DhanFeed._backoff_s`:
+  `INITIAL` (2 s reset on success), `BACKING_OFF` (doubles on each failure), `MAX_BACKOFF` (60 s cap).
+  Module constants `_WS_BACKOFF_INITIAL_S` / `_WS_BACKOFF_MAX_S` replace the two magic numbers in
+  `_connect_loop`. New `backoff_state` property makes the state observable.
+
+- **`QuoteFreshnessState`** (`live.py`) — Names the per-instrument
+  `NEVER_RECEIVED` / `FRESH` / `STALE` state previously encoded as an inline dict-membership
+  + timestamp-delta in `to_json()`. Now computed by `LiveEngine._quote_freshness_state(sym, now)`.
+  Module constant `_QUOTE_STALE_S = 20.0` replaces the hardcoded literal.
+
+- **`EmptyScanState`** (`scanner.py`) — Names the `SCANNING_NORMALLY` / `HOLIDAY_SUSPECTED` states
+  driven by the `empty_scans` counter. `_empty_scan_state(n)` replaces the bare
+  `>= _HOLIDAY_SCAN_THRESHOLD` comparison in the main loop.
+
+- **`PendingSignalState`** (`papertrader.py`) — Names the four lifecycle states of signals waiting
+  for an option plan: `AWAITING_OPTION` (keep in dict), `ENTERED`, `TIMED_OUT`,
+  `FADED_BEFORE_OPT` (all three remove from dict).
+  `PaperTrader._pending_signal_state(key, now, active)` mirrors `_cooldown_state` in structure.
+  `_update_pending()` iterates by named state instead of cascading `if sig is None / if sig.option is None`.
+
+**Frontend — 2 explicit state types:**
+
+- **`SseConnectionState`** (`useApi.ts`) — 4-state union
+  (`polling_fallback | connecting | connected | retrying`) replaces two independent `useState`
+  variables (`connected: boolean` + `mode: 'sse' | 'polling'`) and an unnamed `useRef` error
+  counter. Named constant `SSE_MAX_RETRIES = 3` replaces the hardcoded `>= 3` threshold.
+  Existing callers are unchanged — `connected` and `mode` are still returned as
+  backward-compatible derived fields.
+
+- **`RunDetailState`** (`Backtest.tsx`) — Discriminated union
+  (`idle | loading | loaded | error`) replaces three independent `useState` variables (`detail`,
+  `loading`, plus the overloaded `detail === null` ambiguity). `runState.detail` is only
+  accessible in the `loaded` branch — the TypeScript compiler now enforces the guard.
 
 ### Blocker Fixes (post-Phase 6)
 
@@ -426,7 +467,7 @@ python3 -m pytest tests/test_api_contract.py -v
 | `quantedge/dashboard.py` | HTTP server: 20+ API endpoints + SSE |
 | `quantedge/backtest.py` | Walk-forward backtester, rolling windows, extended metrics |
 | `quantedge/option_plan.py` | Option selection: VWAP trap, OI quality, delta targeting |
-| `quantedge/states.py` | All state machines (30 enums) |
+| `quantedge/states.py` | All state machines (34 enums, all transitions documented) |
 | `reports/audits/` | Full system audit: MASTER_SYSTEM_AUDIT.md, 10 audit documents |
 
 ---
@@ -443,4 +484,4 @@ This is a **research and paper trading system only**.
 
 ---
 
-*QuantEdge · strategy v2.1 · Phases 1–6 + blocker fixes · **793 tests** · commit `701b7e1`*
+*QuantEdge · strategy v2.1 · Phases 1–6 + blocker fixes + state machine formalization · **793 tests** · 34 named state enums*

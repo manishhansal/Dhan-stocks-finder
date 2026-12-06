@@ -20,7 +20,7 @@ from .option_plan import pick_option
 from .frames import fetch_frame
 from .optionchain import chain_view, pick_expiry
 from .signals import Candidate, analyze, select_top
-from .states import PlanState, ScannerPhase, AuthRetryState
+from .states import PlanState, ScannerPhase, AuthRetryState, EmptyScanState
 from .universe import FnoStock, build_universe
 
 OUT_DIR = Path(__file__).resolve().parent.parent / "out"
@@ -30,6 +30,17 @@ OUT_DIR = Path(__file__).resolve().parent.parent / "out"
 _AUTH_NOTIFY_PERIOD: int = 10
 # Consecutive empty scans that suggest an exchange holiday or a data outage, not a gap in signals.
 _HOLIDAY_SCAN_THRESHOLD: int = 3
+
+
+def _empty_scan_state(empty_scans: int) -> EmptyScanState:
+    """Derive the holiday-detection state from the consecutive-empty-scan counter.
+
+    SCANNING_NORMALLY — counter below threshold; market appears active.
+    HOLIDAY_SUSPECTED — counter reached _HOLIDAY_SCAN_THRESHOLD; scanner should exit.
+    """
+    return (EmptyScanState.HOLIDAY_SUSPECTED
+            if empty_scans >= _HOLIDAY_SCAN_THRESHOLD
+            else EmptyScanState.SCANNING_NORMALLY)
 
 
 def _plan_state(held: dict | None, now: pd.Timestamp) -> PlanState:
@@ -602,7 +613,7 @@ def main(argv: list[str] | None = None) -> int:
         if a.auto:
             # no usable data for 3 straight scans (15 min) on a weekday usually means an exchange holiday
             empty_scans = empty_scans + 1 if res["usable"] == 0 else 0
-            if empty_scans >= _HOLIDAY_SCAN_THRESHOLD:
+            if _empty_scan_state(empty_scans) == EmptyScanState.HOLIDAY_SUSPECTED:
                 print("No usable data for 3 consecutive scans (exchange holiday or data outage). Exiting.")
                 return 0
         if a.save:

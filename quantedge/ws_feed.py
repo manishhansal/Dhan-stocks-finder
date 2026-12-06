@@ -49,7 +49,7 @@ try:
 except ImportError:
     _WEBSOCKETS_AVAILABLE = False
 
-from .states import FeedState
+from .states import BackoffState, FeedState
 
 # SSL context using certifi's CA bundle (required on macOS Python installs from python.org)
 import ssl as _ssl
@@ -91,6 +91,10 @@ _SEG_TO_EXCH_STR: dict[str, str] = {
     "BSE_CURRENCY": "BSE_CURRENCY",
     "BSE_FNO":      "BSE_FNO",
 }
+
+# Reconnect backoff bounds (seconds)
+_WS_BACKOFF_INITIAL_S: float = 2.0   # starting / reset-on-success delay
+_WS_BACKOFF_MAX_S:     float = 60.0  # maximum delay (doubles on each failure, capped here)
 
 # Disconnect error codes from the Dhan server
 _DISC_CODES: dict[int, str] = {
@@ -150,8 +154,9 @@ class DhanFeed:
         self._last_recv_mono: float = 0.0
         self._running = False
         self._thread: threading.Thread | None = None
-        # Current reconnect backoff (seconds); 2.0 initially, doubles on each failure, capped at 60.
-        self._backoff_s: float = 2.0
+        # Current reconnect backoff (seconds); _WS_BACKOFF_INITIAL_S initially, doubles on each
+        # failure, capped at _WS_BACKOFF_MAX_S.
+        self._backoff_s: float = _WS_BACKOFF_INITIAL_S
 
         # Telemetry
         self.stats: dict[str, int | float] = {
@@ -160,6 +165,20 @@ class DhanFeed:
         }
 
     # ── public API ───────────────────────────────────────────────────────────
+
+    @property
+    def backoff_state(self) -> BackoffState:
+        """Current reconnect backoff state derived from _backoff_s.
+
+        INITIAL     — delay is at its initial/reset value (_WS_BACKOFF_INITIAL_S).
+        BACKING_OFF — delay has grown but not yet reached the cap.
+        MAX_BACKOFF — delay is at or above _WS_BACKOFF_MAX_S.
+        """
+        if self._backoff_s <= _WS_BACKOFF_INITIAL_S:
+            return BackoffState.INITIAL
+        if self._backoff_s >= _WS_BACKOFF_MAX_S:
+            return BackoffState.MAX_BACKOFF
+        return BackoffState.BACKING_OFF
 
     def start(self, instruments: Iterable[tuple[str, str]]) -> None:
         """Start the feed. instruments = iterable of (segment_str, security_id_str).
@@ -249,19 +268,19 @@ class DhanFeed:
         self._loop.run_until_complete(self._connect_loop())
 
     async def _connect_loop(self) -> None:
-        self._backoff_s = 2.0
+        self._backoff_s = _WS_BACKOFF_INITIAL_S
         self.stats["backoff_s"] = self._backoff_s
         while self._running:
             try:
                 await self._session()
-                self._backoff_s = 2.0
+                self._backoff_s = _WS_BACKOFF_INITIAL_S
                 self.stats["backoff_s"] = self._backoff_s
             except Exception as e:
                 self._connected = False
                 self.stats["errors"] += 1
                 self._log(f"  ! DhanFeed: {type(e).__name__}: {e}. Reconnecting in {self._backoff_s:.0f}s…")
-                await asyncio.sleep(min(self._backoff_s, 60.0))
-                self._backoff_s = min(self._backoff_s * 2.0, 60.0)
+                await asyncio.sleep(min(self._backoff_s, _WS_BACKOFF_MAX_S))
+                self._backoff_s = min(self._backoff_s * 2.0, _WS_BACKOFF_MAX_S)
                 self.stats["backoff_s"] = self._backoff_s
                 self.stats["reconnects"] += 1
 

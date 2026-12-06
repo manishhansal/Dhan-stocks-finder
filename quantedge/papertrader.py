@@ -61,6 +61,7 @@ from .dhan_client import IST
 from .states import (
     CooldownState, EntryRejectionReason, EntryState,
     ExecutionQuality, LivePositionStatus, OptionQuality, PaperOutcome, PaperPhase,
+    PendingSignalState,
 )
 # Phase 3: lazy import to avoid circular dependency
 def _get_scorer():
@@ -870,6 +871,28 @@ class PaperTrader:
             return CooldownState.COOLING
         return CooldownState.CLEAR
 
+    def _pending_signal_state(
+        self, key: tuple, now: pd.Timestamp, active: dict
+    ) -> PendingSignalState:
+        """Derive the removal-or-keep state for a pending (side, symbol) key.
+
+        Should only be called for keys that are present in self._pending.
+
+        AWAITING_OPTION  — signal is active but its option plan has not arrived yet; keep.
+        ENTERED          — option plan is now attached; entry will be attempted; remove.
+        TIMED_OUT        — option never arrived within paper_pending_timeout_s; remove.
+        FADED_BEFORE_OPT — signal left the active dict before the option arrived; remove.
+        """
+        first_seen = self._pending[key]
+        sig = active.get(key)
+        if sig is None:
+            return PendingSignalState.FADED_BEFORE_OPT
+        if sig.option is None:
+            if (now - first_seen).total_seconds() > self.cfg.paper_pending_timeout_s:
+                return PendingSignalState.TIMED_OUT
+            return PendingSignalState.AWAITING_OPTION
+        return PendingSignalState.ENTERED
+
     # ── main poll callback ────────────────────────────────────────────────────────
     def on_poll(self, now: pd.Timestamp, active: dict, recent: list,
                 extra_ltp: dict | None = None,
@@ -946,18 +969,15 @@ class PaperTrader:
             return
         open_keys = self._open_keys
         to_remove = []
-        for key, first_seen in list(self._pending.items()):
-            sig = active.get(key)
-            if sig is None:
-                to_remove.append(key)   # signal faded before option arrived
-                continue
-            if sig.option is None:
-                # still waiting for option — keep pending
-                if (now - first_seen).total_seconds() > self.cfg.paper_pending_timeout_s:
-                    to_remove.append(key)   # waited too long, give up
-                continue
-            # option has arrived — try to enter now
+        for key in list(self._pending.keys()):
+            state = self._pending_signal_state(key, now, active)
+            if state == PendingSignalState.AWAITING_OPTION:
+                continue  # option not yet attached; keep waiting
             to_remove.append(key)
+            if state != PendingSignalState.ENTERED:
+                continue  # signal faded or timed out; no entry attempt
+            # option has arrived — try to enter now
+            sig = active[key]
             if key in open_keys:
                 continue
             if self._cooldown_state(key, now) == CooldownState.COOLING:

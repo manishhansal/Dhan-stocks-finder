@@ -640,3 +640,92 @@ class SignalSourceType(StrEnum):
 
     CLOSED_CANDLE  = "CLOSED_CANDLE"    # 5m closed candle scanner (scanner.py)
     FORMING_CANDLE = "FORMING_CANDLE"   # live engine using the incomplete forming bar
+
+
+# ─── Infrastructure / operational state machines ────────────────────────────────
+
+
+class BackoffState(Enum):
+    """Reconnect backoff state of DhanFeed._connect_loop (ws_feed.py).
+
+    Three states encoded in the _backoff_s float.  Transitions are driven by
+    connection success (resets to INITIAL) and failure (doubles toward MAX_BACKOFF).
+
+    Constants:
+        _WS_BACKOFF_INITIAL_S = 2.0  — starting delay, also the reset value on success
+        _WS_BACKOFF_MAX_S     = 60.0 — cap; backoff never exceeds this
+
+    Transitions:
+        INITIAL     ──► BACKING_OFF  (first connection failure in a session)
+        BACKING_OFF ──► BACKING_OFF  (each additional failure doubles the delay, up to cap)
+        BACKING_OFF ──► MAX_BACKOFF  (delay reaches _WS_BACKOFF_MAX_S)
+        MAX_BACKOFF ──► INITIAL      (session reconnects successfully; delay resets)
+        BACKING_OFF ──► INITIAL      (session reconnects successfully; delay resets)
+    """
+
+    INITIAL     = auto()   # backoff at 2 s (initial / just recovered)
+    BACKING_OFF = auto()   # between initial and max; doubles on each failure
+    MAX_BACKOFF = auto()   # at the 60-second cap; failures no longer increase the wait
+
+
+class QuoteFreshnessState(Enum):
+    """Per-instrument quote freshness derived from LiveEngine._last_valid_quote (live.py).
+
+    Computed by LiveEngine._quote_freshness_state(sym, now) on each call.
+
+    Transition:
+        NEVER_RECEIVED ──► FRESH           (first valid quote received for the symbol)
+        FRESH          ──► STALE           (age_s >= _QUOTE_STALE_S with no new quote)
+        STALE          ──► FRESH           (new valid quote received)
+
+    _QUOTE_STALE_S = 20.0 s (module constant in live.py).
+
+    Used in LiveEngine.to_json() to build stale_syms / no_quote_syms for the feed
+    health dashboard without repeating the two-part inline condition.
+    """
+
+    NEVER_RECEIVED = auto()   # no quote received for this symbol since engine started
+    FRESH          = auto()   # quote received within _QUOTE_STALE_S seconds
+    STALE          = auto()   # quote exists but is older than _QUOTE_STALE_S
+
+
+class EmptyScanState(Enum):
+    """Consecutive-empty-scan holiday detector in scanner.main (--auto mode).
+
+    Transition:
+        SCANNING_NORMALLY ──► HOLIDAY_SUSPECTED  (empty_scans reaches _HOLIDAY_SCAN_THRESHOLD)
+        HOLIDAY_SUSPECTED  — scanner logs and exits; no return within the same process run
+
+    The counter resets to 0 on any scan that returns usable data, so the state only
+    becomes HOLIDAY_SUSPECTED when _HOLIDAY_SCAN_THRESHOLD (3) consecutive scans all
+    return 0 usable instruments (typically an exchange holiday or data outage).
+
+    _empty_scan_state(empty_scans) in scanner.py derives the state from the counter.
+    """
+
+    SCANNING_NORMALLY = auto()   # usable data received; counter below threshold
+    HOLIDAY_SUSPECTED = auto()   # too many consecutive empty scans; scanner will exit
+
+
+class PendingSignalState(Enum):
+    """Lifecycle state of a qualifying-but-option-less signal in PaperTrader._pending.
+
+    Signals that pass all quality gates but whose option plan has not yet been attached
+    are held in _pending: dict[tuple, pd.Timestamp] with the first-seen timestamp.
+    PaperTrader._pending_signal_state(key, now, active) derives the state on each
+    _update_pending() tick.
+
+    State graph (PaperTrader._update_pending):
+        AWAITING_OPTION  — signal still active; option plan not yet delivered; keep waiting
+        ENTERED          — option plan arrived; entry attempt made; slot removed
+        TIMED_OUT        — waited longer than paper_pending_timeout_s; slot removed
+        FADED_BEFORE_OPT — signal left active dict before option arrived; slot removed
+
+    AWAITING_OPTION is the only state where the key stays in _pending.
+    The other three states are transient and always result in removal from the dict.
+    """
+
+    AWAITING_OPTION   = auto()   # key is in _pending; option not yet attached
+    ENTERED           = auto()   # option arrived; entry attempted; key removed
+    TIMED_OUT         = auto()   # option never arrived in time; key removed
+    FADED_BEFORE_OPT  = auto()   # signal faded before option arrived; key removed

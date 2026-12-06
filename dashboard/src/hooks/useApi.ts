@@ -59,6 +59,23 @@ export async function apiFetch<T>(endpoint: string): Promise<T> {
   return res.json()
 }
 
+/** Discrete state of the SSE connection managed by useSSE.
+ *
+ *  Transitions:
+ *    polling_fallback ──► connecting     (EventSource created on first mount)
+ *    connecting       ──► connected      (onopen fires)
+ *    connected        ──► retrying       (onerror fires; count < SSE_MAX_RETRIES; browser auto-reconnects)
+ *    retrying         ──► connected      (browser reconnects; onopen fires again; count resets)
+ *    retrying         ──► polling_fallback (onerror fires; count reaches SSE_MAX_RETRIES)
+ *    connected        ──► polling_fallback (3rd consecutive error without an intervening success)
+ *
+ *  polling_fallback is also the initial state when EventSource is unavailable in the environment.
+ */
+export type SseConnectionState = 'polling_fallback' | 'connecting' | 'connected' | 'retrying'
+
+/** Number of consecutive SSE errors before the hook gives up and falls back to REST polling. */
+const SSE_MAX_RETRIES = 3
+
 /** SSE event types emitted by /api/events */
 export interface SSEOverview {
   asof?: string
@@ -92,21 +109,25 @@ export interface SSEPaper {
 /** Subscribe to Server-Sent Events from /api/events.
  *
  *  Calls onOverview when signal/feed state changes, onPaper when paper state changes.
- *  Automatically falls back to REST polling (via useApi) if EventSource is unavailable
- *  or the SSE connection fails after 3 consecutive errors.
+ *  Automatically falls back to REST polling if EventSource is unavailable or the SSE
+ *  connection fails after SSE_MAX_RETRIES consecutive errors.
+ *
+ *  Returns:
+ *    connectionState — the named SseConnectionState (use this for new code)
+ *    connected       — true only when connectionState === 'connected' (backward compat)
+ *    mode            — 'sse' when connected or retrying, 'polling' otherwise (backward compat)
  */
 export function useSSE(
   onOverview: (data: SSEOverview) => void,
   onPaper: (data: SSEPaper) => void,
-): { connected: boolean; mode: 'sse' | 'polling' } {
-  const [connected, setConnected] = useState(false)
-  const [mode, setMode] = useState<'sse' | 'polling'>('polling')
+): { connectionState: SseConnectionState; connected: boolean; mode: 'sse' | 'polling' } {
+  const [connectionState, setConnectionState] = useState<SseConnectionState>('polling_fallback')
   const errorCountRef = useRef(0)
   const esRef = useRef<EventSource | null>(null)
 
   useEffect(() => {
     if (typeof EventSource === 'undefined') {
-      setMode('polling')
+      // connectionState already 'polling_fallback' (the initial state); nothing to do
       return
     }
 
@@ -114,12 +135,12 @@ export function useSSE(
       if (esRef.current) {
         esRef.current.close()
       }
+      setConnectionState('connecting')
       const es = new EventSource(SSE_URL)
       esRef.current = es
 
       es.onopen = () => {
-        setConnected(true)
-        setMode('sse')
+        setConnectionState('connected')
         errorCountRef.current = 0
       }
 
@@ -136,14 +157,14 @@ export function useSSE(
       })
 
       es.onerror = () => {
-        setConnected(false)
         errorCountRef.current += 1
-        if (errorCountRef.current >= 3) {
-          // SSE failed 3 times — fall back to REST polling
+        if (errorCountRef.current >= SSE_MAX_RETRIES) {
+          // Too many consecutive errors — close and fall back to REST polling permanently
           es.close()
-          setMode('polling')
+          setConnectionState('polling_fallback')
         } else {
-          // Will auto-reconnect
+          // Browser will auto-reconnect; reflect the in-progress retry
+          setConnectionState('retrying')
         }
       }
     }
@@ -157,5 +178,10 @@ export function useSSE(
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  return { connected, mode }
+  return {
+    connectionState,
+    // Backward-compatible derived fields so existing callers need no changes:
+    connected: connectionState === 'connected',
+    mode: (connectionState === 'connected' || connectionState === 'retrying') ? 'sse' : 'polling',
+  }
 }

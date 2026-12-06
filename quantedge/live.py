@@ -34,10 +34,14 @@ from .frames import fetch_frame
 from .optionchain import chain_view, pick_expiry
 from .signals import Candidate, _sign, analyze, clip
 from .states import BarAlignmentState, OIState, LivePositionStatus, OptionOIState, OptionQuality, PollMode, SignalConfirmationState, T1Latch
-from .states import DetailedRegimeState, OpportunityType, SignalSourceType
+from .states import DetailedRegimeState, OpportunityType, QuoteFreshnessState, SignalSourceType
 from .universe import FnoStock
 
 SESSION_MIN, LAST_BAR_MIN = 9 * 60 + 15, 15 * 60 + 25
+
+# Seconds without a received quote before an instrument is considered stale for feed health.
+# Used by LiveEngine._quote_freshness_state() and to_json().
+_QUOTE_STALE_S: float = 20.0
 
 
 def _write_signal_event_safe(sig: "LiveSignal", event_type: str, now: "pd.Timestamp") -> None:
@@ -855,6 +859,20 @@ class LiveEngine:
         out["INDEX"] = sorted((s for s in shown if s.stock.is_index), key=lambda s: s.rank, reverse=True)[: self.cfg.index_top]
         return out
 
+    def _quote_freshness_state(self, sym: str, now: pd.Timestamp) -> QuoteFreshnessState:
+        """Return the freshness state of the last received quote for a given instrument symbol.
+
+        NEVER_RECEIVED — symbol has not appeared in any quote response since the engine started.
+        FRESH          — a valid quote was received within _QUOTE_STALE_S seconds of now.
+        STALE          — a quote was received at some point, but not recently enough.
+        """
+        ts = self._last_valid_quote.get(sym)
+        if ts is None:
+            return QuoteFreshnessState.NEVER_RECEIVED
+        if (now - ts).total_seconds() < _QUOTE_STALE_S:
+            return QuoteFreshnessState.FRESH
+        return QuoteFreshnessState.STALE
+
     # -- output -------------------------------------------------------------------------------
     def to_json(self, now: pd.Timestamp, top: dict) -> dict:
         def pick(sig: LiveSignal) -> dict:
@@ -886,10 +904,12 @@ class LiveEngine:
         # Compute feed health: how many instruments have stale quotes
         stale_syms = [
             u.symbol for u in self.universe
-            if u.symbol in self._last_valid_quote
-            and (now - self._last_valid_quote[u.symbol]).total_seconds() > 20.0
+            if self._quote_freshness_state(u.symbol, now) == QuoteFreshnessState.STALE
         ]
-        no_quote_syms = [u.symbol for u in self.universe if u.symbol not in self._last_valid_quote]
+        no_quote_syms = [
+            u.symbol for u in self.universe
+            if self._quote_freshness_state(u.symbol, now) == QuoteFreshnessState.NEVER_RECEIVED
+        ]
         return {"asof": now.strftime("%Y-%m-%d %H:%M:%S"), "engine": "live",
                 # Detailed coverage metrics (replaces the misleading single 'scanned' counter)
                 "universe_size"       : len(self.universe),
