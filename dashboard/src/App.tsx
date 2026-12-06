@@ -9,6 +9,7 @@ import { FeedHealthPage } from './pages/FeedHealth'
 import { ReportsPage } from './pages/Reports'
 import { BacktestPage } from './pages/Backtest'
 import { SettingsPage } from './pages/Settings'
+import { LiveTradingPage } from './pages/LiveTrading'
 
 export default function App() {
   const [page, setPage] = useState<Page>('overview')
@@ -18,6 +19,7 @@ export default function App() {
       case 'overview':  return <OverviewPage />
       case 'signals':   return <SignalsPage />
       case 'paper':     return <PaperTradingPage />
+      case 'live':      return <LiveTradingPage />
       case 'risk':      return <RiskPage />
       case 'feed':      return <FeedHealthPage />
       case 'reports':   return <ReportsPage />
