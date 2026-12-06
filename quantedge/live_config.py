@@ -27,28 +27,33 @@ class LiveConfig:
     # ── Capital allocation ──────────────────────────────────────────────────────
     # Maximum premium capital allocated to live trading.
     # MUST be set by the user. Never auto-increases.
-    max_live_capital_rs: float = 30_000.0
+    max_live_capital_rs: float = 75_000.0
 
     # Maximum premium per single live trade (absolute Rs limit).
-    max_premium_per_trade_rs: float = 10_000.0
+    # Matches paper trading index_position_budget_rs = ₹20,000.
+    max_premium_per_trade_rs: float = 20_000.0
 
     # Minimum lot-size budget: reject if one lot costs more than this.
     min_lot_budget_rs: float = 500.0
 
     # ── Per-trade risk ──────────────────────────────────────────────────────────
-    # Maximum planned loss per live trade (Rs). Must be < max_premium_per_trade_rs.
+    # Maximum planned loss per live trade (Rs).
+    # Matches paper_max_loss_per_trade_rs = ₹1,000.
     max_risk_per_trade_rs: float = 1_000.0
 
     # ── Daily limits ────────────────────────────────────────────────────────────
     # Maximum net loss per trading day before new live entries are blocked.
-    max_daily_loss_rs: float = 3_000.0
+    # Matches paper_max_daily_loss_rs = ₹5,000.
+    max_daily_loss_rs: float = 5_000.0
 
     # Maximum total open-position risk (sum of all open trades' planned risk).
+    # 5× risk_per_trade = ₹5,000 (matches daily limit).
     max_aggregate_risk_rs: float = 5_000.0
 
     # ── Position limits ─────────────────────────────────────────────────────────
     # Maximum concurrent live open positions.
-    max_concurrent_positions: int = 2
+    # Matches paper_max_positions = 3.
+    max_concurrent_positions: int = 3
 
     # Maximum live trades per day (new entries, not modifications).
     max_trades_per_day: int = 10

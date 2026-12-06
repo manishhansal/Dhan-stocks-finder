@@ -73,25 +73,25 @@ function makeSummary(overrides: Partial<Record<string, unknown>> = {}) {
     broker_connection: false,
     funds: { available_balance: 75000, utilized: 0, refreshed_at: null },
     risk_summary: {
-      max_live_capital_rs: 30000,
-      max_premium_per_trade_rs: 10000,
+      max_live_capital_rs: 75000,
+      max_premium_per_trade_rs: 20000,
       max_risk_per_trade_rs: 1000,
-      daily_loss_limit_rs: 3000,
+      daily_loss_limit_rs: 5000,
       daily_limit_active: false,
       daily_trades: 0,
       max_trades_per_day: 10,
       daily_realized_pnl_rs: 0,
       daily_unrealized_pnl_rs: 0,
       daily_total_pnl_rs: 0,
-      max_concurrent: 2,
+      max_concurrent: 3,
       max_aggregate_risk_rs: 5000,
     },
     config: {
-      max_live_capital_rs: 30000,
-      max_premium_per_trade_rs: 10000,
+      max_live_capital_rs: 75000,
+      max_premium_per_trade_rs: 20000,
       max_risk_per_trade_rs: 1000,
-      max_daily_loss_rs: 3000,
-      max_concurrent_positions: 2,
+      max_daily_loss_rs: 5000,
+      max_concurrent_positions: 3,
       max_trades_per_day: 10,
       max_orders_per_day: 30,
       max_quote_age_s: 30,
@@ -362,7 +362,7 @@ describe('D. Account Summary', () => {
       status: { status: 'ENABLED' },
       summary: {
         status: 'ENABLED',
-        risk_summary: { ...makeSummary().risk_summary, daily_limit_active: true, daily_total_pnl_rs: -3000 },
+        risk_summary: { ...makeSummary().risk_summary, daily_limit_active: true, daily_total_pnl_rs: -5000 },
       },
     })
     render(<LiveTradingPage />)
@@ -743,7 +743,7 @@ describe('M. Risk Tab', () => {
       status: { status: 'ENABLED' },
       summary: {
         status: 'ENABLED',
-        risk_summary: { ...makeSummary().risk_summary, daily_total_pnl_rs: -1500, daily_loss_limit_rs: 3000 },
+        risk_summary: { ...makeSummary().risk_summary, daily_total_pnl_rs: -2500, daily_loss_limit_rs: -5000 },
       },
     })
     const user = userEvent.setup()

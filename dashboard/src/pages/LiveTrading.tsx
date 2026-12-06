@@ -282,7 +282,10 @@ function LiveMasterToggle({ status, loading, onEnable, onDisable }: {
 // ── Account summary cards ──────────────────────────────────────────────────────
 
 function AccountSummaryCards({ summary }: { summary: LiveSummary | null }) {
-  if (!summary || summary.status === 'DISABLED') {
+  // Show disabled state when: no data yet, explicitly DISABLED, or status missing
+  const isDisabled = !summary || !summary.status || summary.status === 'DISABLED'
+
+  if (isDisabled) {
     return (
       <div className="card" style={{ display: 'flex', alignItems: 'center', gap: 14,
                                      marginBottom: 20, padding: '18px 20px' }}>
@@ -296,8 +299,8 @@ function AccountSummaryCards({ summary }: { summary: LiveSummary | null }) {
       </div>
     )
   }
-  const funds  = summary.funds
-  const risk   = summary.risk_summary
+  const funds  = summary.funds ?? {}
+  const risk   = summary.risk_summary ?? {}
   const cfg    = summary.config as Record<string, number>
   const deployed   = summary.live_capital_deployed_rs ?? 0
   const maxCap     = risk?.max_live_capital_rs ?? cfg?.max_live_capital_rs ?? 0
@@ -328,8 +331,8 @@ function AccountSummaryCards({ summary }: { summary: LiveSummary | null }) {
         sub={maxCap > 0 ? `${((deployed / maxCap) * 100).toFixed(0)}% of limit` : undefined} />
       <Card label="Remaining Capacity" value={fmtRs(remaining)}
         color={remaining < maxCap * 0.2 ? '#f85149' : '#2ea043'} />
-      <Card label="Open Positions" value={String(summary.open_positions_count)}
-        sub={`of ${cfg?.max_concurrent_positions ?? '?'} max`} />
+      <Card label="Open Positions" value={String(summary.open_positions_count ?? 0)}
+        sub={`of ${(summary.config as Record<string, number>)?.max_concurrent_positions ?? cfg?.max_concurrent_positions ?? 3} max`} />
       <Card label="Today Realized" value={fmt(risk?.daily_realized_pnl_rs)}
         color={pnlColor(risk?.daily_realized_pnl_rs ?? 0)} />
       <Card label="Unrealized" value={fmt(risk?.daily_unrealized_pnl_rs)}
@@ -639,11 +642,13 @@ function ComparisonTab({ dateFilter }: { dateFilter: string }) {
 
 function RiskTab({ summary }: { summary: LiveSummary | null }) {
   if (!summary) return <div style={{ color: 'var(--mut)', padding: 24 }}>No data</div>
-  const risk = summary.risk_summary
-  const cfg  = summary.config as Record<string, number>
+  const risk = summary.risk_summary ?? {}
+  const cfg  = (summary.config ?? {}) as Record<string, number>
   const dailyPnl   = risk?.daily_total_pnl_rs ?? 0
-  const dailyLimit = Math.abs(risk?.daily_loss_limit_rs ?? cfg?.max_daily_loss_rs ?? 1)
-  const pct = Math.min(100, (Math.abs(Math.min(0, dailyPnl)) / dailyLimit) * 100)
+  // daily_loss_limit_rs comes from backend as negative number; fallback to config default
+  const dailyLimitRaw = risk?.daily_loss_limit_rs ?? -(cfg?.max_daily_loss_rs ?? 5000)
+  const dailyLimit = Math.abs(dailyLimitRaw)
+  const pct = dailyLimit > 0 ? Math.min(100, (Math.abs(Math.min(0, dailyPnl)) / dailyLimit) * 100) : 0
 
   return (
     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: 10 }}>
@@ -670,9 +675,9 @@ function RiskTab({ summary }: { summary: LiveSummary | null }) {
       <div className="card">
         <h2>Positions</h2>
         {[
-          ['Open positions', `${summary.open_positions_count} / ${cfg?.max_concurrent_positions ?? '?'}`],
-          ["Today's trades", `${risk?.daily_trades ?? 0} / ${cfg?.max_trades_per_day ?? '?'}`],
-          ['Open risk', fmtRs(summary.total_open_risk_rs)],
+          ['Open positions', `${summary.open_positions_count ?? 0} / ${risk?.max_concurrent ?? cfg?.max_concurrent_positions ?? 3}`],
+          ["Today's trades", `${risk?.daily_trades ?? 0} / ${risk?.max_trades_per_day ?? cfg?.max_trades_per_day ?? 10}`],
+          ['Open risk', fmtRs(summary.total_open_risk_rs ?? 0)],
         ].map(([k, v]) => (
           <div key={k} style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6, fontSize: 13 }}>
             <span style={{ color: 'var(--mut)' }}>{k}</span>
@@ -684,10 +689,10 @@ function RiskTab({ summary }: { summary: LiveSummary | null }) {
       <div className="card">
         <h2>Capital Limits</h2>
         {[
-          ['Max allocation', fmtRs(cfg?.max_live_capital_rs)],
-          ['Max per trade', fmtRs(cfg?.max_premium_per_trade_rs)],
-          ['Max risk/trade', fmtRs(cfg?.max_risk_per_trade_rs)],
-          ['Max aggregate risk', fmtRs(cfg?.max_aggregate_risk_rs)],
+          ['Max allocation',     fmtRs(risk?.max_live_capital_rs     ?? cfg?.max_live_capital_rs     ?? 75000)],
+          ['Max per trade',      fmtRs(risk?.max_premium_per_trade_rs ?? cfg?.max_premium_per_trade_rs ?? 20000)],
+          ['Max risk/trade',     fmtRs(risk?.max_risk_per_trade_rs    ?? cfg?.max_risk_per_trade_rs    ?? 1000)],
+          ['Max aggregate risk', fmtRs(risk?.max_aggregate_risk_rs    ?? cfg?.max_aggregate_risk_rs    ?? 5000)],
         ].map(([k, v]) => (
           <div key={k} style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6, fontSize: 13 }}>
             <span style={{ color: 'var(--mut)' }}>{k}</span>
@@ -699,11 +704,11 @@ function RiskTab({ summary }: { summary: LiveSummary | null }) {
       <div className="card">
         <h2>Execution Limits</h2>
         {[
-          ['Max quote age', `${cfg?.max_quote_age_s ?? 30}s`],
-          ['Max spread', `${cfg?.max_spread_pct ?? 3}%`],
-          ['Max slippage', `${cfg?.max_slippage_pct ?? 1}%`],
-          ['Order timeout', `${cfg?.max_order_timeout_s ?? 90}s`],
-          ['Reprice attempts', String(cfg?.max_reprice_attempts ?? 2)],
+          ['Max quote age',     `${cfg?.max_quote_age_s     ?? 30}s`],
+          ['Max spread',        `${cfg?.max_spread_pct       ?? 3}%`],
+          ['Max slippage',      `${cfg?.max_slippage_pct     ?? 1}%`],
+          ['Order timeout',     `${cfg?.max_order_timeout_s  ?? 90}s`],
+          ['Reprice attempts',  `${cfg?.max_reprice_attempts ?? 2}`],
         ].map(([k, v]) => (
           <div key={k} style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6, fontSize: 13 }}>
             <span style={{ color: 'var(--mut)' }}>{k}</span>
@@ -783,12 +788,20 @@ function SettingsTab() {
     finally { setSaving(false) }
   }
 
-  const getVal = (key: string) => form[key] ?? String(cfg[key] ?? '')
+  const getVal = (key: string): string => {
+    // Return the user's pending edit first, then the loaded config value,
+    // then an empty string — never "undefined".
+    if (form[key] !== undefined) return form[key]
+    const v = cfg[key]
+    if (v === undefined || v === null) return ''
+    return String(v)
+  }
 
   return (
     <div style={{ maxWidth: 700 }}>
       <div style={{ marginBottom: 16, fontSize: 13, color: 'var(--mut)', lineHeight: 1.6 }}>
-        Live trading risk and capital configuration. Changes take effect on the next poll cycle.
+        Live trading risk and capital configuration. Defaults match paper trading settings.
+        Changes take effect on the next poll cycle.
         All limits are validated server-side — the frontend cannot bypass them.
       </div>
       {saveMsg && (

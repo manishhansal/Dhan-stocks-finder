@@ -879,7 +879,52 @@ class Handler(BaseHTTPRequestHandler):
 
         elif endpoint == "summary":
             state = _read_live_state()
-            self._send_json(200, state)
+            # Always return a fully-structured response so the React component
+            # never receives {} — which would make summary.status === undefined
+            # and cause String(summary.open_positions_count) = "undefined".
+            # When no state file exists, return LiveConfig defaults.
+            from .live_config import LiveConfig as _LC
+            _default_cfg = _LC().to_dict()
+            _cfg = state.get("config") or _default_cfg
+            _risk = state.get("risk_summary") or {
+                "daily_realized_pnl_rs"  : 0.0,
+                "daily_unrealized_pnl_rs": 0.0,
+                "daily_total_pnl_rs"     : 0.0,
+                "daily_limit_active"     : False,
+                "daily_trades"           : 0,
+                "daily_orders"           : 0,
+                "max_trades_per_day"     : _default_cfg.get("max_trades_per_day", 10),
+                "max_orders_per_day"     : _default_cfg.get("max_orders_per_day", 30),
+                "max_concurrent"         : _default_cfg.get("max_concurrent_positions", 3),
+                "max_risk_per_trade_rs"  : _default_cfg.get("max_risk_per_trade_rs", 1000.0),
+                "max_aggregate_risk_rs"  : _default_cfg.get("max_aggregate_risk_rs", 5000.0),
+                "max_live_capital_rs"    : _default_cfg.get("max_live_capital_rs", 30000.0),
+                "max_premium_per_trade_rs": _default_cfg.get("max_premium_per_trade_rs", 20000.0),
+                "daily_loss_limit_rs"    : -_default_cfg.get("max_daily_loss_rs", 5000.0),
+            }
+            self._send_json(200, {
+                "status"                   : state.get("status", "DISABLED"),
+                "emergency_stop"           : state.get("emergency_stop", False),
+                "reconciliation_blocked"   : state.get("reconciliation_blocked", False),
+                "session_date"             : state.get("session_date"),
+                "open_positions_count"     : state.get("open_positions_count", 0),
+                "closed_positions_count"   : state.get("closed_positions_count", 0),
+                "failed_trades_count"      : state.get("failed_trades_count", 0),
+                "daily_realized_pnl_rs"    : _risk.get("daily_realized_pnl_rs", 0.0),
+                "daily_unrealized_pnl_rs"  : _risk.get("daily_unrealized_pnl_rs", 0.0),
+                "daily_total_pnl_rs"       : _risk.get("daily_total_pnl_rs", 0.0),
+                "live_capital_deployed_rs" : state.get("live_capital_deployed_rs", 0.0),
+                "total_open_risk_rs"       : state.get("total_open_risk_rs", 0.0),
+                "broker_connection"        : state.get("status") not in ("DISABLED", None),
+                "funds"                    : state.get("funds", {
+                    "available_balance": None,
+                    "utilized": None,
+                    "refreshed_at": None,
+                }),
+                "risk_summary"             : _risk,
+                "config"                   : _cfg,
+                "config_version"           : state.get("config_version", "1.0"),
+            })
 
         elif endpoint == "open-positions":
             state = _read_live_state()
@@ -935,21 +980,42 @@ class Handler(BaseHTTPRequestHandler):
         elif endpoint == "config":
             state = _read_live_state()
             cfg_path = out / "live_config.json"
+            # Load from disk if saved, else use state.config, else LiveConfig defaults
+            from .live_config import LiveConfig as _LC
             cfg = {}
             if cfg_path.exists():
                 try:
                     cfg = json.loads(cfg_path.read_text())
                 except (OSError, ValueError):
                     pass
+            if not cfg:
+                cfg = state.get("config") or _LC().to_dict()
             self._send_json(200, {
-                "config"        : cfg or state.get("config", {}),
-                "config_version": state.get("config_version"),
+                "config"        : cfg,
+                "config_version": state.get("config_version", "1.0"),
             })
 
         elif endpoint == "risk":
             state = _read_live_state()
+            from .live_config import LiveConfig as _LC
+            _dc = _LC().to_dict()
+            risk = state.get("risk_summary") or {}
+            cfg  = state.get("config") or _dc
             self._send_json(200, {
-                "risk_summary"           : state.get("risk_summary", {}),
+                "risk_summary" : {
+                    "daily_realized_pnl_rs"  : risk.get("daily_realized_pnl_rs", 0.0),
+                    "daily_unrealized_pnl_rs": risk.get("daily_unrealized_pnl_rs", 0.0),
+                    "daily_total_pnl_rs"     : risk.get("daily_total_pnl_rs", 0.0),
+                    "daily_loss_limit_rs"    : -cfg.get("max_daily_loss_rs", _dc["max_daily_loss_rs"]),
+                    "daily_limit_active"     : risk.get("daily_limit_active", False),
+                    "daily_trades"           : risk.get("daily_trades", 0),
+                    "max_trades_per_day"     : cfg.get("max_trades_per_day", _dc["max_trades_per_day"]),
+                    "max_concurrent"         : cfg.get("max_concurrent_positions", _dc["max_concurrent_positions"]),
+                    "max_risk_per_trade_rs"  : cfg.get("max_risk_per_trade_rs", _dc["max_risk_per_trade_rs"]),
+                    "max_aggregate_risk_rs"  : cfg.get("max_aggregate_risk_rs", _dc["max_aggregate_risk_rs"]),
+                    "max_live_capital_rs"    : cfg.get("max_live_capital_rs", _dc["max_live_capital_rs"]),
+                    "max_premium_per_trade_rs": cfg.get("max_premium_per_trade_rs", _dc["max_premium_per_trade_rs"]),
+                },
                 "reconciliation_blocked" : state.get("reconciliation_blocked", False),
                 "emergency_stop_active"  : state.get("emergency_stop", False),
                 "total_open_risk_rs"     : state.get("total_open_risk_rs", 0),

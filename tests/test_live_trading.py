@@ -372,8 +372,8 @@ class TestLiveRiskManager(unittest.TestCase):
     def test_daily_loss_limit_blocks(self):
         from quantedge.states import LiveRejectionReason
         mgr, cfg = self._make_risk()
-        # Simulate -3100 realized loss (> -3000 limit)
-        mgr.update_pnl(-3100.0, 0.0)
+        # Simulate -5100 realized loss (> -5000 new default limit)
+        mgr.update_pnl(-5100.0, 0.0)
         result = mgr.check_entry_eligible(
             paper_trade_id="paper-008", signal_id="sig-008",
             security_id="12345", entry_px=100.0, lot_size=50, n_lots=1,
@@ -396,7 +396,7 @@ class TestLiveRiskManager(unittest.TestCase):
             security_id="12345", entry_px=100.0, lot_size=50, n_lots=1,
             stop_px=85.0, quote_age_s=5.0, spread_pct=1.5,
             available_funds=50000.0, required_margin=5000.0,
-            open_live_positions=2,  # == max_concurrent_positions
+            open_live_positions=3,  # == max_concurrent_positions (default now 3)
             total_open_risk_rs=0.0, live_capital_deployed=0.0,
             live_trading_enabled=True, is_emergency_stop=False,
             is_reconciliation_blocked=False, now=self._now(),
@@ -407,11 +407,12 @@ class TestLiveRiskManager(unittest.TestCase):
     def test_insufficient_capital_blocks(self):
         from quantedge.states import LiveRejectionReason
         mgr, cfg = self._make_risk()
-        # entry_px=200, lot_size=50, n_lots=1 → premium=10000, > max_premium_per_trade_rs(10000) fails at 10001
+        # entry_px=201, lot_size=50, n_lots=1 → premium=10050, > max_premium_per_trade_rs(20000)?
+        # Need to exceed 20000: entry_px=401 → 401×50=20050 > 20000
         result = mgr.check_entry_eligible(
             paper_trade_id="paper-010", signal_id="sig-010",
-            security_id="12345", entry_px=201.0, lot_size=50, n_lots=1,
-            stop_px=170.0, quote_age_s=5.0, spread_pct=1.5,
+            security_id="12345", entry_px=401.0, lot_size=50, n_lots=1,
+            stop_px=370.0, quote_age_s=5.0, spread_pct=1.5,
             available_funds=50000.0, required_margin=5000.0,
             open_live_positions=0, total_open_risk_rs=0.0,
             live_capital_deployed=0.0, live_trading_enabled=True,
@@ -602,7 +603,7 @@ class TestLiveTrader(unittest.TestCase):
         cfg.max_live_capital_rs = 30000.0
         cfg.max_premium_per_trade_rs = 10000.0
         cfg.max_risk_per_trade_rs = 1000.0
-        cfg.max_concurrent_positions = 2
+        cfg.max_concurrent_positions = 3  # matches paper trading default
         for k, v in cfg_kwargs.items():
             setattr(cfg, k, v)
 
