@@ -729,3 +729,158 @@ class PendingSignalState(Enum):
     ENTERED           = auto()   # option arrived; entry attempted; key removed
     TIMED_OUT         = auto()   # option never arrived in time; key removed
     FADED_BEFORE_OPT  = auto()   # signal faded before option arrived; key removed
+
+
+# ─── Live Trading State Machines (Phase 2 — broker execution) ─────────────────
+
+
+class LiveOrderState(StrEnum):
+    """Full lifecycle of a single Dhan broker order.
+
+    Transition graph:
+        CREATED       ──► VALIDATING         (validation checks begin)
+        VALIDATING    ──► PREPARED            (all pre-flight checks passed)
+        VALIDATING    ──► FAILED              (a validation gate rejected the order)
+        PREPARED      ──► SUBMITTING          (request being sent to Dhan API)
+        SUBMITTING    ──► PENDING             (Dhan accepted; order in exchange queue)
+        SUBMITTING    ──► SUBMISSION_UNKNOWN  (network timeout; outcome unknown)
+        SUBMISSION_UNKNOWN ──► PENDING        (correlation-ID query confirms pending)
+        SUBMISSION_UNKNOWN ──► FILLED         (correlation-ID query confirms filled)
+        SUBMISSION_UNKNOWN ──► REJECTED       (correlation-ID query confirms rejected)
+        SUBMISSION_UNKNOWN ──► FAILED         (cannot determine status after retries)
+        PENDING       ──► PARTIALLY_FILLED    (some qty filled, rest pending)
+        PENDING       ──► FILLED              (fully filled)
+        PENDING       ──► CANCELLED           (cancel request accepted)
+        PENDING       ──► REJECTED            (exchange rejected)
+        PENDING       ──► EXPIRED             (validity expired)
+        PENDING       ──► MODIFY_PENDING      (modify request submitted)
+        PENDING       ──► CANCEL_PENDING      (cancel request submitted)
+        MODIFY_PENDING ──► PENDING            (modify confirmed)
+        MODIFY_PENDING ──► FILLED             (modified and filled)
+        CANCEL_PENDING ──► CANCELLED          (cancel confirmed)
+        CANCEL_PENDING ──► FILLED             (filled before cancel arrived)
+        PARTIALLY_FILLED ──► FILLED           (remaining qty filled)
+        PARTIALLY_FILLED ──► CANCELLED        (remaining qty cancelled)
+        PARTIALLY_FILLED ──► CANCEL_PENDING   (cancel submitted for remainder)
+        any active    ──► RECONCILIATION_REQUIRED  (state mismatch detected)
+    """
+    CREATED                 = "CREATED"
+    VALIDATING              = "VALIDATING"
+    PREPARED                = "PREPARED"
+    SUBMITTING              = "SUBMITTING"
+    SUBMISSION_UNKNOWN      = "SUBMISSION_UNKNOWN"
+    PENDING                 = "PENDING"
+    PARTIALLY_FILLED        = "PARTIALLY_FILLED"
+    FILLED                  = "FILLED"
+    MODIFY_PENDING          = "MODIFY_PENDING"
+    CANCEL_PENDING          = "CANCEL_PENDING"
+    CANCELLED               = "CANCELLED"
+    REJECTED                = "REJECTED"
+    EXPIRED                 = "EXPIRED"
+    FAILED                  = "FAILED"
+    RECONCILIATION_REQUIRED = "RECONCILIATION_REQUIRED"
+
+
+class LiveTradeState(StrEnum):
+    """Lifecycle of a live trade (one paper-to-live mirror event).
+
+    Transition graph:
+        PENDING_ENTRY    ──► OPEN               (entry order filled, qty > 0)
+        PENDING_ENTRY    ──► FAILED             (entry rejected/cancelled/timed out)
+        OPEN             ──► PARTIALLY_EXITED   (partial exit fill)
+        OPEN             ──► EXIT_PENDING       (exit order submitted)
+        PARTIALLY_EXITED ──► EXIT_PENDING       (additional exit order)
+        PARTIALLY_EXITED ──► CLOSED             (all qty exited, broker confirms)
+        EXIT_PENDING     ──► CLOSED             (exit order fully filled)
+        EXIT_PENDING     ──► PARTIALLY_EXITED   (exit partially filled)
+        any              ──► MANUAL_INTERVENTION_REQUIRED  (reconciliation failure)
+
+    CLOSED is only set when broker confirms zero remaining net quantity.
+    """
+    PENDING_ENTRY                  = "PENDING_ENTRY"
+    OPEN                           = "OPEN"
+    PARTIALLY_EXITED               = "PARTIALLY_EXITED"
+    EXIT_PENDING                   = "EXIT_PENDING"
+    CLOSED                         = "CLOSED"
+    FAILED                         = "FAILED"
+    MANUAL_INTERVENTION_REQUIRED   = "MANUAL_INTERVENTION_REQUIRED"
+
+
+class ReconciliationState(StrEnum):
+    """State of a live trade's reconciliation against the broker.
+
+    Transitions (live_reconciliation.py):
+        NOT_CHECKED         ──► MATCHED             (broker confirms our records)
+        NOT_CHECKED         ──► MISMATCHED          (broker data differs from internal)
+        NOT_CHECKED         ──► BROKER_POSITION_UNKNOWN  (cannot fetch positions)
+        NOT_CHECKED         ──► ORDER_UNKNOWN        (order not found at broker)
+        MISMATCHED          ──► RESOLVED             (mismatch investigated and corrected)
+        BROKER_POSITION_UNKNOWN ──► MATCHED          (later fetch succeeds)
+        ORDER_UNKNOWN       ──► MATCHED              (order found in later query)
+    """
+    NOT_CHECKED             = "NOT_CHECKED"
+    MATCHED                 = "MATCHED"
+    MISMATCHED              = "MISMATCHED"
+    BROKER_POSITION_UNKNOWN = "BROKER_POSITION_UNKNOWN"
+    ORDER_UNKNOWN           = "ORDER_UNKNOWN"
+    RESOLVED                = "RESOLVED"
+
+
+class LiveTradingStatus(StrEnum):
+    """Master status of the live trading subsystem.
+
+    Transition graph (live_trader.py):
+        DISABLED            ──► STARTING           (user enables via dashboard)
+        STARTING            ──► ENABLED            (all pre-flight checks pass)
+        STARTING            ──► DISABLED           (pre-flight check fails)
+        ENABLED             ──► STOPPING           (user disables via dashboard)
+        STOPPING            ──► DISABLED           (shutdown complete)
+        ENABLED             ──► DEGRADED           (non-critical component failure)
+        DEGRADED            ──► ENABLED            (component recovers)
+        ENABLED             ──► EMERGENCY_STOP     (user triggers emergency stop)
+        DEGRADED            ──► EMERGENCY_STOP     (user triggers emergency stop)
+        ENABLED             ──► RECONCILIATION_REQUIRED  (reconciliation mismatch)
+        EMERGENCY_STOP      ──► RECONCILIATION_REQUIRED  (after stop action)
+        RECONCILIATION_REQUIRED ──► DISABLED       (after manual resolution)
+
+    Default state after any restart: DISABLED.
+    """
+    DISABLED                 = "DISABLED"
+    ENABLED                  = "ENABLED"
+    STARTING                 = "STARTING"
+    STOPPING                 = "STOPPING"
+    DEGRADED                 = "DEGRADED"
+    EMERGENCY_STOP           = "EMERGENCY_STOP"
+    RECONCILIATION_REQUIRED  = "RECONCILIATION_REQUIRED"
+
+
+class LiveRejectionReason(StrEnum):
+    """Reason a paper trade was not mirrored to live execution.
+
+    Every live trade rejection is logged with one of these reasons.
+    Dashboard and audit trails can filter and report by rejection reason.
+    """
+    LIVE_TRADING_DISABLED          = "LIVE_TRADING_DISABLED"
+    AUTH_FAILURE                   = "AUTH_FAILURE"
+    MARKET_CLOSED                  = "MARKET_CLOSED"
+    AFTER_ENTRY_CUTOFF             = "AFTER_ENTRY_CUTOFF"
+    STALE_QUOTE                    = "STALE_QUOTE"
+    EXCESSIVE_SPREAD               = "EXCESSIVE_SPREAD"
+    INVALID_CONTRACT               = "INVALID_CONTRACT"
+    LOT_SIZE_UNVERIFIED            = "LOT_SIZE_UNVERIFIED"
+    ZERO_LOTS_AFFORDABLE           = "ZERO_LOTS_AFFORDABLE"
+    INSUFFICIENT_CAPITAL           = "INSUFFICIENT_CAPITAL"
+    INSUFFICIENT_MARGIN            = "INSUFFICIENT_MARGIN"
+    RISK_BUDGET_EXCEEDED           = "RISK_BUDGET_EXCEEDED"
+    DAILY_LOSS_LIMIT               = "DAILY_LOSS_LIMIT"
+    MAX_POSITIONS_REACHED          = "MAX_POSITIONS_REACHED"
+    AGGREGATE_RISK_CAP             = "AGGREGATE_RISK_CAP"
+    DUPLICATE_PAPER_TRADE          = "DUPLICATE_PAPER_TRADE"
+    POSITION_CONFLICT              = "POSITION_CONFLICT"
+    RECONCILIATION_REQUIRED        = "RECONCILIATION_REQUIRED"
+    EMERGENCY_STOP                 = "EMERGENCY_STOP"
+    ORDER_SUBMISSION_FAILED        = "ORDER_SUBMISSION_FAILED"
+    ORDER_REJECTED_BY_BROKER       = "ORDER_REJECTED_BY_BROKER"
+    ORDER_TIMEOUT                  = "ORDER_TIMEOUT"
+    PARTIAL_FILL_BELOW_MINIMUM     = "PARTIAL_FILL_BELOW_MINIMUM"
+    SYSTEM_ERROR                   = "SYSTEM_ERROR"
