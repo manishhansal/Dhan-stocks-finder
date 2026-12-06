@@ -252,8 +252,16 @@ function ConfirmDialog({
 function LiveMasterToggle({ status, loading, onEnable, onDisable }: {
   status: string; loading: boolean; onEnable: () => void; onDisable: () => void
 }) {
-  const isEnabled = status === 'ENABLED'
-  const isBusy = status === 'STARTING' || status === 'STOPPING' || loading
+  // "Active" = user intent is ON (STARTING = mid-enable, ENABLED, DEGRADED)
+  const isActive   = ['ENABLED', 'STARTING', 'DEGRADED', 'RECONCILIATION_REQUIRED'].includes(status)
+  // "Hard-locked" = cannot toggle at all (STOPPING, EMERGENCY_STOP, action in-flight)
+  const isHardLocked = status === 'STOPPING' || status === 'EMERGENCY_STOP' || loading
+  // Color: green when fully ENABLED, amber when in-progress, red for emergency, grey for off
+  const bgColor = status === 'ENABLED' ? '#2ea043'
+    : status === 'STARTING' || status === 'STOPPING' || status === 'DEGRADED' ? '#d29922'
+    : status === 'EMERGENCY_STOP' ? '#f85149'
+    : '#262d38'
+
   return (
     <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
       <div style={{ textAlign: 'right' }}>
@@ -263,17 +271,33 @@ function LiveMasterToggle({ status, loading, onEnable, onDisable }: {
           {statusLabel(status)}
         </div>
       </div>
-      <button onClick={isEnabled ? onDisable : onEnable} disabled={isBusy}
-        title={isEnabled ? 'Disable live trading' : 'Enable live trading'}
+      <button
+        onClick={isActive ? onDisable : onEnable}
+        disabled={isHardLocked}
+        title={isActive ? 'Disable live trading' : 'Enable live trading'}
         style={{
-          width: 52, height: 28, borderRadius: 14, border: 'none', cursor: isBusy ? 'not-allowed' : 'pointer',
-          background: isEnabled ? '#2ea043' : '#262d38', position: 'relative',
-          transition: 'background 0.2s', opacity: isBusy ? 0.6 : 1,
+          width: 52, height: 28, borderRadius: 14, border: 'none',
+          cursor: isHardLocked ? 'not-allowed' : 'pointer',
+          background: bgColor, position: 'relative',
+          transition: 'background 0.2s', opacity: isHardLocked ? 0.5 : 1,
         }}>
-        <div style={{
-          width: 20, height: 20, borderRadius: 10, background: '#fff',
-          position: 'absolute', top: 2, left: isEnabled ? 26 : 2, transition: 'left 0.2s',
-        }} />
+        {/* Spinner dot when in a transitional state */}
+        {(status === 'STARTING' || status === 'STOPPING') ? (
+          <div style={{
+            width: 14, height: 14, borderRadius: 7,
+            border: '2px solid rgba(255,255,255,0.4)',
+            borderTopColor: '#fff',
+            position: 'absolute', top: 5, left: isActive ? 30 : 4,
+            animation: 'spin 0.8s linear infinite',
+          }} />
+        ) : (
+          <div style={{
+            width: 20, height: 20, borderRadius: 10, background: '#fff',
+            position: 'absolute', top: 2,
+            left: isActive ? 26 : 2,
+            transition: 'left 0.2s',
+          }} />
+        )}
       </button>
     </div>
   )
@@ -323,8 +347,12 @@ function AccountSummaryCards({ summary }: { summary: LiveSummary | null }) {
   return (
     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(148px, 1fr))', gap: 10, marginBottom: 20 }}>
       <Card label="Broker Balance"
-        value={funds?.available_balance != null ? fmtRs(funds.available_balance) : <span style={{ color: 'var(--mut)', fontSize: 13 }}>Fetching…</span>}
-        sub={funds?.refreshed_at ? `Updated ${fmtTime(funds.refreshed_at)}` : 'Not yet fetched'} />
+        value={funds?.available_balance != null
+          ? fmtRs(funds.available_balance)
+          : <span style={{ color: 'var(--mut)', fontSize: 13 }}>Fetching…</span>}
+        sub={funds?.available_balance != null && funds?.utilized != null
+          ? `₹${Number(funds.utilized).toLocaleString('en-IN', {maximumFractionDigits:0})} utilized`
+          : funds?.refreshed_at ? `Updated ${fmtTime(funds.refreshed_at)}` : 'Connecting to Dhan…'} />
       <Card label="Live Allocation" value={fmtRs(maxCap)} sub="Configured max" />
       <Card label="Deployed Premium" value={fmtRs(deployed)}
         color={deployed > 0 ? '#d29922' : 'var(--txt)'}
@@ -1013,13 +1041,14 @@ export function LiveTradingPage() {
       if (!r.ok) {
         setActionError(d.message || d.error || `${endpoint} failed`)
       } else {
-        // Show informational message from server (e.g., engine not running)
-        if (d.message && d.status !== 'DISABLED') {
-          setActionMessage(d.message)
+        // Show informational or broker message
+        const infoMsg = d.broker_message || d.message
+        if (infoMsg && d.status !== 'DISABLED') {
+          setActionMessage(infoMsg)
         }
-        // If server wrote the new status, refresh immediately
-        setTimeout(refreshAll, 300)
-        // Keep refreshing for a bit in case engine is processing
+        // Refresh immediately — server already wrote new state
+        setTimeout(refreshAll, 200)
+        // Also refresh at 3s and 8s to catch engine processing
         setTimeout(refreshAll, 3000)
         setTimeout(refreshAll, 8000)
       }
@@ -1027,6 +1056,21 @@ export function LiveTradingPage() {
     finally { setActionLoading(false) }
   }
 
+  // Auto-refresh account data every 60s when live trading is active
+  React.useEffect(() => {
+    if (liveStatus !== 'ENABLED' && liveStatus !== 'STARTING') return
+    const refreshAccount = async () => {
+      try {
+        await fetch('/api/v1/live-trading/refresh-account', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}),
+        })
+        refreshSummary()
+      } catch { /* non-critical */ }
+    }
+    refreshAccount() // immediate fetch when going active
+    const id = setInterval(refreshAccount, 60000)
+    return () => clearInterval(id)
+  }, [liveStatus, refreshSummary])
   const tabs: { id: TabId; label: string; badge?: number }[] = [
     { id: 'open',        label: 'Open Positions', badge: status?.open_positions_count },
     { id: 'closed',      label: 'Closed',         badge: status?.closed_positions_count },

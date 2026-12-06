@@ -34,6 +34,13 @@ vi.mock('../hooks/useApi', () => ({
 import { useApi } from '../hooks/useApi'
 const mockUseApi = vi.mocked(useApi)
 
+// Clear fetch mock between every test to prevent call-index pollution
+// (auto-refresh effects firing in earlier tests would corrupt calls[n] in later tests)
+beforeEach(() => {
+  mockFetch.mockClear()
+  mockFetch.mockResolvedValue({ ok: false, json: async () => ({}) })
+})
+
 // ── Import components under test ──────────────────────────────────────────────
 
 import { LiveTradingPage } from '../pages/LiveTrading'
@@ -259,7 +266,10 @@ describe('B. Confirmation Dialog — Enable', () => {
         body: expect.stringContaining('"confirmed":true'),
       })
     ))
-    const body = JSON.parse(mockFetch.mock.calls[0][1].body)
+    // Use find to be order-independent (auto-refresh may have fired earlier)
+    const enableCall = mockFetch.mock.calls.find(c => c[0] === '/api/v1/live-trading/enable')
+    expect(enableCall).toBeTruthy()
+    const body = enableCall ? JSON.parse(enableCall[1].body) : {}
     expect(body.confirmed).toBe(true)
     expect(body.acknowledged_real_money).toBe(true)
   })
@@ -314,7 +324,10 @@ describe('C. Emergency Stop Dialog', () => {
       '/api/v1/live-trading/emergency-stop',
       expect.objectContaining({ method: 'POST' })
     ))
-    const body = JSON.parse(mockFetch.mock.calls[0][1].body)
+    // Use find to be order-independent
+    const stopCall = mockFetch.mock.calls.find(c => c[0] === '/api/v1/live-trading/emergency-stop')
+    expect(stopCall).toBeTruthy()
+    const body = stopCall ? JSON.parse(stopCall[1].body) : {}
     expect(body.confirmed).toBe(true)
   })
 })

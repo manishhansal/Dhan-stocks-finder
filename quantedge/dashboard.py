@@ -1296,15 +1296,48 @@ class Handler(BaseHTTPRequestHandler):
             # Immediately write STARTING to state file so the toggle
             # responds at once — the engine will finish enable (auth, funds,
             # reconciliation) and update to ENABLED or DISABLED.
-            _write_state_patch({"status": "STARTING"})
+            # Also try to fetch real Dhan data right now if credentials available.
+            import os as _os
+            _cid = _os.getenv("DHAN_CLIENT_ID", "")
+            _tok = _os.getenv("DHAN_ACCESS_TOKEN", "")
+            funds_data = {"available_balance": None, "utilized": None, "refreshed_at": None}
+            broker_ok  = False
+            broker_msg = "Credentials not set in environment"
+            if _cid and _tok:
+                try:
+                    from .dhan_trading_client import DhanTradingClient as _DTC2
+                    _tc2 = _DTC2(_cid, _tok, order_rate_s=0.5, funds_rate_s=0.5)
+                    _ok, _msg = _tc2.verify_connection()
+                    if _ok:
+                        _f = _tc2.get_fund_limits()
+                        funds_data = {
+                            "available_balance" : _f.available_balance,
+                            "utilized"          : _f.utilized,
+                            "withdrawable"      : _f.withdrawable,
+                            "collateral"        : _f.collateral,
+                            "refreshed_at"      : datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S"),
+                        }
+                        broker_ok  = True
+                        broker_msg = "Broker connected"
+                    else:
+                        broker_msg = f"Broker auth failed: {_msg}"
+                except Exception as _e2:
+                    broker_msg = f"Broker fetch error: {str(_e2)[:60]}"
+            else:
+                broker_msg = "Set DHAN_CLIENT_ID and DHAN_ACCESS_TOKEN in .env to fetch live data"
+
+            _write_state_patch({"status": "STARTING", "funds": funds_data})
             _queue_command("ENABLE", {"confirmed": True})
             engine_up = _is_engine_running()
             self._send_json(200, {
-                "status"       : "STARTING",
-                "queued"       : True,
-                "command"      : "ENABLE",
-                "engine_active": engine_up,
-                "message"      : (
+                "status"           : "STARTING",
+                "queued"           : True,
+                "command"          : "ENABLE",
+                "engine_active"    : engine_up,
+                "broker_connected" : broker_ok,
+                "broker_message"   : broker_msg,
+                "funds"            : funds_data,
+                "message"          : (
                     "Live trading is starting. The engine is verifying broker "
                     "connectivity, funds, and reconciliation. Status will update "
                     "to ENABLED once all pre-flight checks pass."
@@ -1407,11 +1440,39 @@ class Handler(BaseHTTPRequestHandler):
             })
 
         elif endpoint == "refresh-account":
+            # Try to fetch real Dhan funds immediately (dashboard can do this directly)
+            import os as _os3
+            _cid3 = _os3.getenv("DHAN_CLIENT_ID", "")
+            _tok3 = _os3.getenv("DHAN_ACCESS_TOKEN", "")
+            fetched = False
+            funds_resp = {}
+            if _cid3 and _tok3:
+                try:
+                    from .dhan_trading_client import DhanTradingClient as _DTC3
+                    _tc3 = _DTC3(_cid3, _tok3, order_rate_s=0.5, funds_rate_s=0.5)
+                    _f3  = _tc3.get_fund_limits()
+                    funds_resp = {
+                        "available_balance" : _f3.available_balance,
+                        "utilized"          : _f3.utilized,
+                        "withdrawable"      : _f3.withdrawable,
+                        "collateral"        : _f3.collateral,
+                        "sod_limit"         : _f3.sod_limit,
+                        "refreshed_at"      : datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S"),
+                    }
+                    _write_state_patch({"funds": funds_resp})
+                    fetched = True
+                except Exception as _e3:
+                    funds_resp = {"error": str(_e3)[:100]}
+            else:
+                funds_resp = {"error": "DHAN_CLIENT_ID or DHAN_ACCESS_TOKEN not set in environment"}
+
+            # Also queue for engine to pick up
             _queue_command("REFRESH_ACCOUNT", {})
             self._send_json(200, {
-                "queued"  : True,
-                "command" : "REFRESH_ACCOUNT",
-                "message" : "Account refresh has been queued.",
+                "fetched"  : fetched,
+                "funds"    : funds_resp,
+                "queued"   : True,
+                "message"  : "Account balance fetched from Dhan." if fetched else funds_resp.get("error"),
             })
 
         elif endpoint == "config":
