@@ -136,8 +136,8 @@ class Config:
     paper_max_daily_loss_rs: float     = 5_000.0   # maximum daily net loss (Rs); overrides pct when > 0
     index_position_budget_rs: float    = 20_000.0  # premium capital per index trade (Rs)
     paper_max_positions: int           = 3         # maximum concurrent open paper positions
-    paper_max_trades_per_signal: int   = 1         # max paper trades per confirmed signal lifecycle
-    paper_allow_same_signal_reentry: bool = False  # block re-entry for consumed signal IDs
+    # Two placeholder dedup fields were removed in Phase 6 cleanup.
+    # Deduplication semantics are enforced by ConsumedSignalRegistry.
 
     # paper trading execution quality and slippage
     # Slippage defaults to 0 so existing test baselines are unchanged.
@@ -248,14 +248,15 @@ class Config:
     paper_cooldown_trail_min: int = 15      # cooldown after TRAIL_STOP (minutes): trend exhausted
     paper_cooldown_target_min: int = 15     # cooldown after TARGET_HIT / TRAIL_WEAK_EXIT (minutes)
 
-    # ── Phase 1: stock-signal enforcement (DEFECT-7 resolution) ─────────────────
-    # Config.paper_max_trades_per_signal and paper_allow_same_signal_reentry were
-    # defined but never referenced. They are now documented as DEFERRED — the dedup
-    # mechanism is handled by ConsumedSignalRegistry (which enforces one-trade-per-signal-id
-    # already). These fields are kept for backward compatibility with any tests that
-    # construct Config() with these kwargs.
-    # paper_max_trades_per_signal and paper_allow_same_signal_reentry remain in Config
-    # as documented placeholders — their semantics are enforced by ConsumedSignalRegistry.
+    # ── paper target method ──────────────────────────────────────────────────────
+    # When True (default): use the signal's delta-projected T1 from the option plan
+    #   as profit_target_px. This aligns the paper target with what the signal
+    #   actually planned for and makes paper P&L directly comparable to signal intent.
+    # When False (legacy): use entry_fill + profit_target_rs/qty (fixed Rs target).
+    #   The old default was Rs 1,500 regardless of option premium or signal strength.
+    # NOTE: profit_target_rs still controls the trailing step (in Rs) and the minimum
+    #   meaningful profit; the T1 target only affects the initial exit level.
+    paper_use_signal_t1_target: bool = True
     # ── Phase 3: TradeOpportunityScorer weights (initial research values) ────────
     # These are INITIAL EXPERIMENTAL WEIGHTS. Must be validated via walk-forward testing.
     # Sum must equal 1.0. Any change invalidates prior scoring comparisons.

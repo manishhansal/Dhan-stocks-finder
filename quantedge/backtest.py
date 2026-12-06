@@ -96,8 +96,17 @@ def sessions(frames: dict[str, pd.DataFrame]) -> list[date]:
 
 
 def scan_times(d: date, cfg: Config) -> list[pd.Timestamp]:
-    first = pd.Timestamp(d.isoformat(), tz=IST) + pd.Timedelta(hours=9, minutes=20, seconds=8)
-    last = pd.Timestamp(d.isoformat(), tz=IST) + pd.Timedelta(hours=cfg.last_entry.hour, minutes=cfg.last_entry.minute)
+    # Phase 6 fix: derive first scan time from cfg.session_open + first_signal_bars
+    # instead of hard-coding 09:20:08.
+    session_start = pd.Timestamp(d.isoformat(), tz=IST) + pd.Timedelta(
+        hours=cfg.session_open.hour, minutes=cfg.session_open.minute
+    )
+    first = session_start + pd.Timedelta(
+        minutes=cfg.first_signal_bars * cfg.interval_min, seconds=8
+    )
+    last = pd.Timestamp(d.isoformat(), tz=IST) + pd.Timedelta(
+        hours=cfg.last_entry.hour, minutes=cfg.last_entry.minute
+    )
     return list(pd.date_range(first, last, freq=f"{cfg.interval_min}min"))
 
 

@@ -99,7 +99,10 @@ def build_ctx(stock: FnoStock, df: pd.DataFrame, cfg: Config, now: pd.Timestamp,
         return None
     bar = pd.Timedelta(minutes=cfg.interval_min)
     mins = df.index.hour * 60 + df.index.minute
-    df = df[(df.index + bar <= now) & (mins >= SESSION_MIN) & (mins <= LAST_BAR_MIN)]
+    # Phase 6 fix: use cfg.session_open for session boundary filtering instead of
+    # the hard-coded SESSION_MIN constant, so a changed session open time is respected.
+    sess_min = cfg.session_open.hour * 60 + cfg.session_open.minute
+    df = df[(df.index + bar <= now) & (mins >= sess_min) & (mins <= LAST_BAR_MIN)]
     if df.empty:
         return None
     day = pd.Series(df.index.date, index=df.index)
@@ -113,9 +116,9 @@ def build_ctx(stock: FnoStock, df: pd.DataFrame, cfg: Config, now: pd.Timestamp,
     atr = float(tr.ewm(alpha=1 / cfg.atr_len, adjust=False).mean().iloc[-1])
     if not atr > 0:
         return None
-    n_slots = (LAST_BAR_MIN - SESSION_MIN) // 5 + 1
+    n_slots = (LAST_BAR_MIN - sess_min) // 5 + 1
     pdays = pd.Series(prev.index.date, index=prev.index)
-    slots = np.array([_slot(x) for x in prev.index])
+    slots = np.array([int((x.hour * 60 + x.minute - sess_min) // 5) for x in prev.index])
     vol = prev.volume.to_numpy()
     rate = np.zeros(n_slots)
     cum = np.zeros(n_slots)

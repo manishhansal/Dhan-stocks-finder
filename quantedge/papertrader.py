@@ -1715,6 +1715,34 @@ class PaperTrader:
         # 9a. Create position object FIRST (before consuming signal for crash safety).
         #     This ensures that if we crash between position creation and signal
         #     consumption, the position can be recovered from the checkpoint.
+
+        # ── Determine profit target ───────────────────────────────────────────────
+        # Phase 6 fix: use the signal's delta-projected T1 from the option plan
+        # as the paper profit target, so paper P&L aligns with signal intent.
+        # Fallback: fixed Rs target (entry + profit_target_rs/qty) when:
+        #   • paper_use_signal_t1_target is False (legacy mode)
+        #   • opt["t1"] is missing, ≤ entry_fill (not a valid target)
+        #   • opt["t1"] > entry_fill × 5.0 (unrealistic — data error)
+        #   • (opt["t1"] - entry_fill) / entry_fill < 1.5% (too small to be meaningful)
+        opt_t1 = opt.get("t1", 0.0) or 0.0
+        _use_t1 = (
+            self.cfg.paper_use_signal_t1_target
+            and opt_t1 > entry_fill
+            and opt_t1 <= entry_fill * 5.0
+            and (opt_t1 - entry_fill) / entry_fill >= 0.015
+        )
+        if _use_t1:
+            # Signal T1: paper target aligns with what the option plan projected.
+            # profit_target_rs is derived from the T1 distance (not a fixed Rs amount).
+            actual_target_px = round(opt_t1, 2)
+            actual_profit_target_rs = round((opt_t1 - entry_fill) * total_qty, 2)
+            target_method = "SIGNAL_T1"
+        else:
+            # Legacy Rs target: fixed profit_target_rs / qty independent of signal.
+            actual_target_px = round(entry_fill + self.profit_target_rs / total_qty, 2)
+            actual_profit_target_rs = self.profit_target_rs
+            target_method = "FIXED_RS"
+
         pos = PaperPosition(
             side             = sig.side,
             symbol           = sig.stock.symbol,
@@ -1725,9 +1753,9 @@ class PaperTrader:
             entry_px         = entry_fill,
             lot_size         = total_qty,
             cost_rs          = total_cost,
-            profit_target_rs = self.profit_target_rs,
+            profit_target_rs = actual_profit_target_rs,
             loss_limit_rs    = self.loss_limit_rs,
-            profit_target_px = round(entry_fill + self.profit_target_rs / total_qty, 2),
+            profit_target_px = actual_target_px,
             stop_px          = final_stop,
             trade_id         = trade_id,
             trail_step_rs    = self.trail_step_rs,
@@ -1834,7 +1862,7 @@ class PaperTrader:
             f"  entry {entry_fill:.2f}{slip_note}"
             f"  SL {final_stop:.2f}"
             f" (-Rs {planned_risk:,.0f} / budget Rs {max_loss_per_trade:,.0f}  stop {stop_dist_pct:.1f}%)"
-            f"  TGT {pos.profit_target_px:.2f}"
+            f"  TGT {pos.profit_target_px:.2f} [{target_method}]"
             f"{index_note}"
             f"  lot {total_qty}  cost Rs {total_cost:,.0f}"
             f"  rank {sig.rank:.1f}  {pref}  [{eq}]"
