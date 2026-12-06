@@ -113,6 +113,10 @@ class LiveTrade:
         d["execution_status"] = str(self.execution_status)
         d["reconciliation_status"] = str(self.reconciliation_status)
         d["entry_order_state"] = str(self.entry_order_state)
+        # Include computed properties for dashboard and serialisation
+        d["current_live_qty"] = self.current_live_qty
+        d["entry_slippage"] = self.entry_slippage
+        d["exit_slippage"] = self.exit_slippage
         return d
 
     @property
@@ -437,8 +441,8 @@ class LiveTrader:
             "exit_orders_submitted": 0,
             "open_positions": [],
             "warning": (
-                "EMERGENCY STOP ≠ GUARANTEED SQUARE-OFF. "
-                "Verify positions at Dhan dashboard before assuming closure."
+                "EMERGENCY STOP activated. This does NOT guarantee order execution "
+                "or position closure. Verify open positions at your Dhan dashboard."
             ),
         }
 
@@ -1422,7 +1426,21 @@ class LiveTrader:
         trades = list(self._live_trades.values())
         total   = len(trades)
         if total == 0:
-            return {"total_trades": 0, "note": "No live trades this session"}
+            return {
+                "total_trades": 0, "closed_trades": 0, "open_trades": 0,
+                "failed_trades": 0, "rejected_before_order": 0, "partial_fill_trades": 0,
+                "fill_ratio": None, "partial_fill_rate": None, "rejection_rate": None,
+                "missed_trade_rate": None, "win_rate": None,
+                "avg_entry_slippage_rs": None, "avg_exit_slippage_rs": None,
+                "total_live_gross_pnl": 0.0, "total_charges_rs": 0.0,
+                "total_live_net_pnl": 0.0, "avg_win_rs": None, "avg_loss_rs": None,
+                "profit_factor": None, "net_expectancy_rs": None, "max_drawdown_rs": 0.0,
+                "avg_entry_latency_s": None,
+                "daily_realized_pnl_rs": self._risk.daily_summary().get("daily_realized_pnl_rs"),
+                "daily_unrealized_pnl_rs": self._risk.daily_summary().get("daily_unrealized_pnl_rs"),
+                "charges_confirmed": False,
+                "note": "No live trades this session",
+            }
 
         closed  = [t for t in trades if t.is_closed]
         failed  = [t for t in trades if t.is_failed]

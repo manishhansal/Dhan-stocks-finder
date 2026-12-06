@@ -1054,7 +1054,6 @@ class Handler(BaseHTTPRequestHandler):
 
         elif endpoint == "analytics":
             # Section 15 performance analytics — computed from live_trading_state.json
-            # Section 15 performance analytics — computed from live_trading_state.json
             state = _read_live_state()
             trades = state.get("live_trades", {})
             closed  = [t for t in trades.values() if t.get("execution_status") == "CLOSED"]
@@ -1075,23 +1074,40 @@ class Handler(BaseHTTPRequestHandler):
                     for t in attempted) / len(attempted)
                 if attempted else None
             )
+            # Drawdown calculation
+            running = peak = max_dd = 0.0
+            for pnl in net_pnls:
+                running += pnl
+                peak = max(peak, running)
+                max_dd = max(max_dd, peak - running)
+            # Total charges and gross P&L
+            total_charges = sum(t.get("total_charges_rs", 0) for t in closed)
+            total_gross   = sum(t.get("live_gross_pnl", 0) for t in closed)
+            risk_summary  = state.get("risk_summary", {})
             self._send_json(200, {
-                "total_trades"          : total,
-                "closed_trades"         : len(closed),
-                "failed_trades"         : len(failed),
-                "rejected_before_order" : len(rejected),
-                "partial_fill_trades"   : len(partial),
-                "fill_ratio"            : round(fill_ratio, 4) if fill_ratio is not None else None,
-                "partial_fill_rate"     : round(len(partial) / total, 4) if total else None,
-                "rejection_rate"        : round(len(rejected) / total, 4) if total else None,
-                "missed_trade_rate"     : round(len(rejected) / total, 4) if total else None,
-                "win_rate"              : round(len(wins) / len(net_pnls), 4) if net_pnls else None,
-                "profit_factor"         : round(sum(wins) / abs(sum(losses)), 3)
-                                          if losses and sum(losses) != 0 else None,
-                "total_live_net_pnl"    : round(sum(net_pnls), 2),
-                "avg_win_rs"            : round(sum(wins)   / len(wins),   2) if wins   else None,
-                "avg_loss_rs"           : round(sum(losses) / len(losses), 2) if losses else None,
-                "net_expectancy_rs"     : round(sum(net_pnls) / len(net_pnls), 2) if net_pnls else None,
+                "total_trades"           : total,
+                "closed_trades"          : len(closed),
+                "open_trades"            : len([t for t in trades.values() if t.get("execution_status") == "OPEN"]),
+                "failed_trades"          : len(failed),
+                "rejected_before_order"  : len(rejected),
+                "partial_fill_trades"    : len(partial),
+                "fill_ratio"             : round(fill_ratio, 4) if fill_ratio is not None else None,
+                "partial_fill_rate"      : round(len(partial) / total, 4) if total else None,
+                "rejection_rate"         : round(len(rejected) / total, 4) if total else None,
+                "missed_trade_rate"      : round(len(rejected) / total, 4) if total else None,
+                "win_rate"               : round(len(wins) / len(net_pnls), 4) if net_pnls else None,
+                "profit_factor"          : round(sum(wins) / abs(sum(losses)), 3)
+                                           if losses and sum(losses) != 0 else None,
+                "total_live_gross_pnl"   : round(total_gross, 2),
+                "total_charges_rs"       : round(total_charges, 2),
+                "total_live_net_pnl"     : round(sum(net_pnls), 2),
+                "avg_win_rs"             : round(sum(wins)   / len(wins),   2) if wins   else None,
+                "avg_loss_rs"            : round(sum(losses) / len(losses), 2) if losses else None,
+                "net_expectancy_rs"      : round(sum(net_pnls) / len(net_pnls), 2) if net_pnls else None,
+                "max_drawdown_rs"        : round(max_dd, 2),
+                "daily_realized_pnl_rs"  : risk_summary.get("daily_realized_pnl_rs", 0.0),
+                "daily_unrealized_pnl_rs": risk_summary.get("daily_unrealized_pnl_rs", 0.0),
+                "charges_confirmed"      : False,
             })
 
         elif endpoint == "comparison":
