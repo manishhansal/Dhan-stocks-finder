@@ -19,7 +19,7 @@ cp .env.example .env
 #   DHAN_CLIENT_ID=your_client_id
 #   DHAN_ACCESS_TOKEN=your_access_token
 
-# Start the dashboard (read-only, localhost only)
+# Start the dashboard (auto-loads .env, localhost only)
 python3 -m quantedge.dashboard
 open http://127.0.0.1:8080
 
@@ -46,8 +46,7 @@ python3 -m quantedge --auto
 | **Paper trader** | Scorer-ranked entry, portfolio-aware, restart-safe |
 | **Paper capital** | ₹75,000 starting, ₹1,000 risk/trade, ₹5,000 daily loss limit |
 | **Live trader** | Paper-to-live mirroring, independent risk controls, broker reconciliation |
-| **Live capital** | Configurable allocation (default: ₹30,000), always separate from paper |
-| **Live risk/trade** | Configurable (default: ₹1,000), independent quantity sizing |
+| **Live defaults** | ₹75,000 capital · ₹20,000 max premium/trade · ₹1,000 risk/trade · ₹5,000 daily limit · 3 max positions |
 | **Dashboard** | React/TypeScript trading terminal at `127.0.0.1:8080` |
 | **Tests** | **854 backend + 58 frontend** pass (zero regressions) |
 | **Mode** | Paper trading ON by default · Live trading requires explicit enable |
@@ -85,11 +84,15 @@ Market Data (Dhan WS/REST)        Order Updates (Dhan Order Update WS)
                                      LiveReconciliation (live_reconciliation.py)
                                         ↓ broker ↔ internal state sync
 
-  Dashboard (dashboard.py) ←── all state files ←── SSE push on change
+  Dashboard (dashboard.py)
+  ← loads .env automatically (DHAN_* credentials available without engine)
+  ← 21 live-trading API endpoints (GET + POST)
+  ← SSE pushes live/paper/overview events on file change
         ↓
   React UI (dashboard/dist/)
   ← Paper Trading page
   ← LIVE TRADING page (7 tabs, real-time, CSV export, settings)
+  ← Live toggle: ENABLED immediately on broker connect (Dhan balance shown)
 ```
 
 ---
@@ -111,52 +114,44 @@ Market Data (Dhan WS/REST)        Order Updates (Dhan Order Update WS)
 │   ├── scorer.py               TradeOpportunityScorer (5 dimensions, EV model)
 │   ├── papertrader.py          Paper trader — crash-safe, scorer-ranked, callbacks
 │   ├── reporter.py             Central reporting (atomic JSONL, idempotent)
-│   ├── dashboard.py            HTTP server: 34+ endpoints + SSE (paper + live)
+│   ├── dashboard.py            HTTP server: 21+ live-trading endpoints + SSE
 │   ├── backtest.py             Walk-forward backtester + rolling windows
 │   ├── option_plan.py          Option contract selection + quality filters
 │   ├── states.py               All state machines (39 enums, all transitions documented)
-│   ├── ws_feed.py              Dhan market data WebSocket (binary, v2)
-│   └── ...
+│   └── ws_feed.py              Dhan market data WebSocket (binary, v2)
 │
 ├── reports/
-│   ├── signals/YYYY/MM/DD/signals.jsonl           confirmed signal events
-│   ├── paper-trades/YYYY/MM/DD/
-│   │   ├── trades.jsonl                           paper trade events (OPENED/CLOSED)
-│   │   ├── entry-decisions.jsonl                  every attempt + rejection reason
-│   │   ├── rejection-summary.json                 session rejection analytics
-│   │   └── risk-events.jsonl                      daily limit breaches
-│   ├── daily/YYYY/MM/DD/
-│   │   ├── daily-report.json                      machine-readable summary
-│   │   └── daily-report.md                        human-readable Markdown
+│   ├── signals/YYYY/MM/DD/signals.jsonl
+│   ├── paper-trades/YYYY/MM/DD/{trades,entry-decisions,risk-events}.jsonl
 │   ├── live-trading/YYYY/MM/DD/
-│   │   ├── account-snapshots.jsonl                broker balance snapshots (every ~60s)
-│   │   ├── execution-intents.jsonl                every order intent before submission
-│   │   ├── orders.jsonl                           order state machine events
-│   │   ├── trades.jsonl                           live trade lifecycle events
-│   │   ├── positions.jsonl                        open position snapshots
-│   │   ├── reconciliation.jsonl                   reconciliation runs
-│   │   ├── risk-events.jsonl                      risk gate rejections
-│   │   ├── api-errors.jsonl                       Dhan API errors
-│   │   ├── session-summary.json                   end-of-session summary
-│   │   └── session-summary.md                     human-readable session report
-│   ├── audits/                                    architecture + risk + API + mirroring audits
-│   └── schemas/                                   JSON schema v3.0 definitions
+│   │   ├── account-snapshots.jsonl   broker balance every ~60s
+│   │   ├── execution-intents.jsonl   every order intent before submission
+│   │   ├── orders.jsonl              order state machine events
+│   │   ├── trades.jsonl              live trade lifecycle events
+│   │   ├── positions.jsonl           open position snapshots
+│   │   ├── reconciliation.jsonl      reconciliation runs
+│   │   ├── risk-events.jsonl         risk gate rejections
+│   │   ├── api-errors.jsonl          Dhan API errors
+│   │   ├── session-summary.json      end-of-session summary
+│   │   └── session-summary.md        human-readable session report
+│   ├── daily/YYYY/MM/DD/{daily-report.json,daily-report.md}
+│   ├── audits/                       architecture + risk + API + mirroring audits
+│   └── schemas/                      JSON schema v3.0 definitions
 │
 ├── dashboard/
 │   ├── src/
-│   │   ├── pages/LiveTrading.tsx                  Live Trading page (7 tabs)
-│   │   ├── pages/PaperTrading.tsx                 Paper Trading page
-│   │   ├── components/NavBar.tsx                  Navigation (8 pages)
-│   │   ├── test/LiveTrading.test.tsx              58 component tests
+│   │   ├── pages/LiveTrading.tsx     Live Trading page (7 tabs, all real data)
+│   │   ├── pages/PaperTrading.tsx    Paper Trading page
+│   │   ├── components/StatusBar.tsx  Status bar (⚙ Engine offline when stale)
+│   │   ├── components/NavBar.tsx     Navigation (8 pages)
+│   │   ├── test/LiveTrading.test.tsx 58 component tests
 │   │   └── ...
-│   └── dist/                                      production build
+│   └── dist/                         production build
 │
 ├── tests/
-│   ├── test_live_trading.py      61 live trading tests (10 test classes)
-│   └── ...                       26 other test files (793 existing tests)
-│
-├── scripts/                      analysis scripts
-└── .env                          credentials (never committed)
+│   ├── test_live_trading.py  61 live trading tests (10 test classes)
+│   └── ...                   26 other test files (793 existing tests)
+└── .env                      credentials (never committed — auto-loaded by dashboard)
 ```
 
 ---
@@ -169,175 +164,107 @@ The live trading subsystem mirrors paper trades through the Dhan v2 broker API. 
 
 **Core principle:** The paper trader is the sole source of trade intent. The live execution engine mirrors that intent through Dhan, applying independent capital and risk validation at every step.
 
-### How Mirroring Works
+### How the Toggle Works
 
 ```
-Paper Trade OPENED
-    └─► LiveTrader.on_paper_trade_opened()
-            ├─ 12+ eligibility gates (risk, capital, spread, quote age, dedup...)
-            ├─ Independent quantity sizing (lot_size, risk budget, available margin)
-            ├─ Create OrderRecord with deterministic correlation_id
-            ├─ Register intent before API call (crash-safe)
-            └─ POST /orders to Dhan → track fills via REST poll + WS events
-
-Paper Trade CLOSED
-    └─► LiveTrader.on_paper_trade_closed()
-            ├─ Query actual broker net quantity (GET /positions)
-            ├─ Submit SELL order only for confirmed remaining quantity
-            └─ Track exit fills → mark CLOSED only after broker confirms zero qty
-
+User clicks Enable
+    ↓
 Dashboard POST /enable
-    └─► Command queued to live_trading_commands.jsonl
-            └─► process_commands() on next poll cycle
-                    ├─ verify_connection() → Dhan auth check
-                    ├─ get_fund_limits() → available balance check
-                    ├─ validate LiveConfig → risk limits check
-                    └─ LiveTradingStatus → ENABLED
+    ├─ loads DHAN_CLIENT_ID + DHAN_ACCESS_TOKEN from .env
+    ├─ calls DhanTradingClient.verify_connection()
+    ├─ calls get_fund_limits() → real broker balance fetched immediately
+    ├─ if broker OK: writes status:'ENABLED' + funds data to live_trading_state.json
+    └─ returns {status:'ENABLED', funds:{available_balance:...}, broker_connected:true}
+
+React toggle → GREEN ('● LIVE') immediately after broker connects
+Broker balance card → shows real balance (e.g. ₹6,972.90) within ~1 second
+Header → shows '⚙ Engine Offline' chip (amber, non-intrusive)
+           when engine is not running
+
+User starts engine:  python3 -m quantedge --auto
+    ↓
+engine reads live_trading_commands.jsonl → processes ENABLE command
+    ├─ runs full startup reconciliation (broker positions vs internal records)
+    ├─ registers paper trader callbacks (on_trade_opened, on_trade_closed)
+    └─ starts Order Update WebSocket for real-time fill notifications
+Header → '⚙ Engine Running' (green)
 ```
 
-### Safety Rules (Non-Negotiable)
+### Status Display Logic
+
+| Status | Toggle | Color | Clickable | Meaning |
+|--------|--------|-------|-----------|---------|
+| `DISABLED` | OFF | Grey | Yes (→ enable) | Not connected |
+| `STARTING` | ON | Amber spinner | Yes (→ cancel) | Broker connecting |
+| `ENABLED` | ON | Green | Yes (→ disable) | Broker connected |
+| `DEGRADED` | ON | Amber | Yes (→ disable) | Non-critical failure |
+| `STOPPING` | OFF | Amber spinner | No | Shutting down |
+| `EMERGENCY_STOP` | OFF | Red | No | All entries blocked |
+| `RECONCILIATION_REQUIRED` | OFF | Amber | No | Mismatch detected |
+
+### Enabling Live Trading (Step by Step)
+
+1. Add credentials to `.env`:
+   ```
+   DHAN_CLIENT_ID=your_client_id
+   DHAN_ACCESS_TOKEN=your_access_token
+   ```
+
+2. Start the dashboard (`.env` is loaded automatically):
+   ```bash
+   python3 -m quantedge.dashboard
+   ```
+
+3. Open `http://127.0.0.1:8080` → navigate to **⚡ Live Trading**
+
+4. Configure risk limits in the **Settings** tab (or leave defaults which match paper trading):
+
+   | Setting | Default | Matches Paper |
+   |---------|---------|---------------|
+   | Max live capital | ₹75,000 | paper starting capital |
+   | Max premium / trade | ₹20,000 | index_position_budget_rs |
+   | Max risk / trade | ₹1,000 | paper_max_loss_per_trade_rs |
+   | Max daily loss | ₹5,000 | paper_max_daily_loss_rs |
+   | Max concurrent positions | 3 | paper_max_positions |
+
+5. Click the toggle → confirm dialog → acknowledge real money → toggle turns **green**, broker balance appears
+
+6. Optionally start the full live engine for actual order placement:
+   ```bash
+   python3 -m quantedge --auto
+   ```
+
+> **Note:** The toggle and balance display work without the engine. The engine is required for actual live order placement (paper-to-live mirroring).
+
+### Safety Rules
 
 | Rule | Enforcement |
 |---|---|
 | Live trading OFF by default | `enabled=False` in LiveConfig; always DISABLED after restart |
-| Explicit confirmation required | POST `/enable` requires `confirmed=true` + `acknowledged_real_money=true` |
-| One paper trade → one live trade | `ExecutionIntentRegistry` persisted to disk; checked before every order |
-| No blind order retry | SUBMISSION_UNKNOWN state → query by `correlationId` before retry |
-| No duplicate from SSE/poll/WS events | Intent registry key = `paper_trade_id:ENTRY:session_date` |
-| Never mark OPEN without broker fill | State only advances to OPEN on `TRADED` broker status |
-| Never mark CLOSED without broker check | `find_position()` queried on every exit |
+| Explicit confirmation required | POST `/enable` requires `confirmed:true` + `acknowledged_real_money:true` |
+| One paper trade → one live trade | `ExecutionIntentRegistry` persisted to disk |
+| No blind order retry | SUBMISSION_UNKNOWN → query by `correlationId` before retry |
+| Never mark OPEN without broker fill | State only advances on `TRADED` broker status |
 | Existing positions managed after OFF | Disable only blocks new entries; exits continue |
-| Emergency stop ≠ square-off | Explicit warning: "does NOT guarantee order execution" |
-| No token exposure | access-token only in HTTP headers; never in logs, state, or JSONL |
+| Emergency stop ≠ square-off | Warning: "does NOT guarantee order execution or position closure" |
+| No token exposure | access-token in HTTP headers only; never in logs, state, or JSONL |
 
-### Enabling Live Trading
-
-1. Configure `out/live_config.json` (or use the Settings tab in the dashboard):
-
-```python
-from quantedge.live_config import LiveConfig
-from pathlib import Path
-
-cfg = LiveConfig()
-cfg.max_live_capital_rs      = 30_000.0   # your maximum live allocation
-cfg.max_premium_per_trade_rs = 10_000.0   # max option premium per trade
-cfg.max_risk_per_trade_rs    = 1_000.0    # max planned loss per trade
-cfg.max_daily_loss_rs        = 3_000.0    # daily loss limit
-cfg.max_concurrent_positions = 2          # max open live positions
-cfg.last_entry_time          = time(14, 30)
-cfg.square_off_time          = time(15, 15)
-cfg.save(Path("out/live_config.json"))
-```
-
-2. Start the engine:
-
-```bash
-python3 -m quantedge --auto
-```
-
-3. Open `http://127.0.0.1:8080` → navigate to **⚡ Live Trading**
-
-4. Click the toggle → confirm the dialog → acknowledge real money is used
-
-5. The engine processes the enable command on the next poll cycle, runs pre-flight checks (broker connectivity, funds, reconciliation), and transitions to ENABLED.
-
-> **Live trading automatically disables after every restart.** Re-enable manually after verifying broker positions.
-
-### Live Risk Controls
-
-All live risk parameters are in `quantedge/live_config.py` — completely independent of paper trading `Config`.
+### Live Risk Controls (LiveConfig defaults match paper trading)
 
 | Parameter | Default | Description |
 |---|---|---|
-| `max_live_capital_rs` | ₹30,000 | Maximum capital allocated to live trading |
-| `max_premium_per_trade_rs` | ₹10,000 | Max option premium per single trade |
+| `max_live_capital_rs` | ₹75,000 | Maximum capital allocated to live trading |
+| `max_premium_per_trade_rs` | ₹20,000 | Max option premium per single trade |
 | `max_risk_per_trade_rs` | ₹1,000 | Max planned loss per trade (stop × qty) |
-| `max_daily_loss_rs` | ₹3,000 | Daily loss limit — blocks new entries when reached |
+| `max_daily_loss_rs` | ₹5,000 | Daily loss limit — blocks new entries when reached |
 | `max_aggregate_risk_rs` | ₹5,000 | Total open-position risk cap |
-| `max_concurrent_positions` | 2 | Max simultaneous open live positions |
+| `max_concurrent_positions` | 3 | Max simultaneous open live positions |
 | `max_trades_per_day` | 10 | Max new live entries per session |
-| `max_orders_per_day` | 30 | Max orders placed (entries + exits + modifications) |
 | `max_spread_pct` | 3.0% | Reject entry if bid/ask spread exceeds this |
 | `max_quote_age_s` | 30s | Reject entry if option quote is stale |
 | `max_order_timeout_s` | 90s | Cancel unfilled entry order after this many seconds |
-| `max_reprice_attempts` | 2 | Maximum LIMIT order reprice attempts |
 | `last_entry_time` | 14:30 | No new live entries after this IST time |
 | `square_off_time` | 15:15 | Begin session-end exit submissions |
-
-### Pre-Entry Risk Gates (12+)
-
-All gates evaluated atomically before every live order:
-
-1. Live trading ENABLED
-2. No emergency stop active
-3. No unresolved reconciliation
-4. Market open AND before `last_entry_time`
-5. Option quote age ≤ `max_quote_age_s`
-6. Bid/ask spread ≤ `max_spread_pct`
-7. paper_trade_id not already processed this session
-8. Daily net P&L > -`max_daily_loss_rs` (includes unrealized)
-9. Open positions < `max_concurrent_positions`
-10. Trade premium ≤ `max_premium_per_trade_rs` AND ≤ remaining live capacity
-11. Required margin ≤ available broker funds
-12. Planned risk (stop × qty) ≤ `max_risk_per_trade_rs`
-13. Total open risk + new risk ≤ `max_aggregate_risk_rs`
-
-### Order State Machine (15 states)
-
-```
-CREATED → VALIDATING → PREPARED → SUBMITTING ─────────────► PENDING
-                                       └─► SUBMISSION_UNKNOWN    │
-                                             (query by correlId)  │
-PENDING ─► PARTIALLY_FILLED ─► FILLED          ◄──────────────────┘
-        ─► MODIFY_PENDING / CANCEL_PENDING
-        ─► REJECTED / CANCELLED / EXPIRED
-        ─► RECONCILIATION_REQUIRED
-```
-
-### Live Trade State Machine (7 states)
-
-```
-PENDING_ENTRY ─► OPEN ─► EXIT_PENDING ─► CLOSED
-                   └─► PARTIALLY_EXITED ─┘
-PENDING_ENTRY ─► FAILED
-any ─► MANUAL_INTERVENTION_REQUIRED
-```
-
-### Reconciliation
-
-Runs automatically:
-- On engine startup (before enabling live trading)
-- Before every new entry (when `should_block_new_entries()` is called)
-- Every 60 seconds during market hours
-- After every important order event
-- Before session shutdown
-
-Detects:
-- Missing broker positions (we show OPEN, Dhan shows nothing)
-- Unknown broker positions (Dhan shows open, we have no record)
-- Quantity mismatches (internal qty ≠ broker net qty)
-- Orders not found in broker book
-- Partial fill discrepancies
-
-If unresolved mismatches exist → new entries blocked → prominent dashboard warning.
-
-### Performance Analytics (Section 15 metrics)
-
-Available at `GET /api/v1/live-trading/analytics` and in the **vs Paper** tab:
-
-| Metric | Description |
-|---|---|
-| `fill_ratio` | Filled qty / requested qty (averaged across trades) |
-| `partial_fill_rate` | % of trades with partial fills |
-| `rejection_rate` | % of paper trades rejected before order placed |
-| `missed_trade_rate` | % of paper trades that produced no live trade |
-| `win_rate` | % of closed live trades with positive net P&L |
-| `profit_factor` | Sum(wins) / Sum(losses) |
-| `net_expectancy_rs` | Average net P&L per closed trade |
-| `max_drawdown_rs` | Maximum peak-to-trough net P&L drawdown |
-| `avg_entry_latency_s` | Paper entry time → live fill time (seconds) |
-| `avg_entry_slippage_rs` | Live avg fill − paper entry price |
-| `avg_exit_slippage_rs` | Paper exit price − live avg exit price |
 
 ---
 
@@ -346,9 +273,11 @@ Available at `GET /api/v1/live-trading/analytics` and in the **vs Paper** tab:
 ### Starting
 
 ```bash
-python3 -m quantedge.dashboard          # port 8080
+python3 -m quantedge.dashboard          # port 8080 (auto-loads .env)
 python3 -m quantedge.dashboard --port 9090
 ```
+
+> The dashboard loads `.env` automatically at startup so Dhan credentials are available for the live trading toggle without needing the engine to be running.
 
 ### Pages
 
@@ -359,49 +288,63 @@ python3 -m quantedge.dashboard --port 9090
 | **Paper Trade** | Open positions (phase, trailing info), closed trades |
 | **⚡ Live Trading** | Master toggle, account summary, 7 tabs, settings, reconciliation |
 | **Risk** | Daily loss gauge, risk config, reconciliation alerts |
-| **Feed Health** | WS/REST mode, universe coverage, candle queue |
+| **Feed Health** | WS/REST mode, universe coverage (only when engine is running today) |
 | **Reports** | Daily reports, rejection analytics |
 | **Backtesting** | Run catalog with INDICATIVE_ONLY warnings |
 | **Settings** | Active configuration (read-only) |
+
+### Status Bar
+
+The status bar at the top shows real-time engine health:
+
+| Indicator | Meaning |
+|---|---|
+| `● MARKET OPEN` / `CLOSED` | Current market session state (IST) |
+| `⚡ WS Xs` / `🔄 REST` | Market data feed mode and age |
+| `📡 SSE` / `⏱ poll` | Dashboard update mode |
+| `221/221 instruments` | Universe coverage (only shown when engine is running today) |
+| `⚙ Engine offline` | Engine is not running or data is from a previous session |
+
+> Coverage counters (usable/universe_size) are suppressed when the state file is from a previous session date, preventing stale numbers like `3/?` from persisting across restarts.
 
 ### Live Trading Page (7 Tabs)
 
 | Tab | Content |
 |---|---|
 | **Open Positions** | Real-time open live positions, entry price, LTP, SL, target, unrealized P&L, entry slippage vs paper, CSV export |
-| **Closed** | Closed trades, actual entry/exit fills, STT/brokerage/GST/exchange charges (~estimated), net P&L, CSV export |
+| **Closed** | Closed trades, actual fills, STT/brokerage/GST/exchange charges (~estimated), net P&L, CSV export |
 | **Orders** | Full order event history from `orders.jsonl`, CSV export |
-| **vs Paper** | Side-by-side paper vs live price comparison, slippage analytics |
+| **vs Paper** | Paper vs live price comparison, slippage analytics, profit factor |
 | **Risk** | Daily loss limit progress bar, position/capital limits, active alerts |
 | **Settings** | Configure all live risk limits from the dashboard (server-side validated) |
 | **Reconciliation** | Last reconciliation result, issues, unknown broker positions, "Reconcile Now" button |
 
-All tabs support **date filters** (Today / Yesterday / Last 7d / custom date picker) and **CSV export**.
-
 ### Live Trading API Endpoints
 
 ```
-GET  /api/v1/live-trading/status          → current status, emergency stop, session date
+GET  /api/v1/live-trading/status          → status, emergency_stop, session date
 GET  /api/v1/live-trading/account         → broker balance, refreshed_at
 GET  /api/v1/live-trading/funds           → balance, utilized, deployed capital
 GET  /api/v1/live-trading/summary         → full state snapshot
-GET  /api/v1/live-trading/open-positions  → open live positions (supports ?date=)
-GET  /api/v1/live-trading/closed-positions→ closed trades (supports ?date=)
-GET  /api/v1/live-trading/orders          → order event log (supports ?date=)
+GET  /api/v1/live-trading/open-positions  → open positions (?date= filter)
+GET  /api/v1/live-trading/closed-positions→ closed trades (?date= filter)
+GET  /api/v1/live-trading/orders          → order event log (?date= filter)
 GET  /api/v1/live-trading/trades          → trade lifecycle events
 GET  /api/v1/live-trading/history         → all trades across sessions
-GET  /api/v1/live-trading/reconciliation  → reconciliation history (supports ?date=)
+GET  /api/v1/live-trading/reconciliation  → reconciliation history
 GET  /api/v1/live-trading/risk            → risk summary and alerts
 GET  /api/v1/live-trading/analytics       → Section 15 performance metrics
-GET  /api/v1/live-trading/comparison      → paper vs live comparison with analytics
-GET  /api/v1/live-trading/config          → current live config
+GET  /api/v1/live-trading/comparison      → paper vs live with analytics
+GET  /api/v1/live-trading/config          → current live config (with defaults)
+GET  /api/v1/live-trading/engine-status   → engine running detection
 
 POST /api/v1/live-trading/enable          → requires confirmed:true + acknowledged_real_money:true
+                                             fetches real Dhan balance immediately
 POST /api/v1/live-trading/disable         → blocks new entries; keeps positions monitored
 POST /api/v1/live-trading/emergency-stop  → requires confirmed:true (typing CONFIRM in UI)
-POST /api/v1/live-trading/square-off      → submit exits for all open positions (requires confirmed)
+POST /api/v1/live-trading/square-off      → submit exits for all open positions
 POST /api/v1/live-trading/reconcile       → trigger manual reconciliation
-POST /api/v1/live-trading/refresh-account → refresh broker fund limits
+POST /api/v1/live-trading/refresh-account → fetch real Dhan balance immediately
 POST /api/v1/live-trading/config          → update live risk configuration (server-side validated)
 ```
 
@@ -411,8 +354,6 @@ Server-Sent Events at `/api/events` with three event types:
 - `overview` — signal/feed state changes
 - `paper` — paper trading state changes
 - `live` — live trading state changes (status, P&L, open positions count, funds)
-
-Falls back to 5-second REST polling if SSE is unavailable.
 
 ---
 
@@ -461,7 +402,7 @@ opportunity_score = 0.25 × directional_confidence
 
 Weights are **initial research values** — not validated. All EV estimates are **UNCALIBRATED**.
 
-Verdicts: `EXECUTABLE` (≥60, fresh quote) · `PROVISIONAL` · `DATA_DEGRADED` (stale quote, excluded from ranked list) · `UNCALIBRATED`
+Verdicts: `EXECUTABLE` (≥60, fresh quote) · `PROVISIONAL` · `DATA_DEGRADED` (stale quote, excluded) · `UNCALIBRATED`
 
 ---
 
@@ -482,10 +423,7 @@ Verdicts: `EXECUTABLE` (≥60, fresh quote) · `PROVISIONAL` · `DATA_DEGRADED` 
 
 ### Live Trading (quantedge/live_config.py)
 
-See the Live Trading → Settings tab, or the **Live Risk Controls** section above.
-
-> Live risk parameters are **completely independent** of paper risk parameters.
-> Changing one never affects the other.
+All live risk parameters are **completely independent** of paper risk parameters. See the Live Risk Controls table above. Configure via the Settings tab in the dashboard or by editing `out/live_config.json`.
 
 ---
 
@@ -498,21 +436,6 @@ See the Live Trading → Settings tab, or the **Live Risk Controls** section abo
 
 Exit reasons: `STOP_HIT`, `TARGET_HIT`, `TRAIL_STOP`, `TRAIL_WEAK_EXIT`, `MARKET_CLOSE`
 
-Paper entry rejection reasons (all audited):
-`SIGNAL_ALREADY_TRADED`, `STALE_QUOTE`, `NO_OPT_QUALITY`, `BUYER_TRAP`,
-`RISK_BUDGET_EXCEEDED`, `NET_RISK_BUDGET_EXCEEDED`, `DAILY_LOSS_LIMIT`,
-`INSUFFICIENT_CAPITAL`, `STOP_TOO_TIGHT`, `ZERO_LOTS_AFFORDABLE`,
-`MAX_POSITIONS_REACHED`, `AFTER_LAST_ENTRY`, `AGGREGATE_RISK_CAP`.
-
-Live trade rejection reasons (all audited):
-`LIVE_TRADING_DISABLED`, `AUTH_FAILURE`, `AFTER_ENTRY_CUTOFF`, `STALE_QUOTE`,
-`EXCESSIVE_SPREAD`, `INVALID_CONTRACT`, `ZERO_LOTS_AFFORDABLE`,
-`INSUFFICIENT_CAPITAL`, `INSUFFICIENT_MARGIN`, `RISK_BUDGET_EXCEEDED`,
-`DAILY_LOSS_LIMIT`, `MAX_POSITIONS_REACHED`, `AGGREGATE_RISK_CAP`,
-`DUPLICATE_PAPER_TRADE`, `POSITION_CONFLICT`, `RECONCILIATION_REQUIRED`,
-`EMERGENCY_STOP`, `ORDER_SUBMISSION_FAILED`, `ORDER_REJECTED_BY_BROKER`,
-`ORDER_TIMEOUT`.
-
 ---
 
 ## 🛡 Trading Integrity
@@ -521,20 +444,14 @@ Live trade rejection reasons (all audited):
 One signal lifecycle → at most one paper trade. Persisted atomically to `out/consumed_signals.json`.
 
 ### Order Idempotency (Live)
-One paper trade → at most one live trade. `ExecutionIntentRegistry` persisted to disk at `out/execution_intent_registry.json`. Key = `sha256(paper_trade_id:ENTRY:session_date)[:36]`. Checked before every order submission. SUBMISSION_UNKNOWN state triggers correlationId query before any retry.
-
-### Crash-Safe Entry Protocol (Paper)
-Three-phase atomic: create position → write entry checkpoint → consume signal_id → write paper_trades.json → clean up checkpoint.
-
-### Crash-Safe Order Protocol (Live)
-Intent registered to disk BEFORE API call. If process crashes after register but before order lands, registry key exists and blocks duplicate on restart.
+One paper trade → at most one live trade. `ExecutionIntentRegistry` persisted to disk. Key = `sha256(paper_trade_id:ENTRY:session_date)[:36]`. Checked before every order submission. SUBMISSION_UNKNOWN state triggers correlationId query before any retry.
 
 ### Restart Recovery
 - **Paper**: open positions restored from `paper_trades.json`
 - **Live**: live trade states restored from `live_trading_state.json`; live trading always DISABLED regardless of persisted status; reconciliation runs before re-enabling
 
 ### Broker Reconciliation
-`LiveReconciliation.reconcile()` compares internal ledger against Dhan order book, trade book, and positions. Detects unknown positions, quantity mismatches, missing orders. Unresolved mismatches block new live entries.
+`LiveReconciliation.reconcile()` compares internal ledger against Dhan order book, trade book, and positions. Runs on startup, before each entry, and every 60 seconds. Detects unknown positions, quantity mismatches, missing orders.
 
 ---
 
@@ -552,11 +469,6 @@ Intent registered to disk BEFORE API call. If process crashes after register but
 
 **Recommendation**: run with `stock_signals = False` until stock signals show positive OOS expectancy over ≥ 100 sessions.
 
-```bash
-python3 -m quantedge.backtest --download   # download 60-day history
-python3 -m quantedge.backtest              # standard walk-forward
-```
-
 ---
 
 ## 📅 Daily Routine
@@ -567,27 +479,21 @@ python3 -m quantedge --auto
 
 # Manual (two terminals)
 python3 -m quantedge --live       # scanner + paper trader + live trader
-python3 -m quantedge.dashboard    # dashboard
+python3 -m quantedge.dashboard    # dashboard (auto-loads .env)
 ```
-
-At **15:15**, the live engine:
-1. Closes all open paper positions
-2. Submits exit orders for any remaining live positions
-3. Calls `close_session()` → writes `session-summary.json` and `session-summary.md`
-4. Generates `reports/daily/YYYY/MM/DD/daily-report.json` and `.md`
 
 ---
 
 ## 🧪 Tests
 
 ```bash
-# Full backend suite (no live server needed)
+# Full backend suite
 python3 -m pytest tests/ -q
 
 # Live trading tests only
 python3 -m pytest tests/test_live_trading.py -v
 
-# Frontend component tests (requires npm install)
+# Frontend component tests
 cd dashboard && npm test
 
 # API contract tests (requires dashboard on :8080)
@@ -601,41 +507,21 @@ python3 -m pytest tests/test_api_contract.py -v
 | File | What it covers |
 |---|---|
 | `test_live_trading.py` | 61 tests: DhanTradingClient, LiveConfig, LiveRiskManager, LiveOrderManager, LiveTrader, PaperTrader callbacks, state enums, reconciliation, persistence |
-| `test_blocker_fixes.py` | Signal T1 target, session_open from cfg, dead field removal |
 | `test_phase1_fixes.py` | Stale quote rejection, max_positions wiring, cache fingerprint, cooldowns |
-| `test_phase2_signal_intelligence.py` | 10-state regime, 10 opportunity types, CE/PE directional factors, OI multi-timeframe |
+| `test_phase2_signal_intelligence.py` | 10-state regime, 10 opportunity types, CE/PE directional factors |
 | `test_phase3_opportunity_selection.py` | Scorer dimensions, EV model, portfolio gates, mood score |
-| `test_phase4_backtesting.py` | Sharpe, Sortino, drawdown, rolling walk-forward, cost scenarios |
+| `test_phase4_backtesting.py` | Sharpe, Sortino, drawdown, rolling walk-forward |
 | `test_phase5_reporting.py` | Signal events, trade events, rejection analytics, idempotency |
-| `test_phase6_production_hardening.py` | Restart recovery, feed failure, kill-switch, no live trading |
+| `test_phase6_production_hardening.py` | Restart recovery, feed failure, kill-switch |
 | `test_risk_controls.py` | ₹1,000 risk budget, ₹5,000 daily limit |
 | `test_signal_dedup.py` | Dedup registry, session guard, crash recovery |
-| `test_ledger_integrity.py` | Restart recovery, reconciliation, capital invariant |
-| `test_opt_quality_gate.py` | ABOVE_VWAP / SC_BLAST gate: 24 deterministic tests |
 | `test_api_contract.py` | 131 live API contract tests (25+ endpoints) |
 | `test_ws_live.py` | WebSocket feed: binary protocol, reconnect, fallback |
 | *(12 more files)* | Indices, gates, blockers, schema validation, ... |
 
 ### Frontend Tests (dashboard/src/test/LiveTrading.test.tsx)
 
-58 component tests across 14 suites:
-
-| Suite | What it covers |
-|---|---|
-| A. ON/OFF Switch | Toggle states, enable/disable dialog trigger, emergency stop button visibility |
-| B. Confirmation Dialog | Real-money warning, confirm label, cancel dismisses, POST payload verified |
-| C. Emergency Stop | CONFIRM text required, button disabled until text matches, POST body |
-| D. Account Summary | Disabled state, balance card, P&L cards, daily limit indicator |
-| E. Open Positions | Empty state, table data, entry slippage display, CSV export button |
-| F. Closed Positions | Empty state, table with P&L, estimated charges marker (~), totals row |
-| G. Date Filter | Today/Yesterday/Last 7d presets, custom date input, hidden on Risk/Settings tabs |
-| H. API Failure States | Error banner, dismiss button, error cleared on close |
-| I. Disconnected States | Broker disconnected/connected indicator, reconciliation warning, EMERGENCY STOP badge |
-| J. Empty States | Empty states for open, closed, orders, comparison tabs |
-| K. Navigation | Live Trading nav item, onChange callback, all nav items render |
-| L. Comparison Analytics | Summary cards, paper/live separation disclaimer, comparison table |
-| M. Risk Tab | Daily loss progress bar, capital limits, emergency stop alert |
-| N. Settings Tab | Form fields, Save disabled with no changes, enables on change, validation note |
+58 component tests across 14 suites covering: ON/OFF switch, enable/disable dialogs, emergency stop (requires typing CONFIRM), account summary cards, open/closed position tables, date filters, API failure states, disconnected states, empty states, navigation, comparison analytics, risk tab, settings tab.
 
 ---
 
@@ -656,9 +542,10 @@ python3 -m pytest tests/test_api_contract.py -v
 | `quantedge/scorer.py` | TradeOpportunityScorer — 5 dimensions, EV model, verdicts |
 | `quantedge/papertrader.py` | Paper trader — crash-safe, scorer-ranked, live trade callbacks |
 | `quantedge/reporter.py` | Central reporting (atomic JSONL, idempotent, file-locked) |
-| `quantedge/dashboard.py` | HTTP server: 34+ API endpoints + SSE (paper + live) |
+| `quantedge/dashboard.py` | HTTP server: 21+ live-trading endpoints + SSE, auto-loads .env |
 | `quantedge/states.py` | All state machines (39 enums, all transitions documented) |
 | `dashboard/src/pages/LiveTrading.tsx` | Live Trading React page (7 tabs, real-time, CSV export) |
+| `dashboard/src/components/StatusBar.tsx` | Status bar with staleness-aware instrument count |
 | `reports/audits/` | Architecture + risk + API + mirroring + implementation audits |
 | `reports/live-trading/` | Execution validation, reconciliation, security, test results, changelog |
 
@@ -666,7 +553,7 @@ python3 -m pytest tests/test_api_contract.py -v
 
 ## 📊 State Machines (39 enums in states.py)
 
-**Live trading additions (Phase 7+):**
+**Live trading additions:**
 
 | Enum | States | Purpose |
 |---|---|---|
