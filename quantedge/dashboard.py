@@ -510,6 +510,29 @@ class Handler(BaseHTTPRequestHandler):
                         "reconciliation_status": paper.get("reconciliation_status"),
                     })
 
+                # ── Live trading state SSE event ──────────────────────────────
+                live_state_file = out / "live_trading_state.json"
+                lv_mtime = live_state_file.stat().st_mtime if live_state_file.exists() else 0.0
+                if not hasattr(self, "_last_live_mtime"):
+                    self._last_live_mtime = 0.0  # type: ignore[attr-defined]
+                if lv_mtime != self._last_live_mtime or tick == 1:  # type: ignore[attr-defined]
+                    self._last_live_mtime = lv_mtime  # type: ignore[attr-defined]
+                    lv = _read_json(live_state_file) or {}
+                    if lv:
+                        risk = lv.get("risk_summary") or {}
+                        _send_event("live", {
+                            "status"                 : lv.get("status", "DISABLED"),
+                            "emergency_stop"         : lv.get("emergency_stop", False),
+                            "reconciliation_blocked" : lv.get("reconciliation_blocked", False),
+                            "open_positions_count"   : lv.get("open_positions_count", 0),
+                            "daily_realized_pnl_rs"  : risk.get("daily_realized_pnl_rs"),
+                            "daily_unrealized_pnl_rs": risk.get("daily_unrealized_pnl_rs"),
+                            "daily_total_pnl_rs"     : risk.get("daily_total_pnl_rs"),
+                            "daily_limit_active"     : risk.get("daily_limit_active", False),
+                            "funds"                  : lv.get("funds", {}),
+                        })
+                # ─────────────────────────────────────────────────────────────
+
                 time.sleep(5)
 
         except (BrokenPipeError, ConnectionResetError, OSError):
@@ -780,11 +803,436 @@ class Handler(BaseHTTPRequestHandler):
                 "history_length" : len(state.get("history", [])),
             })
 
+        # ── Live trading API ──────────────────────────────────────────────────
+        elif endpoint.startswith("live-trading/"):
+            self._handle_live_trading(endpoint[len("live-trading/"):], params)
+
         # ── Unknown endpoint ──────────────────────────────────────────────────
         else:
             self._send_error(404, f"Unknown API endpoint: /api/v1/{endpoint}")
     def log_message(self, *args) -> None:  # keep the terminal quiet
         pass
+
+    # ── Live trading API (read-only state file based) ────────────────────────
+
+    def _handle_live_trading(self, endpoint: str, params: dict) -> None:
+        """Read-only live trading API endpoints.
+
+        All data is read from live_trading_state.json (written by LiveTrader).
+        Control actions (enable, disable, emergency-stop) are handled via do_POST.
+        """
+        out = self.out_dir
+        live_path = out / "live_trading_state.json"
+        reports_live = ROOT / "reports" / "live-trading"
+
+        def _read_live_state() -> dict:
+            return _read_json(live_path) or {}
+
+        if endpoint in ("status", ""):
+            state = _read_live_state()
+            self._send_json(200, {
+                "asof"                   : datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S"),
+                "status"                 : state.get("status", "DISABLED"),
+                "emergency_stop_active"  : state.get("emergency_stop", False),
+                "reconciliation_blocked" : state.get("reconciliation_blocked", False),
+                "session_date"           : state.get("session_date"),
+                "open_positions_count"   : state.get("open_positions_count", 0),
+                "closed_positions_count" : state.get("closed_positions_count", 0),
+                "daily_realized_pnl_rs"  : state.get("risk_summary", {}).get("daily_realized_pnl_rs"),
+                "daily_unrealized_pnl_rs": state.get("risk_summary", {}).get("daily_unrealized_pnl_rs"),
+                "broker_connection"      : state.get("status") not in ("DISABLED", None),
+                "market_status"          : _market_status(),
+            })
+
+        elif endpoint == "account":
+            state = _read_live_state()
+            funds = state.get("funds", {})
+            self._send_json(200, {
+                "asof"                : datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S"),
+                "available_balance"   : funds.get("available_balance"),
+                "utilized"            : funds.get("utilized"),
+                "refreshed_at"        : funds.get("refreshed_at"),
+                "live_trading_status" : state.get("status", "DISABLED"),
+                "market_status"       : _market_status(),
+                "data_source"         : "live_trading_state.json",
+                "note"                : (
+                    "Account balance is fetched from Dhan by the live trading engine. "
+                    "Data is unavailable when live trading is disabled."
+                    if state.get("status") == "DISABLED" else ""
+                ),
+            })
+
+        elif endpoint == "funds":
+            state = _read_live_state()
+            funds = state.get("funds", {})
+            risk = state.get("risk_summary", {})
+            self._send_json(200, {
+                "available_balance"      : funds.get("available_balance"),
+                "utilized"               : funds.get("utilized"),
+                "refreshed_at"           : funds.get("refreshed_at"),
+                "max_live_capital_rs"    : state.get("config", {}).get("max_live_capital_rs"),
+                "live_capital_deployed"  : state.get("live_capital_deployed_rs", 0),
+                "daily_realized_pnl_rs"  : risk.get("daily_realized_pnl_rs"),
+                "daily_unrealized_pnl_rs": risk.get("daily_unrealized_pnl_rs"),
+                "daily_total_pnl_rs"     : risk.get("daily_total_pnl_rs"),
+            })
+
+        elif endpoint == "summary":
+            state = _read_live_state()
+            self._send_json(200, state)
+
+        elif endpoint == "open-positions":
+            state = _read_live_state()
+            trades = state.get("live_trades", {})
+            open_trades = [
+                v for v in trades.values()
+                if v.get("execution_status") in ("OPEN", "PARTIALLY_EXITED", "EXIT_PENDING")
+            ]
+            # Date filter
+            date_str = params.get("date", [None])[0]
+            if date_str:
+                open_trades = [t for t in open_trades if t.get("session_date") == date_str]
+            self._send_json(200, {"open_positions": open_trades, "count": len(open_trades)})
+
+        elif endpoint == "closed-positions":
+            state = _read_live_state()
+            trades = state.get("live_trades", {})
+            closed_trades = [
+                v for v in trades.values()
+                if v.get("execution_status") in ("CLOSED", "FAILED")
+            ]
+            # Date filter
+            date_str = params.get("date", [None])[0]
+            if date_str:
+                closed_trades = [t for t in closed_trades if t.get("session_date") == date_str]
+            self._send_json(200, {"closed_positions": closed_trades, "count": len(closed_trades)})
+
+        elif endpoint == "orders":
+            # Read from JSONL order logs
+            session_str = params.get("date", [datetime.now(IST).strftime("%Y-%m-%d")])[0]
+            events = _read_jsonl_report(reports_live, "", session_str, "orders.jsonl")
+            self._send_json(200, events)
+
+        elif endpoint == "trades":
+            session_str = params.get("date", [datetime.now(IST).strftime("%Y-%m-%d")])[0]
+            events = _read_jsonl_report(reports_live, "", session_str, "trades.jsonl")
+            self._send_json(200, events)
+
+        elif endpoint == "history":
+            # Multi-day closed positions
+            state = _read_live_state()
+            trades = state.get("live_trades", {})
+            all_trades = list(trades.values())
+            self._send_json(200, {"trades": all_trades, "count": len(all_trades)})
+
+        elif endpoint == "reconciliation":
+            session_str = params.get("date", [datetime.now(IST).strftime("%Y-%m-%d")])[0]
+            events = _read_jsonl_report(reports_live, "", session_str, "reconciliation.jsonl")
+            # Also include latest result from state
+            state = _read_live_state()
+            self._send_json(200, {**events, "reconciliation_blocked": state.get("reconciliation_blocked")})
+
+        elif endpoint == "config":
+            state = _read_live_state()
+            cfg_path = out / "live_config.json"
+            cfg = {}
+            if cfg_path.exists():
+                try:
+                    cfg = json.loads(cfg_path.read_text())
+                except (OSError, ValueError):
+                    pass
+            self._send_json(200, {
+                "config"        : cfg or state.get("config", {}),
+                "config_version": state.get("config_version"),
+            })
+
+        elif endpoint == "risk":
+            state = _read_live_state()
+            self._send_json(200, {
+                "risk_summary"           : state.get("risk_summary", {}),
+                "reconciliation_blocked" : state.get("reconciliation_blocked", False),
+                "emergency_stop_active"  : state.get("emergency_stop", False),
+                "total_open_risk_rs"     : state.get("total_open_risk_rs", 0),
+            })
+
+        elif endpoint == "analytics":
+            # Section 15 performance analytics — computed from live_trading_state.json
+            state = _read_live_state()
+            trades = state.get("live_trades", {})
+            closed  = [t for t in trades.values() if t.get("execution_status") == "CLOSED"]
+            failed  = [t for t in trades.values() if t.get("execution_status") == "FAILED"]
+            total   = len(trades)
+            attempted = [t for t in trades.values() if t.get("entry_requested_qty", 0) > 0]
+            partial   = [
+                t for t in trades.values()
+                if t.get("entry_filled_qty", 0) > 0
+                and t.get("entry_filled_qty", 0) < t.get("entry_requested_qty", 1)
+            ]
+            rejected  = [t for t in failed if not t.get("entry_order_id")]
+            net_pnls  = [t.get("live_net_pnl", 0) for t in closed]
+            wins      = [p for p in net_pnls if p > 0]
+            losses    = [p for p in net_pnls if p <= 0]
+            fill_ratio = (
+                sum(t.get("entry_filled_qty",0) / max(t.get("entry_requested_qty",1),1)
+                    for t in attempted) / len(attempted)
+                if attempted else None
+            )
+            self._send_json(200, {
+                "total_trades"          : total,
+                "closed_trades"         : len(closed),
+                "failed_trades"         : len(failed),
+                "rejected_before_order" : len(rejected),
+                "partial_fill_trades"   : len(partial),
+                "fill_ratio"            : round(fill_ratio, 4) if fill_ratio is not None else None,
+                "partial_fill_rate"     : round(len(partial) / total, 4) if total else None,
+                "rejection_rate"        : round(len(rejected) / total, 4) if total else None,
+                "missed_trade_rate"     : round(len(rejected) / total, 4) if total else None,
+                "win_rate"              : round(len(wins) / len(net_pnls), 4) if net_pnls else None,
+                "profit_factor"         : round(sum(wins) / abs(sum(losses)), 3)
+                                          if losses and sum(losses) != 0 else None,
+                "total_live_net_pnl"    : round(sum(net_pnls), 2),
+                "avg_win_rs"            : round(sum(wins)   / len(wins),   2) if wins   else None,
+                "avg_loss_rs"           : round(sum(losses) / len(losses), 2) if losses else None,
+                "net_expectancy_rs"     : round(sum(net_pnls) / len(net_pnls), 2) if net_pnls else None,
+            })
+
+        elif endpoint == "comparison":
+            # Paper vs live performance comparison with full Section 15 analytics
+            state = _read_live_state()
+            trades = state.get("live_trades", {})
+            comparison = []
+            for t in trades.values():
+                if t.get("execution_status") in ("CLOSED",):
+                    comparison.append({
+                        "live_trade_id"       : t.get("live_trade_id"),
+                        "paper_trade_id"      : t.get("paper_trade_id"),
+                        "trading_symbol"      : t.get("trading_symbol"),
+                        "paper_entry_price"   : t.get("paper_entry_price"),
+                        "live_entry_price"    : t.get("entry_avg_fill_price"),
+                        "entry_slippage"      : (
+                            round(t.get("entry_avg_fill_price", 0) - t.get("paper_entry_price", 0), 2)
+                            if t.get("entry_avg_fill_price") and t.get("paper_entry_price") else None
+                        ),
+                        "paper_exit_price"    : t.get("paper_exit_price"),
+                        "live_exit_price"     : t.get("exit_avg_fill_price"),
+                        "exit_slippage"       : (
+                            round(t.get("paper_exit_price", 0) - t.get("exit_avg_fill_price", 0), 2)
+                            if t.get("exit_avg_fill_price") and t.get("paper_exit_price") else None
+                        ),
+                        "paper_exit_reason"   : t.get("paper_exit_reason"),
+                        "live_gross_pnl"      : t.get("live_gross_pnl"),
+                        "total_charges_rs"    : t.get("total_charges_rs"),
+                        "live_net_pnl"        : t.get("live_net_pnl"),
+                        "charges_confirmed"   : False,
+                    })
+
+            # Compute aggregate analytics from comparison rows
+            net_pnls = [r["live_net_pnl"] for r in comparison if r.get("live_net_pnl") is not None]
+            entry_slips = [r["entry_slippage"] for r in comparison if r.get("entry_slippage") is not None]
+            exit_slips  = [r["exit_slippage"]  for r in comparison if r.get("exit_slippage")  is not None]
+            wins   = [p for p in net_pnls if p > 0]
+            losses = [p for p in net_pnls if p <= 0]
+            analytics = {
+                "total_closed"         : len(comparison),
+                "total_live_net_pnl"   : round(sum(net_pnls), 2) if net_pnls else None,
+                "win_rate"             : round(len(wins) / len(net_pnls), 4) if net_pnls else None,
+                "profit_factor"        : round(sum(wins) / abs(sum(losses)), 3) if losses and sum(losses) != 0 else None,
+                "avg_entry_slippage_rs": round(sum(entry_slips) / len(entry_slips), 2) if entry_slips else None,
+                "avg_exit_slippage_rs" : round(sum(exit_slips) / len(exit_slips), 2) if exit_slips else None,
+                "net_expectancy_rs"    : round(sum(net_pnls) / len(net_pnls), 2) if net_pnls else None,
+                "avg_win_rs"           : round(sum(wins) / len(wins), 2) if wins else None,
+                "avg_loss_rs"          : round(sum(losses) / len(losses), 2) if losses else None,
+            }
+            self._send_json(200, {
+                "comparison": comparison,
+                "count"     : len(comparison),
+                "analytics" : analytics,
+            })
+
+        else:
+            self._send_error(404, f"Unknown live-trading endpoint: {endpoint}")
+
+    def do_POST(self) -> None:  # noqa: N802
+        """Handle POST requests for live trading control actions.
+
+        These are write actions that modify live trading state.
+        Only live-trading control actions are supported via POST.
+        All other API is read-only via GET.
+        """
+        parsed = urlparse(self.path)
+        path = parsed.path
+
+        if not path.startswith("/api/v1/live-trading/"):
+            self._send_error(405, "Method not allowed")
+            return
+
+        endpoint = path[len("/api/v1/live-trading/"):]
+
+        # Read request body
+        content_length = int(self.headers.get("Content-Length", 0))
+        body: dict = {}
+        if content_length > 0:
+            try:
+                body = json.loads(self.rfile.read(content_length))
+            except (ValueError, TypeError):
+                body = {}
+
+        out = self.out_dir
+
+        # ── Live trading control actions ──────────────────────────────────────
+        # NOTE: These write to a command queue file that the live engine processes.
+        # The dashboard server does NOT directly instantiate LiveTrader — that runs
+        # in the main engine process. Commands are file-based IPC.
+
+        cmd_path = out / "live_trading_commands.jsonl"
+
+        def _queue_command(cmd: str, payload: dict = None) -> None:
+            """Append a command to the command queue file."""
+            import uuid as _uuid
+            entry = {
+                "cmd"        : cmd,
+                "payload"    : payload or {},
+                "queued_at"  : datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S"),
+                "request_id" : str(_uuid.uuid4()),
+            }
+            cmd_path.parent.mkdir(parents=True, exist_ok=True)
+            with cmd_path.open("a") as f:
+                f.write(json.dumps(entry, default=str) + "\n")
+
+        if endpoint == "enable":
+            # Require explicit confirmation in body
+            if not body.get("confirmed"):
+                self._send_json(400, {
+                    "error": "Confirmation required",
+                    "message": (
+                        "To enable live trading, POST with "
+                        '{"confirmed": true, "acknowledged_real_money": true}'
+                    ),
+                })
+                return
+            if not body.get("acknowledged_real_money"):
+                self._send_json(400, {
+                    "error": "Real-money acknowledgment required",
+                    "message": "Must acknowledge that real money will be used.",
+                })
+                return
+            _queue_command("ENABLE", {"confirmed": True})
+            self._send_json(200, {
+                "queued"  : True,
+                "command" : "ENABLE",
+                "message" : (
+                    "Enable command queued. The live engine will process this "
+                    "after broker verification. Check status in a few seconds."
+                ),
+            })
+
+        elif endpoint == "disable":
+            _queue_command("DISABLE", {"reason": body.get("reason", "USER_REQUEST")})
+            self._send_json(200, {
+                "queued"  : True,
+                "command" : "DISABLE",
+                "message" : (
+                    "Disable command queued. New entries will be blocked. "
+                    "Open positions remain monitored."
+                ),
+            })
+
+        elif endpoint == "emergency-stop":
+            if not body.get("confirmed"):
+                self._send_json(400, {
+                    "error": "Confirmation required",
+                    "message": (
+                        'POST {"confirmed": true} to activate emergency stop. '
+                        "This will block all new entries immediately."
+                    ),
+                })
+                return
+            square_off = bool(body.get("square_off", False))
+            if square_off and not body.get("square_off_confirmed"):
+                self._send_json(400, {
+                    "error": "Square-off confirmation required",
+                    "message": (
+                        'POST {"confirmed": true, "square_off": true, '
+                        '"square_off_confirmed": true} to attempt emergency square-off. '
+                        "This does NOT guarantee positions are closed. "
+                        "Verify at your Dhan dashboard."
+                    ),
+                })
+                return
+            _queue_command("EMERGENCY_STOP", {
+                "confirmed"   : True,
+                "square_off"  : square_off,
+            })
+            self._send_json(200, {
+                "queued"  : True,
+                "command" : "EMERGENCY_STOP",
+                "warning" : (
+                    "EMERGENCY STOP activated. "
+                    "New entries blocked immediately. "
+                    "Verify positions at Dhan dashboard. "
+                    "This system does NOT guarantee order execution or position closure."
+                ),
+                "square_off_requested": square_off,
+            })
+
+        elif endpoint == "square-off":
+            if not body.get("confirmed"):
+                self._send_json(400, {
+                    "error": "Confirmation required",
+                    "message": (
+                        'POST {"confirmed": true} to submit exit orders for all open positions. '
+                        "Actual closure depends on market conditions and order execution."
+                    ),
+                })
+                return
+            _queue_command("SQUARE_OFF", {"confirmed": True})
+            self._send_json(200, {
+                "queued"  : True,
+                "command" : "SQUARE_OFF",
+                "message" : "Square-off orders will be submitted for all open positions.",
+            })
+
+        elif endpoint == "reconcile":
+            _queue_command("RECONCILE", {})
+            self._send_json(200, {
+                "queued"  : True,
+                "command" : "RECONCILE",
+                "message" : "Reconciliation has been queued.",
+            })
+
+        elif endpoint == "refresh-account":
+            _queue_command("REFRESH_ACCOUNT", {})
+            self._send_json(200, {
+                "queued"  : True,
+                "command" : "REFRESH_ACCOUNT",
+                "message" : "Account refresh has been queued.",
+            })
+
+        elif endpoint == "config":
+            # Update live trading configuration
+            if not body:
+                self._send_json(400, {"error": "No config provided"})
+                return
+            # Validate basic structure
+            from .live_config import LiveConfig
+            try:
+                cfg = LiveConfig.from_dict(body)
+                errors = cfg.validate()
+                if errors:
+                    self._send_json(400, {"error": "Config validation failed", "details": errors})
+                    return
+                cfg_path = out / "live_config.json"
+                cfg.save(cfg_path)
+                self._send_json(200, {
+                    "saved"    : True,
+                    "config"   : cfg.to_dict(),
+                    "warnings" : cfg.warnings(),
+                })
+            except Exception as e:
+                self._send_json(400, {"error": f"Config error: {e}"})
+
+        else:
+            self._send_error(404, f"Unknown live-trading POST endpoint: {endpoint}")
 
 
 def make_server(host: str = "127.0.0.1", port: int = 8080) -> ThreadingHTTPServer:
