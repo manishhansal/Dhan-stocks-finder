@@ -118,46 +118,46 @@ function setupApiMocks(overrides: Record<string, unknown> = {}) {
     if (endpoint.includes('live-trading/status')) {
       return {
         data: makeStatus(overrides.status as Record<string, unknown> ?? {}),
-        loading: false, error: null, refetch: vi.fn(),
+        loading: false, error: null, fetchPhase: 'success' as const, refetch: vi.fn(),
       }
     }
     if (endpoint.includes('live-trading/summary')) {
       return {
         data: makeSummary(overrides.summary as Record<string, unknown> ?? {}),
-        loading: false, error: null, refetch: vi.fn(),
+        loading: false, error: null, fetchPhase: 'success' as const, refetch: vi.fn(),
       }
     }
     if (endpoint.includes('live-trading/open-positions')) {
       return {
         data: { open_positions: (overrides.openPositions as unknown[]) ?? [] },
-        loading: false, error: null, refetch: vi.fn(),
+        loading: false, error: null, fetchPhase: 'success' as const, refetch: vi.fn(),
       }
     }
     if (endpoint.includes('live-trading/closed-positions')) {
       return {
         data: { closed_positions: (overrides.closedPositions as unknown[]) ?? [] },
-        loading: false, error: null, refetch: vi.fn(),
+        loading: false, error: null, fetchPhase: 'success' as const, refetch: vi.fn(),
       }
     }
     if (endpoint.includes('live-trading/orders')) {
-      return { data: { events: [], count: 0 }, loading: false, error: null, refetch: vi.fn() }
+      return { data: { events: [], count: 0 }, loading: false, error: null, fetchPhase: 'success' as const, refetch: vi.fn() }
     }
     if (endpoint.includes('live-trading/comparison')) {
       return {
         data: { comparison: (overrides.comparison as unknown[]) ?? [], count: 0, analytics: {} },
-        loading: false, error: null, refetch: vi.fn(),
+        loading: false, error: null, fetchPhase: 'success' as const, refetch: vi.fn(),
       }
     }
     if (endpoint.includes('live-trading/reconciliation')) {
-      return { data: { events: [], reconciliation_blocked: false }, loading: false, error: null, refetch: vi.fn() }
+      return { data: { events: [], reconciliation_blocked: false }, loading: false, error: null, fetchPhase: 'success' as const, refetch: vi.fn() }
     }
     if (endpoint.includes('live-trading/config')) {
       return {
         data: { config: (overrides.summary as Record<string, unknown>)?.config ?? makeSummary().config },
-        loading: false, error: null, refetch: vi.fn(),
+        loading: false, error: null, fetchPhase: 'success' as const, refetch: vi.fn(),
       }
     }
-    return { data: null, loading: false, error: null, refetch: vi.fn() }
+    return { data: null, loading: false, error: null, fetchPhase: 'loading' as const, refetch: vi.fn() }
   })
 }
 

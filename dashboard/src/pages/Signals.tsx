@@ -29,11 +29,14 @@ function SignalRow({ s, onClick }: { s: LiveSignal; onClick: () => void }) {
       <td>
         {s.opt_quality && (
           <span className={`pill ${
-            s.opt_quality.includes('BLAST') ? 'ok' :
-            s.opt_quality.includes('VWAP') ? 'info' :
-            s.opt_quality.includes('TRAP') ? 'bad' : ''
+            s.opt_quality === 'SHORT_COVERING_BLAST' ? 'ok' :
+            s.opt_quality === 'ABOVE_VWAP'           ? 'info' :
+            s.opt_quality === '⚠BUYER_TRAP'          ? 'bad' : ''
           }`} style={{ fontSize: 10 }}>
-            {s.opt_quality.replace('⚠', '').replace('SHORT_COVERING_BLAST', '🔥 SC BLAST').replace('ABOVE_VWAP', '↑VWAP').replace('BUYER_TRAP', '⚠TRAP')}
+            {s.opt_quality === 'SHORT_COVERING_BLAST' ? '🔥 SC BLAST' :
+             s.opt_quality === 'ABOVE_VWAP'           ? '↑VWAP' :
+             s.opt_quality === '⚠BUYER_TRAP'          ? '⚠TRAP' :
+             s.opt_quality}
           </span>
         )}
       </td>

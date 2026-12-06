@@ -3,31 +3,57 @@ import { useApi } from '../hooks/useApi'
 import { Metric } from '../components/Metric'
 import type { FeedHealth } from '../types'
 
+/**
+ * Three-way feed display state derived from (feedMode, ageS).
+ *   ws_live  — WebSocket connected, fresh packets
+ *   ws_stale — WebSocket connected but no packet within 15 s
+ *   rest     — REST polling mode (WebSocket unavailable or disconnected)
+ *
+ * Note: REST+stale is treated as plain REST because REST polls are periodic by design;
+ * staleness is only meaningful when packets should arrive continuously (WS mode).
+ */
+type FeedDisplayState = 'ws_live' | 'ws_stale' | 'rest'
+
+function getFeedDisplayState(feedMode?: string, ageS?: number): FeedDisplayState {
+  if (feedMode !== 'websocket') return 'rest'
+  if (ageS != null && ageS > 15) return 'ws_stale'
+  return 'ws_live'
+}
+
 export function FeedHealthPage() {
   const { data, loading } = useApi<FeedHealth>('feed/health', 5000)
 
-  const isWs = data?.feed_mode === 'websocket'
+  const feedState = getFeedDisplayState(data?.feed_mode, data?.feed_age_s)
   const age = data?.feed_age_s
-  const stale = age != null && age > 15
+
+  const borderColor =
+    feedState === 'ws_stale' ? 'var(--r)' :
+    feedState === 'ws_live'  ? 'var(--g)' : 'var(--b)'
+  const dotColor = borderColor
+  const statusHeading =
+    loading ? 'Loading…' :
+    feedState === 'ws_live'  ? '⚡ WebSocket Feed Active' :
+    feedState === 'ws_stale' ? '⚡ WebSocket Feed (Stale)' :
+    '🔄 REST Polling Mode'
+  const ageNote =
+    feedState === 'ws_stale'
+      ? `⚠️ Feed stale — last packet ${age?.toFixed(0)}s ago`
+      : age != null
+        ? `Last packet: ${age.toFixed(1)}s ago`
+        : 'Feed age unknown'
 
   return (
     <div style={{ padding: '16px 20px', maxWidth: 1200, margin: '0 auto' }}>
       {/* Connection status */}
       <div className="card" style={{
         marginBottom: 16,
-        borderColor: stale ? 'var(--r)' : isWs ? 'var(--g)' : 'var(--b)',
+        borderColor,
       }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-          <div style={{ width: 12, height: 12, borderRadius: '50%',
-                         background: stale ? 'var(--r)' : isWs ? 'var(--g)' : 'var(--b)' }} />
+          <div style={{ width: 12, height: 12, borderRadius: '50%', background: dotColor }} />
           <div>
-            <div style={{ fontWeight: 700, fontSize: 16 }}>
-              {loading ? 'Loading…' : isWs ? '⚡ WebSocket Feed Active' : '🔄 REST Polling Mode'}
-            </div>
-            <div style={{ fontSize: 12, color: 'var(--mut)', marginTop: 2 }}>
-              {stale ? `⚠️ Feed stale — last packet ${age?.toFixed(0)}s ago` :
-               age != null ? `Last packet: ${age.toFixed(1)}s ago` : 'Feed age unknown'}
-            </div>
+            <div style={{ fontWeight: 700, fontSize: 16 }}>{statusHeading}</div>
+            <div style={{ fontSize: 12, color: 'var(--mut)', marginTop: 2 }}>{ageNote}</div>
           </div>
         </div>
       </div>

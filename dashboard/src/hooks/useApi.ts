@@ -3,12 +3,23 @@ import { useState, useEffect, useCallback, useRef } from 'react'
 const BASE = '/api/v1'
 const SSE_URL = '/api/events'
 
+/**
+ * Named phase of the useApi async lifecycle.
+ *   loading   — first load, no data available yet
+ *   success   — data fetched successfully (shown even during background interval refetch)
+ *   error     — last fetch failed; data may be null or stale
+ *
+ * Note: on interval refetch, the phase stays 'success' (previous data is kept) so the
+ * UI never flickers back to a loading skeleton between refreshes.
+ */
+export type FetchPhase = 'loading' | 'success' | 'error'
+
 /** Fetch JSON from a backend API endpoint with auto-refresh and stale protection.
  *  Uses REST polling at the given interval. */
 export function useApi<T>(
   endpoint: string,
   intervalMs: number = 5000,
-): { data: T | null; loading: boolean; error: string | null; refetch: () => void } {
+): { data: T | null; loading: boolean; error: string | null; fetchPhase: FetchPhase; refetch: () => void } {
   const [data, setData] = useState<T | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -18,6 +29,9 @@ export function useApi<T>(
   const fetchData = useCallback(async () => {
     if (abortRef.current) abortRef.current.abort()
     abortRef.current = new AbortController()
+    // Clear any previous error before each attempt so loading and error are
+    // never simultaneously true (prevents the implicit loading+error state).
+    setError(null)
     try {
       const res = await fetch(`${BASE}/${endpoint}`, {
         signal: abortRef.current.signal,
@@ -49,7 +63,7 @@ export function useApi<T>(
     return () => { mountedRef.current = false }
   }, [fetchData, intervalMs])
 
-  return { data, loading, error, refetch: fetchData }
+  return { data, loading, error, fetchPhase: error ? 'error' : !data ? 'loading' : 'success', refetch: fetchData }
 }
 
 /** One-off fetch (no polling). */

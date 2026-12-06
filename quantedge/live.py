@@ -482,6 +482,9 @@ class LiveEngine:
         self.snaps: dict[str, deque] = {u.symbol: deque() for u in universe}
         self.streak: dict[tuple, int] = {}
         self.miss: dict[tuple, int] = {}
+        # Cached confirmation state per (side, symbol) key; updated by _confirmation_state()
+        # so the last-known state is observable without re-deriving from the counters.
+        self._confirmation_states: dict[tuple, SignalConfirmationState] = {}
         self.active: dict[tuple, LiveSignal] = {}
         self.recent: list[LiveSignal] = []
         self.dropped: dict[str, str] = {}
@@ -567,7 +570,8 @@ class LiveEngine:
     def background_refresh(self, now: pd.Timestamp, budget_s: float) -> None:
         """New 5m bar -> queue every stock; refresh as many as the time budget allows this cycle."""
         bar = self._bar_floor(now)
-        if self.round_bar is None or (bar > self.round_bar and now - bar >= pd.Timedelta(seconds=8)):
+        if (self.bar_alignment_state == BarAlignmentState.UNINITIALIZED
+                or (bar > self.round_bar and now - bar >= pd.Timedelta(seconds=8))):
             self.round_bar = bar
             queued = set(self.queue)
             self.queue.extend(u.symbol for u in self.universe if u.symbol not in queued)
@@ -701,12 +705,18 @@ class LiveEngine:
         UNCONFIRMED : not yet seen on enough consecutive passing polls
         CONFIRMED   : streak >= live_persist_polls (ready to be promoted to self.active)
         DROPPED     : miss >= live_drop_polls (should be removed from self.active)
+
+        Result is cached in self._confirmation_states so the last-known state is
+        observable without re-deriving from the raw counters.
         """
         if self.miss.get(key, 0) >= self.cfg.live_drop_polls:
-            return SignalConfirmationState.DROPPED
-        if self.streak.get(key, 0) >= self.cfg.live_persist_polls:
-            return SignalConfirmationState.CONFIRMED
-        return SignalConfirmationState.UNCONFIRMED
+            state = SignalConfirmationState.DROPPED
+        elif self.streak.get(key, 0) >= self.cfg.live_persist_polls:
+            state = SignalConfirmationState.CONFIRMED
+        else:
+            state = SignalConfirmationState.UNCONFIRMED
+        self._confirmation_states[key] = state
+        return state
 
     def evaluate_all(self, now: pd.Timestamp) -> list[tuple[FnoStock, Eval]]:
         passing = []
@@ -902,14 +912,10 @@ class LiveEngine:
 
         m = self.mood
         # Compute feed health: how many instruments have stale quotes
-        stale_syms = [
-            u.symbol for u in self.universe
-            if self._quote_freshness_state(u.symbol, now) == QuoteFreshnessState.STALE
-        ]
-        no_quote_syms = [
-            u.symbol for u in self.universe
-            if self._quote_freshness_state(u.symbol, now) == QuoteFreshnessState.NEVER_RECEIVED
-        ]
+        # Compute freshness state once per symbol (avoids calling the method twice per instrument)
+        _freshness = {u.symbol: self._quote_freshness_state(u.symbol, now) for u in self.universe}
+        stale_syms = [sym for sym, fs in _freshness.items() if fs == QuoteFreshnessState.STALE]
+        no_quote_syms = [sym for sym, fs in _freshness.items() if fs == QuoteFreshnessState.NEVER_RECEIVED]
         return {"asof": now.strftime("%Y-%m-%d %H:%M:%S"), "engine": "live",
                 # Detailed coverage metrics (replaces the misleading single 'scanned' counter)
                 "universe_size"       : len(self.universe),

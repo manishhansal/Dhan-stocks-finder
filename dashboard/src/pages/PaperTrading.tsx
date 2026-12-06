@@ -25,10 +25,10 @@ function ClosedRow({ p }: { p: ClosedPosition }) {
       </td>
       <td>
         <span className={`pill ${
-          p.status === 'TARGET_HIT' || p.status === 'TRAIL_STOP' ? 'ok' :
+          p.status === 'TARGET_HIT' || p.status === 'TRAIL_STOP' || p.status === 'TRAIL_WEAK_EXIT' ? 'ok' :
           p.status === 'STOP_HIT' ? 'bad' : ''
         }`} style={{ fontSize: 10 }}>
-          {p.status?.replace('_', ' ')}
+          {p.status?.replace(/_/g, ' ')}
         </span>
       </td>
       {p.trade_id && (

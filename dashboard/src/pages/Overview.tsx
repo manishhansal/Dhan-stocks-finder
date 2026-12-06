@@ -1,7 +1,8 @@
 import React, { useState, useCallback } from 'react'
 import { useApi, useSSE } from '../hooks/useApi'
 import { Metric, fmt, fmtPct, pnlColor } from '../components/Metric'
-import type { Overview as OverviewData, OpenPosition } from '../types'
+import type { Overview as OverviewData, OpenPosition, TradePhase } from '../types'
+import { deriveTradingHaltState } from '../types'
 
 function MoodBadge({ mood }: { mood?: { score: number; label: string } }) {
   if (!mood) return <span className="pill">Mood: —</span>
@@ -88,6 +89,16 @@ export function OverviewPage() {
   const limit = p.daily_loss_limit_rs ?? 5000
   const remaining = Math.max(0, limit + dailyPnl)
   const limitPct = Math.min(100, Math.max(0, (-dailyPnl / limit) * 100))
+  const haltState = deriveTradingHaltState(limitPct, p.daily_limit_active ?? false)
+
+  const haltLabel =
+    haltState === 'halted'     ? '⛔ HALTED' :
+    haltState === 'approaching' ? `⚠ ${limitPct.toFixed(0)}% used` :
+    `Remaining: ₹${remaining.toLocaleString('en-IN')}`
+  const haltColor =
+    haltState === 'halted'      ? 'var(--r)' :
+    haltState === 'approaching' ? 'var(--y)' :
+    'var(--mut)'
 
   return (
     <div style={{ padding: '16px 20px', maxWidth: 1500, margin: '0 auto' }}>
@@ -149,8 +160,8 @@ export function OverviewPage() {
                           color: 'var(--mut)', fontWeight: 600 }}>
             Daily Loss Limit
           </span>
-          <span style={{ fontSize: 12, color: (p.daily_limit_active) ? 'var(--r)' : 'var(--mut)' }}>
-            {p.daily_limit_active ? '⛔ HALTED' : `Remaining: ₹${remaining.toLocaleString('en-IN')}`}
+          <span style={{ fontSize: 12, color: haltColor }}>
+            {haltLabel}
           </span>
         </div>
         <div style={{ height: 8, background: 'var(--bg3)', borderRadius: 4, overflow: 'hidden' }}>

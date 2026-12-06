@@ -12,11 +12,12 @@
 import React, { useState, useCallback } from 'react'
 import { useApi } from '../hooks/useApi'
 import { fmt, pnlColor } from '../components/Metric'
+import type { LiveTradingStatus, OrderStateValue } from '../types'
 
 // ── Shared types ──────────────────────────────────────────────────────────────
 
 interface LiveStatus {
-  status: string
+  status: LiveTradingStatus
   emergency_stop_active: boolean
   reconciliation_blocked: boolean
   session_date: string | null
@@ -28,7 +29,7 @@ interface LiveStatus {
 }
 
 interface LiveSummary {
-  status: string
+  status: LiveTradingStatus
   emergency_stop: boolean
   reconciliation_blocked: boolean
   session_date: string | null
@@ -105,29 +106,56 @@ const fmtQty   = (n: number | null | undefined) => n == null ? '—' : n.toFixed
 const fmtTime  = (s: string | undefined) => s ? s.slice(11, 19) : '—'
 const fmtDate  = (s: string | undefined) => s ? s.slice(0, 10) : '—'
 
-const statusColor = (s: string) =>
-  s === 'ENABLED' ? '#2ea043'
-  : s === 'EMERGENCY_STOP' ? '#f85149'
-  : s === 'DEGRADED' || s === 'RECONCILIATION_REQUIRED' || s === 'STARTING' || s === 'STOPPING' ? '#d29922'
-  : '#8b96a5'
+const statusColor = (s: LiveTradingStatus | string): string => {
+  switch (s as LiveTradingStatus) {
+    case 'ENABLED':                  return '#2ea043'
+    case 'EMERGENCY_STOP':           return '#f85149'
+    case 'DEGRADED':
+    case 'RECONCILIATION_REQUIRED':
+    case 'STARTING':
+    case 'STOPPING':                 return '#d29922'
+    default:                         return '#8b96a5'
+  }
+}
 
-const statusLabel = (s: string) =>
-  s === 'ENABLED'   ? '● LIVE'
-  : s === 'STARTING'  ? '◌ STARTING'
-  : s === 'STOPPING'  ? '◌ STOPPING'
-  : s === 'DEGRADED'  ? '⚠ DEGRADED'
-  : s === 'EMERGENCY_STOP' ? '🚨 EMERGENCY STOP'
-  : s === 'RECONCILIATION_REQUIRED' ? '⚠ RECONCILE'
-  : '○ DISABLED'
+const statusLabel = (s: LiveTradingStatus | string): string => {
+  switch (s as LiveTradingStatus) {
+    case 'ENABLED':                  return '● LIVE'
+    case 'STARTING':                 return '◌ STARTING'
+    case 'STOPPING':                 return '◌ STOPPING'
+    case 'DEGRADED':                 return '⚠ DEGRADED'
+    case 'EMERGENCY_STOP':           return '🚨 EMERGENCY STOP'
+    case 'RECONCILIATION_REQUIRED':  return '⚠ RECONCILE'
+    default:                         return '○ DISABLED'
+  }
+}
 
 function Pill({ label, variant }: { label: string; variant?: 'ok'|'warn'|'bad'|'info'|'' }) {
   return <span className={`pill ${variant ?? ''}`} style={{ fontSize: 10 }}>{label}</span>
 }
 
 function StatusPill({ status }: { status: string }) {
-  const v = status === 'OPEN' || status === 'CLOSED' || status === 'FILLED' ? 'ok'
-    : status === 'FAILED' || status === 'REJECTED' ? 'bad'
-    : status.includes('PENDING') || status === 'PARTIALLY_FILLED' ? 'warn' : ''
+  // Exhaustive switch over all known OrderStateValue members so new broker states
+  // are caught at review time (they fall through to '' until explicitly classified).
+  let v: 'ok' | 'warn' | 'bad' | '' = ''
+  switch (status as OrderStateValue) {
+    case 'OPEN':
+    case 'CLOSED':
+    case 'FILLED':
+      v = 'ok'; break
+    case 'FAILED':
+    case 'REJECTED':
+    case 'EXPIRED':
+      v = 'bad'; break
+    case 'PENDING':
+    case 'MODIFY_PENDING':
+    case 'CANCEL_PENDING':
+    case 'PARTIALLY_FILLED':
+    case 'SUBMISSION_UNKNOWN':
+    case 'CANCELLED':
+    case 'RECONCILIATION_REQUIRED':
+      v = 'warn'; break
+  }
   return <Pill label={status.replace(/_/g, ' ')} variant={v} />
 }
 
@@ -255,10 +283,11 @@ function ConfirmDialog({
 // ── Master toggle ─────────────────────────────────────────────────────────────
 
 function LiveMasterToggle({ status, loading, onEnable, onDisable }: {
-  status: string; loading: boolean; onEnable: () => void; onDisable: () => void
+  status: LiveTradingStatus; loading: boolean; onEnable: () => void; onDisable: () => void
 }) {
   // "Active" = user intent is ON (STARTING = mid-enable, ENABLED, DEGRADED)
-  const isActive   = ['ENABLED', 'STARTING', 'DEGRADED', 'RECONCILIATION_REQUIRED'].includes(status)
+  const isActive   = (status === 'ENABLED' || status === 'STARTING'
+                   || status === 'DEGRADED' || status === 'RECONCILIATION_REQUIRED')
   // "Hard-locked" = cannot toggle at all (STOPPING, EMERGENCY_STOP, action in-flight)
   const isHardLocked = status === 'STOPPING' || status === 'EMERGENCY_STOP' || loading
   // Color: green when fully ENABLED, amber when in-progress, red for emergency, grey for off

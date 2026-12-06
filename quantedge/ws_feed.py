@@ -157,6 +157,9 @@ class DhanFeed:
         # Current reconnect backoff (seconds); _WS_BACKOFF_INITIAL_S initially, doubles on each
         # failure, capped at _WS_BACKOFF_MAX_S.
         self._backoff_s: float = _WS_BACKOFF_INITIAL_S
+        # Stored BackoffState derived from _backoff_s; kept in sync whenever _backoff_s changes
+        # so callers can observe the state without calling the property (avoids re-deriving).
+        self._backoff_state: BackoffState = BackoffState.INITIAL
 
         # Telemetry
         self.stats: dict[str, int | float] = {
@@ -274,6 +277,7 @@ class DhanFeed:
             try:
                 await self._session()
                 self._backoff_s = _WS_BACKOFF_INITIAL_S
+                self._backoff_state = BackoffState.INITIAL
                 self.stats["backoff_s"] = self._backoff_s
             except Exception as e:
                 self._connected = False
@@ -281,6 +285,7 @@ class DhanFeed:
                 self._log(f"  ! DhanFeed: {type(e).__name__}: {e}. Reconnecting in {self._backoff_s:.0f}s…")
                 await asyncio.sleep(min(self._backoff_s, _WS_BACKOFF_MAX_S))
                 self._backoff_s = min(self._backoff_s * 2.0, _WS_BACKOFF_MAX_S)
+                self._backoff_state = self.backoff_state   # re-derive from updated float
                 self.stats["backoff_s"] = self._backoff_s
                 self.stats["reconnects"] += 1
 

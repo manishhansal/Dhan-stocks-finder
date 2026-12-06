@@ -1,5 +1,57 @@
 // QuantEdge Dashboard — shared TypeScript types
 
+// ── Explicit state machine types ──────────────────────────────────────────────
+// These mirror the Python StrEnum / Enum values in quantedge/states.py so that
+// TypeScript narrows every status field to its valid set at compile time.
+
+/** Trade lifecycle phase for open paper positions (mirrors Python PaperPhase). */
+export type TradePhase = 'ACTIVE' | 'TRAILING'
+
+/** Terminal outcome of a closed paper trade (mirrors Python PaperOutcome). */
+export type PaperOutcome =
+  | 'OPEN' | 'STOP_HIT' | 'TARGET_HIT' | 'TRAIL_STOP'
+  | 'TRAIL_WEAK_EXIT' | 'MARKET_CLOSE' | 'NO_DATA' | 'NO_FILL'
+
+/** Live signal tracking status (mirrors Python LivePositionStatus). */
+export type LivePositionStatus =
+  | 'ACTIVE' | 'T1 HIT' | 'T2 HIT' | 'STOPPED' | 'FADED' | 'BREAKEVEN'
+
+/** Option VWAP quality label (mirrors Python OptionQuality). */
+export type OptionQuality = '' | 'ABOVE_VWAP' | 'SHORT_COVERING_BLAST' | '⚠BUYER_TRAP'
+
+/** Live trading engine status (mirrors Python LiveTradingStatus). */
+export type LiveTradingStatus =
+  | 'DISABLED' | 'ENABLED' | 'STARTING' | 'STOPPING'
+  | 'DEGRADED' | 'EMERGENCY_STOP' | 'RECONCILIATION_REQUIRED'
+
+/** Broker order/execution state values rendered by StatusPill (mirrors Python LiveOrderState). */
+export type OrderStateValue =
+  | 'OPEN' | 'CLOSED' | 'FILLED'
+  | 'FAILED' | 'REJECTED' | 'EXPIRED' | 'CANCELLED'
+  | 'PENDING' | 'MODIFY_PENDING' | 'CANCEL_PENDING'
+  | 'PARTIALLY_FILLED' | 'SUBMISSION_UNKNOWN' | 'RECONCILIATION_REQUIRED'
+
+/** Backtest run lifecycle status. */
+export type BacktestRunStatus = 'RUNNING' | 'COMPLETED' | 'FAILED'
+
+/**
+ * Three-state daily trading halt derived from (limitPct, daily_limit_active).
+ *   normal     — below 50 % of the loss limit
+ *   approaching — 50–100 % consumed but not yet breached
+ *   halted      — daily_limit_active is true; no new entries allowed
+ */
+export type TradingHaltState = 'normal' | 'approaching' | 'halted'
+
+/** Derive the halt state from the percentage of the daily loss limit consumed. */
+export function deriveTradingHaltState(
+  limitPct: number,
+  limitActive: boolean,
+): TradingHaltState {
+  if (limitActive) return 'halted'
+  if (limitPct >= 50) return 'approaching'
+  return 'normal'
+}
+
 export interface OpenPosition {
   side: string
   symbol: string
@@ -13,7 +65,7 @@ export interface OpenPosition {
   profit_target_px: number
   stop_px: number
   max_risk_rs: number
-  phase: string
+  phase: TradePhase
   rank: number
   quality: string
   execution_quality: string
@@ -28,7 +80,7 @@ export interface ClosedPosition {
   side: string
   symbol: string
   contract: string
-  status: string
+  status: PaperOutcome
   entry_px: number
   exit_px?: number
   gross_pnl_rs: number
@@ -63,7 +115,7 @@ export interface LiveSignal {
   oi_state: string
   rvol: number
   activity: number
-  status: string
+  status: LivePositionStatus
   option?: {
     name: string
     strike: number
@@ -82,7 +134,7 @@ export interface LiveSignal {
     max_loss_per_lot?: number
   }
   signal_id?: string
-  opt_quality?: string
+  opt_quality?: OptionQuality
   rel_strength?: number
 }
 
@@ -190,7 +242,7 @@ export interface BacktestRun {
   run_id: string
   variant_name: string
   run_date: string
-  status: string
+  status: BacktestRunStatus
   is_sample: boolean
   sessions?: number
 }
