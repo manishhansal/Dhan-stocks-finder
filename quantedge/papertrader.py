@@ -615,7 +615,7 @@ class PaperTrader:
                     side             = item["side"],
                     symbol           = item["symbol"],
                     contract_name    = item["contract"],
-                    security_id      = str(item.get("security_id", "")),
+                    security_id      = str(item.get("security_id") or ""),
                     opt_segment      = item.get("opt_segment", "NSE_FNO"),
                     entry_time       = entry_time,
                     entry_px         = float(item["entry_px"]),
@@ -696,6 +696,11 @@ class PaperTrader:
                                 stop_px          = float(row.get("stop_px", 0) or 0) or entry_px * 0.8,
                                 trail_step_rs    = trader.trail_step_rs,
                                 trade_id         = row.get("trade_id", ""),
+                                signal_id        = row.get("signal_id", ""),
+                                n_lots           = int(row.get("n_lots", 1) or 1),
+                                is_index_trade   = row.get("is_index_trade") in ("1", "True", "true"),
+                                planned_risk_rs  = float(row.get("planned_risk_rs", 0) or 0),
+                                risk_budget_rs   = float(row.get("risk_budget_rs", 0) or 0),
                                 rank             = float(row.get("rank", 0) or 0),
                                 quality          = row.get("quality", ""),
                                 rvol             = float(row.get("rvol", 0) or 0),
@@ -807,7 +812,7 @@ class PaperTrader:
     def _refresh_ltp_cache(self, active: dict, recent: list, now: pd.Timestamp | None = None) -> None:
         for sig in list(active.values()) + recent:
             if sig.option and sig.option_ltp and sig.option_ltp > 0:
-                sid = str(sig.option.get("security_id", ""))
+                sid = str(sig.option.get("security_id") or "")
                 if sid:
                     self._ltp_cache[sid] = sig.option_ltp
                     if now is not None:
@@ -837,7 +842,7 @@ class PaperTrader:
                 s.side == pos.side
                 and s.stock.symbol == pos.symbol
                 and s.option
-                and str(s.option.get("security_id", "")) == pos.security_id
+                and str(s.option.get("security_id") or "") == pos.security_id
                 and s.option_ltp and s.option_ltp > 0
             ):
                 return s.option_ltp
@@ -1030,6 +1035,12 @@ class PaperTrader:
                         f"  next target {pos.trail_target_px:.2f}"
                         f"  (+Rs {pos.trail_step_rs:,.0f} more)"
                     )
+                    # Notify live trader that the stop level changed
+                    if self.on_stop_changed_callback is not None:
+                        try:
+                            self.on_stop_changed_callback(pos, pos.trail_stop_px, now)
+                        except Exception as _cb_err:
+                            self.log(f"  ! on_stop_changed_callback error (trail start): {_cb_err}")
                 elif pos.is_trailing and pos.trail_count > pos._logged_trail_count:
                     # One or more ratchets happened since last log
                     pos._logged_trail_count = pos.trail_count
@@ -1040,6 +1051,12 @@ class PaperTrader:
                         f"  stop {pos.trail_stop_px:.2f}"
                         f"  next target {pos.trail_target_px:.2f}"
                     )
+                    # Notify live trader that the stop ratcheted up
+                    if self.on_stop_changed_callback is not None:
+                        try:
+                            self.on_stop_changed_callback(pos, pos.trail_stop_px, now)
+                        except Exception as _cb_err:
+                            self.log(f"  ! on_stop_changed_callback error (ratchet): {_cb_err}")
                 continue
 
             # ── Phase C: determine exit price with bid-side slippage ─────────────────
@@ -1240,7 +1257,7 @@ class PaperTrader:
         # anyway, so showing them in the ranked list wastes capacity.
         scored = []
         for sig in result:
-            sid = str(opt.get("security_id", "")) if (opt := sig.option) else ""
+            sid = str(opt.get("security_id") or "") if (opt := sig.option) else ""
             age_s = self._get_quote_age_s(sid, now) if sid else float("inf")
             mood = getattr(self, "_last_mood_score", 0.0)
             sc = self.scorer.score(
@@ -1419,7 +1436,7 @@ class PaperTrader:
                     side             = data.get("side", "LONG"),
                     symbol           = data.get("symbol", ""),
                     contract_name    = data.get("contract", ""),
-                    security_id      = str(data.get("security_id", "")),
+                    security_id      = str(data.get("security_id") or ""),
                     opt_segment      = data.get("opt_segment", "NSE_FNO"),
                     entry_time       = entry_time,
                     entry_px         = float(data.get("entry_px", 0)),
@@ -1559,7 +1576,7 @@ class PaperTrader:
         # Now: quote_age_s > paper_max_quote_age_s → hard rejection with STALE_QUOTE reason.
         # Additionally, opt["entry"] (the ask price from attach_options()) may also be stale
         # if the signal was confirmed long before _open() runs. We log that age separately.
-        sid         = str(opt.get("security_id", ""))
+        sid         = str(opt.get("security_id") or "")
         quote_age_s = self._get_quote_age_s(sid, now) if sid else float("inf")
         spread_pct  = opt.get("spread_pct", 0) or 0
 
@@ -2011,6 +2028,7 @@ class PaperTrader:
                 "entry_fill"         : round(pos.entry_fill, 2) if pos.entry_fill else round(pos.entry_px, 2),
                 "ltp"                : round(ltp, 2) if ltp else None,
                 "lot"                : pos.lot_size,
+                "n_lots"             : pos.n_lots,
                 "cost_rs"            : int(pos.cost_rs),
                 "unrealised_pnl_rs"  : int(upnl),
                 "profit_target_px"   : pos.profit_target_px,
@@ -2201,9 +2219,6 @@ class PaperTrader:
                 "spread_pct"      : f"{pos.spread_pct:.2f}",
                 "running_pnl_rs"  : f"{running_pnl:.0f}",
                 "running_capital" : f"{self.starting_capital + running_pnl:.0f}",
-                "max_risk_rs"     : f"{max(0.0, (pos.entry_px - pos.stop_px) * pos.lot_size):.0f}",
-                "execution_quality": pos.execution_quality or ExecutionQuality.LTP_ONLY,
-                "simulator_id"    : "LIVE_PAPER_v1",
                 # Phase 2 fields
                 "signal_id"       : pos.signal_id or "",
                 "planned_risk_rs" : f"{pos.planned_risk_rs:.0f}",

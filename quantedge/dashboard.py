@@ -378,8 +378,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_OPTIONS(self) -> None:  # noqa: N802
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept")
         self.end_headers()
 
     def do_GET(self) -> None:  # noqa: N802
@@ -808,7 +808,7 @@ class Handler(BaseHTTPRequestHandler):
 
         # ── Live trading API ──────────────────────────────────────────────────
         elif endpoint.startswith("live-trading/"):
-            self._handle_live_trading(endpoint[len("live-trading/"):], params)
+            self._handle_live_trading(endpoint[len("live-trading/"):], params, out)
 
         # ── Unknown endpoint ──────────────────────────────────────────────────
         else:
@@ -818,15 +818,18 @@ class Handler(BaseHTTPRequestHandler):
 
     # ── Live trading API (read-only state file based) ────────────────────────
 
-    def _handle_live_trading(self, endpoint: str, params: dict) -> None:
+    def _handle_live_trading(self, endpoint: str, params: dict, out: Path | None = None) -> None:
         """Read-only live trading API endpoints.
 
         All data is read from live_trading_state.json (written by LiveTrader).
         Control actions (enable, disable, emergency-stop) are handled via do_POST.
         """
-        out = self.out_dir
+        if out is None:
+            out = self.out_dir
         live_path = out / "live_trading_state.json"
-        reports_live = ROOT / "reports" / "live-trading"
+        # Reports are written by LiveTrader to out/live-trading-reports/ (default reports_base_dir="")
+        # This must match _get_reports_dir() in live_trader.py which returns out_dir/"live-trading-reports"
+        reports_live = out / "live-trading-reports"
 
         def _read_live_state() -> dict:
             return _read_json(live_path) or {}

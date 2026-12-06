@@ -64,8 +64,10 @@ def chain_view(data: dict, side: str, atr: float, cfg: Config) -> dict | None:
 
     above = [(k, _f(l.get("ce"), "oi")) for k, l in rows if k >= spot]
     below = [(k, _f(l.get("pe"), "oi")) for k, l in rows if k <= spot]
-    call_wall = max(above, key=lambda x: x[1])[0] if above and max(v for _, v in above) > 0 else None
-    put_wall = max(below, key=lambda x: x[1])[0] if below and max(v for _, v in below) > 0 else None
+    best_above = max(above, key=lambda x: x[1], default=(None, 0))
+    call_wall = best_above[0] if best_above[1] > 0 else None
+    best_below = max(below, key=lambda x: x[1], default=(None, 0))
+    put_wall = best_below[0] if best_below[1] > 0 else None
 
     s = 1.0 if side == "LONG" else -1.0
 

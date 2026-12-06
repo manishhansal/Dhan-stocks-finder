@@ -8,7 +8,7 @@ Core Value Research / Dhanvaan signal-quality rules applied here:
 """
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, timezone
 
 from .config import Config
 from .optionchain import _f
@@ -157,4 +157,6 @@ def pick_option(data: dict, side: str, risk: float, lot: int, expiry: str, cfg: 
             f"hard exit by {cfg.opt_hard_exit:%H:%M}",
             f"option quality: {quality_note}  (OI {oi_opt_state}, session {oi_session_chg*100:+.1f}%)",
         ],
+        # Timestamp when this plan was created — used to detect stale ask prices in _open()
+        "plan_time": datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
     }

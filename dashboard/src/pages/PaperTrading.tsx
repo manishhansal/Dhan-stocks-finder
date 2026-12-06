@@ -13,7 +13,7 @@ function ClosedRow({ p }: { p: ClosedPosition }) {
       <td style={{ fontWeight: 600 }}>{p.symbol}</td>
       <td style={{ fontSize: 12 }} className="mut">{p.contract}</td>
       <td className="num">₹{p.entry_px.toFixed(2)}</td>
-      <td className="num">₹{(p.exit_px ?? 0).toFixed(2)}</td>
+      <td className="num">{p.exit_px != null ? `₹${p.exit_px.toFixed(2)}` : '—'}</td>
       <td className="num" style={{ color: pnlColor(p.gross_pnl_rs) }}>
         {fmt(p.gross_pnl_rs)}
       </td>

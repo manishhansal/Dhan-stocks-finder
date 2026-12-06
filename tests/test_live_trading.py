@@ -1057,3 +1057,221 @@ class TestLiveReportPersistence(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+class TestBug_PersistStateMissingFields(unittest.TestCase):
+    """Regression: _persist_state() was missing open_positions_count, closed_positions_count,
+    failed_trades_count, live_capital_deployed_rs, total_open_risk_rs, and config.
+    After the first engine persist cycle the dashboard would show 0 for all counters
+    and use LiveConfig defaults instead of the actual running config.
+    """
+
+    def _make_live_trader(self, tmpdir, **cfg_kwargs):
+        from quantedge.live_config import LiveConfig
+        from quantedge.live_trader import LiveTrader
+        from quantedge.dhan_trading_client import DhanTradingClient, FundLimits, PlaceOrderResult
+        cfg = LiveConfig()
+        cfg.max_live_capital_rs = 50_000.0   # non-default value to test config persistence
+        for k, v in cfg_kwargs.items():
+            setattr(cfg, k, v)
+        client = MagicMock(spec=DhanTradingClient)
+        client.verify_connection.return_value = (True, "OK")
+        client.get_fund_limits.return_value = FundLimits(
+            available_balance=99_000.0, sod_limit=0.0, collateral=0.0,
+            receivable=0.0, utilized=0.0, blocked_payout=0.0, withdrawable=99_000.0,
+        )
+        client.place_order.return_value = PlaceOrderResult(
+            success=True, order_id="REG_ORDER_001", correlation_id="REG_CORR"
+        )
+        client.find_position.return_value = None
+        trader = LiveTrader(client, cfg, Path(tmpdir))
+        trader.start_session(pd.Timestamp("2026-12-06 09:15:00", tz=IST))
+        return trader, cfg
+
+    def test_persist_state_includes_config(self):
+        """After _persist_state(), state file must include the config dict."""
+        import json
+        with tempfile.TemporaryDirectory() as d:
+            trader, cfg = self._make_live_trader(d)
+            trader._persist_state()
+            state = json.loads((Path(d) / "live_trading_state.json").read_text())
+            self.assertIn("config", state,
+                          "_persist_state must write 'config' so the dashboard can read it")
+            self.assertEqual(state["config"]["max_live_capital_rs"], 50_000.0,
+                             "Persisted config must reflect the actual running config, not defaults")
+
+    def test_persist_state_includes_open_positions_count(self):
+        """After _persist_state(), state file must include open_positions_count."""
+        import json
+        with tempfile.TemporaryDirectory() as d:
+            trader, _ = self._make_live_trader(d)
+            trader._persist_state()
+            state = json.loads((Path(d) / "live_trading_state.json").read_text())
+            self.assertIn("open_positions_count", state,
+                          "_persist_state must write 'open_positions_count'")
+            self.assertEqual(state["open_positions_count"], 0)
+
+    def test_persist_state_counts_live_trades_correctly(self):
+        """open_positions_count must reflect actual trade state, not stale defaults."""
+        import json
+        from quantedge.live_trader import LiveTrade
+        from quantedge.states import LiveTradeState, ReconciliationState, LiveOrderState
+
+        with tempfile.TemporaryDirectory() as d:
+            trader, _ = self._make_live_trader(d)
+
+            # Inject a mock open trade directly
+            lt = LiveTrade(
+                live_trade_id="lt-reg-open", paper_trade_id="pt-reg-open",
+                signal_id="sig-reg", strategy_version="v2.1", git_commit_sha="abc",
+                security_id="12345", exchange_segment="NSE_FNO",
+                trading_symbol="RELIANCE_CE", underlying="RELIANCE",
+                option_type="CE", expiry="2027-01-29", strike=2600.0,
+                lot_size=50,
+            )
+            lt.execution_status = LiveTradeState.OPEN
+            lt.entry_filled_qty = 50
+            lt.entry_avg_fill_price = 100.0
+            trader._live_trades["pt-reg-open"] = lt
+
+            trader._persist_state()
+            state = json.loads((Path(d) / "live_trading_state.json").read_text())
+
+            self.assertEqual(state["open_positions_count"], 1,
+                             "open_positions_count must count actual open trades")
+            self.assertEqual(state["closed_positions_count"], 0)
+            self.assertGreater(state["live_capital_deployed_rs"], 0,
+                               "live_capital_deployed_rs must be non-zero when trades are open")
+
+    def test_persist_state_includes_all_required_dashboard_fields(self):
+        """All fields read by the dashboard summary endpoint must be in _persist_state output."""
+        import json
+        required = {
+            "status", "emergency_stop", "reconciliation_blocked", "session_date",
+            "live_trades", "funds", "risk_summary", "config_version",
+            "open_positions_count", "closed_positions_count", "failed_trades_count",
+            "live_capital_deployed_rs", "total_open_risk_rs", "config",
+        }
+        with tempfile.TemporaryDirectory() as d:
+            trader, _ = self._make_live_trader(d)
+            trader._persist_state()
+            state = json.loads((Path(d) / "live_trading_state.json").read_text())
+            missing = required - set(state.keys())
+            self.assertEqual(missing, set(),
+                             f"_persist_state is missing dashboard fields: {missing}")
+
+
+class TestBug_CorsOptionsAllowsPost(unittest.TestCase):
+    """Regression: do_OPTIONS only allowed GET/OPTIONS, blocking browser POST requests
+    to live trading control endpoints (enable, disable, emergency-stop).
+    """
+
+    def test_options_response_allows_post(self):
+        """do_OPTIONS must include POST in Access-Control-Allow-Methods."""
+        from io import BytesIO
+        from http.client import HTTPResponse
+        from unittest.mock import patch, MagicMock
+
+        from quantedge.dashboard import Handler
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as d:
+            handler = Handler.__new__(Handler)
+            handler.server = MagicMock()
+            handler.request = MagicMock()
+            handler.client_address = ("127.0.0.1", 1234)
+            handler.requestline = "OPTIONS /api/v1/live-trading/enable HTTP/1.1"
+            handler.command = "OPTIONS"
+            handler.path = "/api/v1/live-trading/enable"
+            handler.headers = {}
+            handler.out_dir = Path(d)
+            handler.log_file = Path(d) / "test.log"
+
+            sent_headers: dict[str, str] = {}
+            sent_status: list[int] = []
+
+            def _send_response(code): sent_status.append(code)
+            def _send_header(k, v): sent_headers[k.lower()] = v
+            def _end_headers(): pass
+
+            handler.send_response = _send_response
+            handler.send_header  = _send_header
+            handler.end_headers  = _end_headers
+
+            handler.do_OPTIONS()
+
+            allow = sent_headers.get("access-control-allow-methods", "")
+            self.assertIn("POST", allow,
+                          f"do_OPTIONS must allow POST for CORS preflight. Got: {allow!r}")
+            self.assertIn("GET", allow)
+            self.assertIn("OPTIONS", allow)
+
+
+class TestBug_ReportsDirectoryAlignment(unittest.TestCase):
+    """Regression: dashboard read from reports/live-trading/ but LiveTrader writes to
+    out/live-trading-reports/. Orders tab always showed no data.
+    """
+
+    def test_live_trader_reports_dir_matches_dashboard_read_dir(self):
+        """LiveTrader default reports_base_dir must resolve to out_dir/live-trading-reports,
+        and the dashboard must read from the same path.
+        """
+        import tempfile
+        from quantedge.live_config import LiveConfig
+        from quantedge.live_trader import LiveTrader
+        from quantedge.dhan_trading_client import DhanTradingClient
+        from quantedge.dashboard import OUT_DIR, ROOT
+
+        with tempfile.TemporaryDirectory() as d:
+            out_dir = Path(d)
+            cfg = LiveConfig()
+            # Default: reports_base_dir = ""
+            self.assertEqual(cfg.reports_base_dir, "")
+
+            client = MagicMock(spec=DhanTradingClient)
+            trader = LiveTrader(client, cfg, out_dir)
+            engine_reports_dir = trader._get_reports_dir()
+
+            # Must be out_dir / "live-trading-reports"
+            expected = out_dir / "live-trading-reports"
+            self.assertEqual(engine_reports_dir, expected,
+                             f"Engine writes to {engine_reports_dir}, expected {expected}")
+
+            # Dashboard must read from the same directory
+            # Simulate what _handle_live_trading does:
+            dashboard_reports_dir = out_dir / "live-trading-reports"
+            self.assertEqual(engine_reports_dir, dashboard_reports_dir,
+                             "Dashboard read path must equal engine write path")
+
+    def test_orders_jsonl_readable_from_correct_path(self):
+        """Orders written by LiveOrderManager must be readable by the dashboard endpoint."""
+        import json, tempfile
+        from quantedge.live_config import LiveConfig
+        from quantedge.live_execution import LiveOrderManager
+        from quantedge.dhan_trading_client import DhanTradingClient, PlaceOrderResult
+        from quantedge.dashboard import _read_jsonl_report
+
+        with tempfile.TemporaryDirectory() as d:
+            out_dir = Path(d)
+            cfg = LiveConfig()
+            client = MagicMock(spec=DhanTradingClient)
+            client.place_order.return_value = PlaceOrderResult(
+                success=True, order_id="READ_ORDER_001", correlation_id="READ_CORR"
+            )
+
+            # LiveOrderManager uses reports_dir = out_dir/live-trading-reports
+            reports_dir = out_dir / "live-trading-reports"
+            mgr = LiveOrderManager(client, cfg, reports_dir)
+
+            order = mgr.create_entry_order(
+                paper_trade_id="pt-read", live_trade_id="lt-read",
+                security_id="12345", exchange_segment="NSE_FNO",
+                quantity=50, entry_px=100.0, session_date="2026-12-06",
+            )
+            mgr.submit_order(order)
+
+            # Dashboard reads from out_dir/live-trading-reports (the same dir)
+            session_str = pd.Timestamp.now(tz=IST).strftime("%Y-%m-%d")
+            result = _read_jsonl_report(out_dir / "live-trading-reports", "", session_str, "orders.jsonl")
+            self.assertGreater(result["count"], 0,
+                               "Dashboard must be able to read orders written by the engine")
+

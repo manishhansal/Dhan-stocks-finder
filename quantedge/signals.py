@@ -245,6 +245,8 @@ def analyze(stock: FnoStock, df: pd.DataFrame, cfg: Config, now: pd.Timestamp) -
     # ENGINE 4: STRUCTURE — opening range + day high/low + prior-day high/low
     # ================================================================
     vw = float(vwap.iloc[-1])
+    if not np.isfinite(vw):   # zero-volume instrument or trading halt today
+        return None           # cannot compute a valid VWAP-relative signal
     vwap_dist = (close - vw) / atr
     vwap_slope = float(vwap.iloc[-1] - vwap.iloc[-4]) / atr if n >= 4 else 0.0
     or_hi = float(t.high.iloc[:cfg.or_bars].max())

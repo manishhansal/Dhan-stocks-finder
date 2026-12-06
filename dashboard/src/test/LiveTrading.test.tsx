@@ -16,9 +16,9 @@
  * L. Performance analytics types
  */
 import React from 'react'
-import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
+import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach } from 'vitest'
 
 // ── Mock useApi hook ──────────────────────────────────────────────────────────
 
@@ -480,7 +480,7 @@ describe('F. Closed Positions Table', () => {
     await user.click(screen.getByText('Closed'))
     expect(screen.getByText('NIFTY')).toBeTruthy()
     // Net P&L of 1410 may be formatted as ₹1.4K or ₹1,410.00 etc.
-    const { container } = render(<LiveTradingPage />)
+    render(<LiveTradingPage />)
     // Check the NIFTY symbol is present (position renders)
     const niftyEls = screen.getAllByText('NIFTY')
     expect(niftyEls.length).toBeGreaterThan(0)

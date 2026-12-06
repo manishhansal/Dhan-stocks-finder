@@ -1,6 +1,5 @@
 import React, { useState } from 'react'
 import { useApi } from '../hooks/useApi'
-import { pnlColor } from '../components/Metric'
 import type { SignalsResponse, LiveSignal } from '../types'
 
 function SignalRow({ s, onClick }: { s: LiveSignal; onClick: () => void }) {

@@ -30,6 +30,7 @@ export type OrderStateValue =
   | 'FAILED' | 'REJECTED' | 'EXPIRED' | 'CANCELLED'
   | 'PENDING' | 'MODIFY_PENDING' | 'CANCEL_PENDING'
   | 'PARTIALLY_FILLED' | 'SUBMISSION_UNKNOWN' | 'RECONCILIATION_REQUIRED'
+  | 'SUBMITTING' | 'PREPARED' | 'VALIDATING' | 'CREATED'
 
 /** Backtest run lifecycle status. */
 export type BacktestRunStatus = 'RUNNING' | 'COMPLETED' | 'FAILED'

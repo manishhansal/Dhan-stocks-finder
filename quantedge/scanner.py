@@ -328,10 +328,9 @@ def summary_line(res: dict) -> str:
     items = [(c, s) for s in ("LONG", "SHORT") for c in res[s]] + list(res.get("INDEX", []))
     for c, side in items:
         tag = "BUY"
-        if True:
-            o = c.option
-            parts.append(f"{tag} {c.symbol} {o['strike']:g}{o['type']} @{o['entry']:.2f} SL {o['stop']:.2f} T1 {o['t1']:.2f}"
-                         if o else f"{side} {c.symbol}")
+        o = c.option
+        parts.append(f"{tag} {c.symbol} {o['strike']:g}{o['type']} @{o['entry']:.2f} SL {o['stop']:.2f} T1 {o['t1']:.2f}"
+                     if o else f"{side} {c.symbol}")
     m = res.get("mood")
     return (f"[{m.label} {m.score:+.0f}] " if m else "") + " | ".join(parts)
 

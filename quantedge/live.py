@@ -1091,6 +1091,7 @@ def run_live(client: DhanClient, universe: list[FnoStock], cfg: Config, out_dir:
     # The LiveTrader starts DISABLED and requires explicit user action via the dashboard.
     # It wires into PaperTrader's callbacks so paper trade events auto-mirror when enabled.
     live_trader = None
+    _live_recon = None          # LiveReconciliation — set when live trader is available
     _live_snapshot_tick = 0   # snapshot every N polls
     try:
         import os as _os
@@ -1147,6 +1148,7 @@ def run_live(client: DhanClient, universe: list[FnoStock], cfg: Config, out_dir:
     # ─────────────────────────────────────────────────────────────────────────────
 
     last_hb = None
+    _live_recon_last_at: "pd.Timestamp | None" = None   # tracks last periodic reconciliation
     # Run until opt_hard_exit (15:15) so paper positions are managed right up to close.
     # No new signals after cfg.last_entry (14:45) — _try_open_positions returns early then.
     end = until or now.normalize() + pd.Timedelta(hours=cfg.opt_hard_exit.hour,
@@ -1270,6 +1272,35 @@ def run_live(client: DhanClient, universe: list[FnoStock], cfg: Config, out_dir:
                         _live_snapshot_tick = 0
                         live_trader.write_account_snapshot(now)
                         live_trader.write_positions_snapshot(now)
+                    # 4. Periodic broker reconciliation (uses reconciliation_interval_s from LiveConfig)
+                    if _live_recon is not None:
+                        _recon_interval = pd.Timedelta(
+                            seconds=live_trader._cfg.reconciliation_interval_s
+                        )
+                        if (_live_recon_last_at is None
+                                or (now - _live_recon_last_at) >= _recon_interval):
+                            _live_recon_last_at = now
+                            try:
+                                _recon_result = _live_recon.reconcile(live_trader, now)
+                                block, reason = _live_recon.should_block_new_entries()
+                                if block != live_trader._reconciliation_blocked:
+                                    live_trader._reconciliation_blocked = block
+                                    live_trader._persist_state()
+                                    if block:
+                                        print(
+                                            f"  ⚠  PERIODIC RECON: blocking entries — {reason}",
+                                            flush=True
+                                        )
+                                    else:
+                                        print(
+                                            "  ✅ PERIODIC RECON: reconciliation clear",
+                                            flush=True
+                                        )
+                            except Exception as _recon_err:
+                                print(
+                                    f"  ! Periodic reconciliation error (non-fatal): {_recon_err}",
+                                    file=sys.stderr, flush=True,
+                                )
                 except Exception as _lt_poll_err:
                     print(f"  ! live trader poll error (non-fatal): {_lt_poll_err}",
                           file=sys.stderr, flush=True)

@@ -205,6 +205,8 @@ class LiveTrader:
 
         # LTP cache: security_id → latest LTP (updated by on_poll)
         self._ltp_cache: dict[str, float] = {}
+        # Timestamps for each received LTP — used to compute quote_age_s for live entries
+        self._ltp_timestamps: dict[str, pd.Timestamp] = {}
 
         # Funds (refreshed periodically)
         self._funds: FundLimits | None = None
@@ -533,12 +535,14 @@ class LiveTrader:
     def on_poll(self, now: pd.Timestamp, ltp_cache: dict[str, float]) -> None:
         """Called on every market data poll cycle.
 
-        1. Update LTP cache (for unrealized P&L)
+        1. Update LTP cache with timestamps (for quote_age_s computation)
         2. Poll active order statuses
         3. Update live P&L totals
         4. Check session cutoff (square-off time)
         """
-        self._ltp_cache.update(ltp_cache)
+        for sid, price in ltp_cache.items():
+            self._ltp_cache[sid] = price
+            self._ltp_timestamps[sid] = now   # record when each quote was received
 
         # Refresh funds periodically (every 60s during market hours)
         if (self._funds_refreshed_at is None
@@ -571,9 +575,17 @@ class LiveTrader:
         if ask_px <= 0:
             ask_px = pos.entry_px  # fallback to paper entry
 
-        # Estimate quote age (conservative: use paper entry px timestamp gap)
-        quote_age_s = 0.0  # will be provided by proper integration
-        spread_pct = 0.0   # from option plan spread_pct field
+        # Compute actual quote age from the LTP timestamp.
+        # _ltp_timestamps records when each price was last received by on_poll.
+        received_at = self._ltp_timestamps.get(pos.security_id)
+        if received_at is not None:
+            quote_age_s = (now - received_at).total_seconds()
+        else:
+            # No timestamp yet — price came from paper fallback; treat as one poll cycle old
+            quote_age_s = 5.0
+
+        # Spread: read from the paper position (set at paper entry time from option plan)
+        spread_pct = float(getattr(pos, "spread_pct", 0.0) or 0.0)
 
         # Refresh funds before risk check
         self._refresh_funds(now)
@@ -908,12 +920,34 @@ class LiveTrader:
         for lt in self._live_trades.values():
             if not lt.is_open:
                 continue
-            # Submit exit if no pending exit order
+            # Check whether an exit order is already in-flight (in-memory)
             has_pending_exit = any(
                 self._order_mgr.get_order(oid) is not None
                 and self._order_mgr.get_order(oid).is_active  # type: ignore
                 for oid in lt.exit_order_record_ids
             )
+            # After restart, _order_mgr._orders is empty even when exit orders were
+            # previously submitted.  If we have recorded exit_order_record_ids but
+            # no matching in-memory records, query the broker directly to avoid
+            # submitting a duplicate exit order.
+            if not has_pending_exit and lt.exit_order_record_ids:
+                try:
+                    broker_orders = self._client.get_order_list()
+                    has_pending_exit = any(
+                        o.security_id == lt.security_id
+                        and o.transaction_type == "SELL"
+                        and o.is_active
+                        for o in broker_orders
+                    )
+                    if has_pending_exit:
+                        self._log(
+                            f"  ⚡ SQUAREOFF SKIP {lt.trading_symbol}: "
+                            f"active SELL order found at broker (post-restart guard)"
+                        )
+                except (DhanAuthError, DhanError):
+                    # Cannot verify — submit new exit (Dhan will reject if no position)
+                    pass
+
             if not has_pending_exit:
                 self._log(
                     f"  ⏰ SESSION SQUAREOFF: submitting exit for {lt.trading_symbol}"
@@ -1040,25 +1074,46 @@ class LiveTrader:
     # ── Persistence ─────────────────────────────────────────────────────────────
 
     def _persist_state(self) -> None:
-        """Atomically write the live trading state to disk."""
+        """Atomically write the live trading state to disk.
+
+        Includes all computed fields read by the dashboard (open_positions_count,
+        closed_positions_count, failed_trades_count, live_capital_deployed_rs,
+        total_open_risk_rs, config) so that the dashboard never reads stale defaults.
+        """
         try:
             path = self._out_dir / "live_trading_state.json"
+            open_trades   = [lt for lt in self._live_trades.values() if lt.is_open]
+            closed_trades = [lt for lt in self._live_trades.values() if lt.is_closed]
+            failed_trades = [lt for lt in self._live_trades.values() if lt.is_failed]
+            live_capital  = sum(
+                lt.entry_avg_fill_price * lt.current_live_qty
+                for lt in open_trades if lt.entry_avg_fill_price > 0
+            )
+            total_risk    = sum(lt.planned_risk_rs for lt in open_trades)
             state = {
-                "status"               : str(self._status),
-                "emergency_stop"       : self._emergency_stop_active,
-                "reconciliation_blocked": self._reconciliation_blocked,
-                "session_date"         : self._session_date,
-                "live_trades"          : {
+                "status"                 : str(self._status),
+                "emergency_stop"         : self._emergency_stop_active,
+                "reconciliation_blocked" : self._reconciliation_blocked,
+                "session_date"           : self._session_date,
+                "live_trades"            : {
                     k: v.to_dict() for k, v in self._live_trades.items()
                 },
-                "funds"                : {
-                    "available_balance": self._funds.available_balance if self._funds else None,
-                    "utilized"         : self._funds.utilized if self._funds else None,
-                    "refreshed_at"     : self._funds_refreshed_at.isoformat()
-                                         if self._funds_refreshed_at else None,
+                "funds"                  : {
+                    "available_balance"  : self._funds.available_balance if self._funds else None,
+                    "utilized"           : self._funds.utilized if self._funds else None,
+                    "refreshed_at"       : self._funds_refreshed_at.isoformat()
+                                           if self._funds_refreshed_at else None,
                 },
-                "risk_summary"         : self._risk.daily_summary(),
-                "config_version"       : self._cfg.config_version,
+                "risk_summary"           : self._risk.daily_summary(),
+                "config_version"         : self._cfg.config_version,
+                # ── Computed counters read by the dashboard ──────────────────
+                "open_positions_count"   : len(open_trades),
+                "closed_positions_count" : len(closed_trades),
+                "failed_trades_count"    : len(failed_trades),
+                "live_capital_deployed_rs": round(live_capital, 2),
+                "total_open_risk_rs"     : round(total_risk, 2),
+                # ── Full config (dashboard reads state.get("config")) ────────
+                "config"                 : self._cfg.to_dict(),
             }
             tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps(state, indent=2, default=str))

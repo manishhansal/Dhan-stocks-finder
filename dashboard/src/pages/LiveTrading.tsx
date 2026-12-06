@@ -104,7 +104,6 @@ const fmtRs = (n: number | null | undefined): string => {
 }
 const fmtQty   = (n: number | null | undefined) => n == null ? '—' : n.toFixed(0)
 const fmtTime  = (s: string | undefined) => s ? s.slice(11, 19) : '—'
-const fmtDate  = (s: string | undefined) => s ? s.slice(0, 10) : '—'
 
 const statusColor = (s: LiveTradingStatus | string): string => {
   switch (s as LiveTradingStatus) {
@@ -154,6 +153,10 @@ function StatusPill({ status }: { status: string }) {
     case 'SUBMISSION_UNKNOWN':
     case 'CANCELLED':
     case 'RECONCILIATION_REQUIRED':
+    case 'SUBMITTING':
+    case 'PREPARED':
+    case 'VALIDATING':
+    case 'CREATED':
       v = 'warn'; break
   }
   return <Pill label={status.replace(/_/g, ' ')} variant={v} />
@@ -364,7 +367,6 @@ function AccountSummaryCards({ summary }: { summary: LiveSummary | null }) {
   const maxCap     = risk?.max_live_capital_rs ?? cfg?.max_live_capital_rs ?? 0
   const remaining  = maxCap - deployed
   const dailyPnl   = risk?.daily_total_pnl_rs ?? 0
-  const dailyLimit = risk?.daily_loss_limit_rs ?? 0
 
   const Card = ({ label, value, sub, color }: { label: string; value: React.ReactNode; sub?: string; color?: string }) => (
     <div className="card">

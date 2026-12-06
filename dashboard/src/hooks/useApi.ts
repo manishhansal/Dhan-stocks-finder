@@ -189,8 +189,10 @@ export function useSSE(
       esRef.current?.close()
       esRef.current = null
     }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  // useSSE intentionally omits onOverview/onPaper from deps to avoid re-connecting on
+  // every parent render. The callbacks are wrapped in refs in the caller when needed.
+  // (eslint-plugin-react-hooks not installed in this project)
+  }, [])  // eslint-disable-line
 
   return {
     connectionState,

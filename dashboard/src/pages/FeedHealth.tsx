@@ -66,9 +66,10 @@ export function FeedHealthPage() {
             sub={data?.universe_size == null ? 'Engine not running' : undefined} />
         </div>
         <div className="card">
+          {/* Guard against universe_size=0 to prevent Infinity% display */}
           <Metric label="Usable Instruments" value={data?.usable ?? '—'}
-            color={data?.usable != null && data?.universe_size != null && ((data.usable / data.universe_size) > 0.9) ? 'green' : 'yellow'}
-            sub={data?.usable != null && data?.universe_size != null
+            color={data?.usable != null && data?.universe_size != null && data.universe_size > 0 && ((data.usable / data.universe_size) > 0.9) ? 'green' : 'yellow'}
+            sub={data?.usable != null && data?.universe_size != null && data.universe_size > 0
               ? `${((data.usable / data.universe_size) * 100).toFixed(0)}% coverage`
               : undefined} />
         </div>

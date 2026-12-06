@@ -1,7 +1,7 @@
 import React, { useState, useCallback } from 'react'
 import { useApi, useSSE } from '../hooks/useApi'
 import { Metric, fmt, fmtPct, pnlColor } from '../components/Metric'
-import type { Overview as OverviewData, OpenPosition, TradePhase } from '../types'
+import type { Overview as OverviewData, OpenPosition } from '../types'
 import { deriveTradingHaltState } from '../types'
 
 function MoodBadge({ mood }: { mood?: { score: number; label: string } }) {

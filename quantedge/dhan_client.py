@@ -84,7 +84,10 @@ class DhanClient:
                 time.sleep(1.5 * (attempt + 1))
                 continue
             if r.status_code == 200:
-                return r.json()
+                try:
+                    return r.json()
+                except ValueError as _e:
+                    raise DhanError(f"{path}: non-JSON body in 200 response: {_e}") from _e
             if r.status_code in (401, 403):
                 raise DhanAuthError(f"auth failed ({r.status_code}): {r.text[:200]}")
             if self._should_retry(r.status_code):
