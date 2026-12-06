@@ -1563,7 +1563,10 @@ class PaperTrader:
         # This handles the case where opt["entry"] was set at attach_options() time
         # and many minutes have passed. The entry fill = opt["entry"] may be stale
         # even when the LTP timestamp is fresh (they are from different sources).
-        # TODO Phase 2: refresh opt["entry"] from live option_ltp before entry.
+        # NOTE: The opt["entry"] refresh from live option_ltp IS implemented above
+        # (Phase 2 fix — lines ~1505–1520): when live_ltp > opt["entry"] × 1.02, the
+        # entry fill uses a current price estimate. This warning covers the complementary
+        # case: when the plan_time-based ask is stale but live_ltp has NOT moved above it.
         if opt_ask_age_s < float("inf") and opt_ask_age_s > self.cfg.paper_max_quote_age_s:
             self.log(
                 f"  PAPER WARN [STALE_OPT_PLAN_ASK: {opt_ask_age_s:.0f}s]"
