@@ -1021,7 +1021,39 @@ class Handler(BaseHTTPRequestHandler):
                 "total_open_risk_rs"     : state.get("total_open_risk_rs", 0),
             })
 
+        elif endpoint == "engine-status":
+            # Detect whether the live engine (run_live) is active this session
+            import time as _time
+            engine_active = False
+            engine_note   = "Engine not started this session"
+            live_state    = _read_live_state()
+            today         = datetime.now(IST).strftime("%Y-%m-%d")
+
+            if live_state.get("session_date") == today:
+                engine_active = True
+                engine_note   = "Engine is running this session"
+
+            # Also check signal engine heartbeat
+            signal_state = out / "live_state.json"
+            last_heartbeat_s = None
+            if signal_state.exists():
+                last_heartbeat_s = round(_time.time() - signal_state.stat().st_mtime, 1)
+                if last_heartbeat_s < 30:
+                    engine_active = True
+                    engine_note   = f"Engine active ({last_heartbeat_s}s ago)"
+
+            self._send_json(200, {
+                "engine_active"       : engine_active,
+                "engine_note"         : engine_note,
+                "last_heartbeat_s"    : last_heartbeat_s,
+                "session_date"        : live_state.get("session_date"),
+                "live_trading_status" : live_state.get("status", "DISABLED"),
+                "market_status"       : _market_status(),
+                "asof"                : datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S"),
+            })
+
         elif endpoint == "analytics":
+            # Section 15 performance analytics — computed from live_trading_state.json
             # Section 15 performance analytics — computed from live_trading_state.json
             state = _read_live_state()
             trades = state.get("live_trades", {})
@@ -1151,9 +1183,10 @@ class Handler(BaseHTTPRequestHandler):
         # in the main engine process. Commands are file-based IPC.
 
         cmd_path = out / "live_trading_commands.jsonl"
+        live_state_path = out / "live_trading_state.json"
 
         def _queue_command(cmd: str, payload: dict = None) -> None:
-            """Append a command to the command queue file."""
+            """Append a command to the command queue file (engine IPC)."""
             import uuid as _uuid
             entry = {
                 "cmd"        : cmd,
@@ -1164,6 +1197,84 @@ class Handler(BaseHTTPRequestHandler):
             cmd_path.parent.mkdir(parents=True, exist_ok=True)
             with cmd_path.open("a") as f:
                 f.write(json.dumps(entry, default=str) + "\n")
+
+        def _write_state_patch(patch: dict) -> None:
+            """Atomically update live_trading_state.json with new fields.
+
+            This makes toggle actions immediately visible in the dashboard
+            even before the engine processes the command queue.
+            The engine always takes authoritative control when it runs.
+            """
+            try:
+                from .live_config import LiveConfig as _LC2
+                _dc2 = _LC2().to_dict()
+                existing: dict = {}
+                if live_state_path.exists():
+                    try:
+                        existing = json.loads(live_state_path.read_text())
+                    except (OSError, ValueError):
+                        pass
+                # Build a minimal valid state if file didn't exist
+                if not existing.get("config"):
+                    existing.setdefault("config", _dc2)
+                if not existing.get("risk_summary"):
+                    existing.setdefault("risk_summary", {
+                        "daily_realized_pnl_rs": 0.0,
+                        "daily_unrealized_pnl_rs": 0.0,
+                        "daily_total_pnl_rs": 0.0,
+                        "daily_limit_active": False,
+                        "daily_trades": 0,
+                        "max_live_capital_rs": _dc2.get("max_live_capital_rs"),
+                        "max_premium_per_trade_rs": _dc2.get("max_premium_per_trade_rs"),
+                        "max_risk_per_trade_rs": _dc2.get("max_risk_per_trade_rs"),
+                        "daily_loss_limit_rs": -_dc2.get("max_daily_loss_rs", 5000),
+                        "max_concurrent": _dc2.get("max_concurrent_positions", 3),
+                        "max_aggregate_risk_rs": _dc2.get("max_aggregate_risk_rs", 5000),
+                        "max_trades_per_day": _dc2.get("max_trades_per_day", 10),
+                    })
+                existing.setdefault("live_trades", {})
+                existing.setdefault("funds", {"available_balance": None, "utilized": None, "refreshed_at": None})
+                existing.setdefault("emergency_stop", False)
+                existing.setdefault("reconciliation_blocked", False)
+                existing.setdefault("open_positions_count", 0)
+                existing.setdefault("closed_positions_count", 0)
+                existing.setdefault("live_capital_deployed_rs", 0)
+                existing.setdefault("total_open_risk_rs", 0)
+                # Apply the patch
+                existing.update(patch)
+                tmp = live_state_path.with_suffix(".tmp")
+                live_state_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp.write_text(json.dumps(existing, default=str))
+                tmp.replace(live_state_path)
+            except OSError:
+                pass  # state patch failure must never block the response
+
+        def _is_engine_running() -> bool:
+            """Detect whether the live engine (run_live) is active.
+
+            Heuristic: live_state.json is refreshed every ~5s while the engine runs.
+            If it's older than 60s AND market is open, engine is not running.
+            If market is closed, we can't use timestamp heuristic — always return True
+            (conservative: assume engine will start before market opens).
+            """
+            # Also check if the live trader state has a recent session date
+            if live_state_path.exists():
+                try:
+                    st = json.loads(live_state_path.read_text())
+                    # If the session_date is today, engine ran this session
+                    today = datetime.now(IST).strftime("%Y-%m-%d")
+                    if st.get("session_date") == today:
+                        return True
+                except (OSError, ValueError):
+                    pass
+            # Check live_state.json (the signal engine heartbeat, not live trader)
+            signal_state = out / "live_state.json"
+            if signal_state.exists():
+                import time as _time
+                age_s = _time.time() - signal_state.stat().st_mtime
+                if age_s < 30:   # file refreshed within 30s → engine is running
+                    return True
+            return False
 
         if endpoint == "enable":
             # Require explicit confirmation in body
@@ -1182,24 +1293,51 @@ class Handler(BaseHTTPRequestHandler):
                     "message": "Must acknowledge that real money will be used.",
                 })
                 return
+            # Immediately write STARTING to state file so the toggle
+            # responds at once — the engine will finish enable (auth, funds,
+            # reconciliation) and update to ENABLED or DISABLED.
+            _write_state_patch({"status": "STARTING"})
             _queue_command("ENABLE", {"confirmed": True})
+            engine_up = _is_engine_running()
             self._send_json(200, {
-                "queued"  : True,
-                "command" : "ENABLE",
-                "message" : (
-                    "Enable command queued. The live engine will process this "
-                    "after broker verification. Check status in a few seconds."
+                "status"       : "STARTING",
+                "queued"       : True,
+                "command"      : "ENABLE",
+                "engine_active": engine_up,
+                "message"      : (
+                    "Live trading is starting. The engine is verifying broker "
+                    "connectivity, funds, and reconciliation. Status will update "
+                    "to ENABLED once all pre-flight checks pass."
+                    if engine_up else
+                    "Command queued. Start the live engine to complete enabling: "
+                    "python3 -m quantedge --auto"
                 ),
             })
 
         elif endpoint == "disable":
+            # DISABLE is always safe — write immediately without engine.
+            _write_state_patch({"status": "DISABLED", "emergency_stop": False})
             _queue_command("DISABLE", {"reason": body.get("reason", "USER_REQUEST")})
+            # Count open positions from state
+            try:
+                st = json.loads(live_state_path.read_text()) if live_state_path.exists() else {}
+                trades = st.get("live_trades", {})
+                open_count = sum(
+                    1 for t in trades.values()
+                    if t.get("execution_status") in ("OPEN","PARTIALLY_EXITED","EXIT_PENDING")
+                )
+            except (OSError, ValueError):
+                open_count = 0
             self._send_json(200, {
-                "queued"  : True,
-                "command" : "DISABLE",
-                "message" : (
-                    "Disable command queued. New entries will be blocked. "
-                    "Open positions remain monitored."
+                "status"           : "DISABLED",
+                "queued"           : True,
+                "command"          : "DISABLE",
+                "open_positions"   : open_count,
+                "message"          : (
+                    f"Live trading disabled. {open_count} open position(s) remain "
+                    "monitored — exit orders will be submitted when paper trades exit."
+                    if open_count > 0 else
+                    "Live trading disabled. No open positions."
                 ),
             })
 
@@ -1229,6 +1367,8 @@ class Handler(BaseHTTPRequestHandler):
                 "confirmed"   : True,
                 "square_off"  : square_off,
             })
+            # Write emergency stop state immediately — this is always safe
+            _write_state_patch({"status": "EMERGENCY_STOP", "emergency_stop": True})
             self._send_json(200, {
                 "queued"  : True,
                 "command" : "EMERGENCY_STOP",

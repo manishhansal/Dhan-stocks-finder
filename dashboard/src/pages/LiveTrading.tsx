@@ -979,24 +979,50 @@ export function LiveTradingPage() {
   const [showEmergency, setShowEmergency] = useState(false)
   const [actionLoading, setActionLoading] = useState(false)
   const [actionError, setActionError]     = useState<string | null>(null)
+  const [actionMessage, setActionMessage] = useState<string | null>(null)
 
   const { data: status, refetch: refreshStatus } = useApi<LiveStatus>('live-trading/status', 5000)
   const { data: summary, refetch: refreshSummary } = useApi<LiveSummary>('live-trading/summary', 8000)
+  const { data: engineData } = useApi<{
+    engine_active: boolean; engine_note: string; last_heartbeat_s: number | null
+  }>('live-trading/engine-status', 10000)
 
-  const liveStatus = status?.status ?? 'DISABLED'
-  const isEnabled  = liveStatus === 'ENABLED'
+  const liveStatus   = status?.status ?? 'DISABLED'
+  const isEnabled    = liveStatus === 'ENABLED'
+  const isStarting   = liveStatus === 'STARTING'
+  const engineActive = engineData?.engine_active ?? false
 
   const refreshAll = useCallback(() => { refreshStatus(); refreshSummary() }, [refreshStatus, refreshSummary])
 
+  // After STARTING, poll quickly (every 3s) until ENABLED or DISABLED
+  React.useEffect(() => {
+    if (!isStarting) return
+    const id = setInterval(() => { refreshStatus() }, 3000)
+    // Stop aggressive polling after 30s
+    const stop = setTimeout(() => clearInterval(id), 30000)
+    return () => { clearInterval(id); clearTimeout(stop) }
+  }, [isStarting, refreshStatus])
+
   const post = async (endpoint: string, body: Record<string, unknown>) => {
-    setActionLoading(true); setActionError(null)
+    setActionLoading(true); setActionError(null); setActionMessage(null)
     try {
       const r = await fetch(`/api/v1/live-trading/${endpoint}`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
       })
       const d = await r.json()
-      if (!r.ok) setActionError(d.message || d.error || `${endpoint} failed`)
-      else setTimeout(refreshAll, 800)
+      if (!r.ok) {
+        setActionError(d.message || d.error || `${endpoint} failed`)
+      } else {
+        // Show informational message from server (e.g., engine not running)
+        if (d.message && d.status !== 'DISABLED') {
+          setActionMessage(d.message)
+        }
+        // If server wrote the new status, refresh immediately
+        setTimeout(refreshAll, 300)
+        // Keep refreshing for a bit in case engine is processing
+        setTimeout(refreshAll, 3000)
+        setTimeout(refreshAll, 8000)
+      }
     } catch { setActionError('Network error') }
     finally { setActionLoading(false) }
   }
@@ -1032,11 +1058,15 @@ export function LiveTradingPage() {
             {status?.broker_connection
               ? <span style={{ color: '#2ea043' }}>● Dhan Connected</span>
               : <span style={{ color: 'var(--mut)' }}>○ Dhan Disconnected</span>}
+            {/* Engine status indicator */}
+            {engineActive
+              ? <span style={{ color: '#2ea043' }}>⚙ Engine Running</span>
+              : <span style={{ color: '#d29922' }} title="Start with: python3 -m quantedge --auto">⚙ Engine Offline</span>}
           </div>
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
-          {isEnabled && (
+          {(isEnabled || isStarting) && (
             <button onClick={() => setShowEmergency(true)}
               style={{ background: 'rgba(248,81,73,0.1)', border: '1px solid #f85149',
                        borderRadius: 6, padding: '7px 14px', color: '#f85149', fontSize: 13, fontWeight: 600 }}>
@@ -1061,6 +1091,29 @@ export function LiveTradingPage() {
           <span>⚠ {actionError}</span>
           <button onClick={() => setActionError(null)}
             style={{ background: 'none', border: 'none', color: '#f85149', cursor: 'pointer' }}>×</button>
+        </div>
+      )}
+
+      {/* ── Engine offline warning (shown when user tries to enable but engine not running) ── */}
+      {!engineActive && (liveStatus === 'STARTING' || liveStatus === 'ENABLED') && (
+        <div style={{ background: 'rgba(210,153,34,0.08)', border: '1px solid rgba(210,153,34,0.3)',
+                      borderRadius: 8, padding: '10px 14px', marginBottom: 14, fontSize: 13, color: '#d29922' }}>
+          ⚠ Live engine is not running. Live orders cannot be placed until the engine is started.
+          <span style={{ display: 'block', marginTop: 4, fontSize: 12, fontFamily: 'var(--font-mono)',
+                         color: 'var(--mut)' }}>
+            Start with: python3 -m quantedge --auto
+          </span>
+        </div>
+      )}
+
+      {/* ── Informational message (e.g. "queued, engine not running") ── */}
+      {actionMessage && !actionError && (
+        <div style={{ background: 'rgba(88,166,255,0.08)', border: '1px solid rgba(88,166,255,0.3)',
+                      borderRadius: 8, padding: '10px 14px', marginBottom: 14, fontSize: 13,
+                      color: 'var(--b)', display: 'flex', justifyContent: 'space-between' }}>
+          <span>ℹ {actionMessage}</span>
+          <button onClick={() => setActionMessage(null)}
+            style={{ background: 'none', border: 'none', color: 'var(--b)', cursor: 'pointer' }}>×</button>
         </div>
       )}
 
