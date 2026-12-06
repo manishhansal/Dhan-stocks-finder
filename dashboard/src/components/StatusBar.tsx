@@ -80,10 +80,16 @@ export function StatusBar() {
       {/* Feed health + SSE mode */}
       <FeedPill feed={feed} sseMode={sseMode} />
 
-      {/* Universe coverage */}
-      {feed?.usable != null && (
+      {/* Universe coverage — only show when engine is running and data is from today */}
+      {feed?.usable != null ? (
         <span className="pill">
-          {feed.usable}/{feed.universe_size ?? '?'} instruments
+          {feed.usable}
+          {feed.universe_size != null ? `/${feed.universe_size}` : ''}
+          {' '}instruments
+        </span>
+      ) : (
+        <span className="pill" style={{ color: 'var(--mut)' }}>
+          ⚙ Engine offline
         </span>
       )}
 

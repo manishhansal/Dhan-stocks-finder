@@ -563,10 +563,10 @@ class Handler(BaseHTTPRequestHandler):
                 )},
                 "open_positions" : paper.get("open_positions", []),
                 "signal_dedup"   : paper.get("signal_dedup"),
-                "universe_size"  : state.get("universe_size"),
-                "ctx_loaded"     : state.get("ctx_loaded"),
-                "usable"         : state.get("usable"),
-                "scanned"        : state.get("scanned"),
+                "universe_size"  : state.get("universe_size") if _is_today(state.get("asof")) else None,
+                "ctx_loaded"     : state.get("ctx_loaded") if _is_today(state.get("asof")) else None,
+                "usable"         : state.get("usable") if _is_today(state.get("asof")) else None,
+                "scanned"        : state.get("scanned") if _is_today(state.get("asof")) else None,
             })
 
         # ── Market status ─────────────────────────────────────────────────────
@@ -586,12 +586,15 @@ class Handler(BaseHTTPRequestHandler):
                 "feed_mode"       : state.get("feed_mode", "unknown"),
                 "feed_age_s"      : state.get("feed_age_s"),
                 "feed_health"     : state.get("feed_health"),
-                "universe_size"   : state.get("universe_size"),
-                "last_poll_received": state.get("last_poll_received"),
-                "last_poll_usable": state.get("last_poll_usable"),
-                "ctx_loaded"      : state.get("ctx_loaded"),
-                "usable"          : state.get("usable"),
-                "scanned"         : state.get("scanned"),
+                # Only expose coverage counters when data is from today's session.
+                # Stale data from previous sessions shows misleadingly small numbers
+                # (e.g., 3/? when a test ran with --symbols on a prior day).
+                "universe_size"   : state.get("universe_size") if _is_today(state.get("asof")) else None,
+                "last_poll_received": state.get("last_poll_received") if _is_today(state.get("asof")) else None,
+                "last_poll_usable": state.get("last_poll_usable") if _is_today(state.get("asof")) else None,
+                "ctx_loaded"      : state.get("ctx_loaded") if _is_today(state.get("asof")) else None,
+                "usable"          : state.get("usable") if _is_today(state.get("asof")) else None,
+                "scanned"         : state.get("scanned") if _is_today(state.get("asof")) else None,
                 "stats"           : state.get("stats"),
                 "candle_queue"    : state.get("candle_queue"),
                 "dropped"         : state.get("dropped", {}),
@@ -1519,6 +1522,18 @@ class Handler(BaseHTTPRequestHandler):
 
 def make_server(host: str = "127.0.0.1", port: int = 8080) -> ThreadingHTTPServer:
     return ThreadingHTTPServer((host, port), Handler)
+
+
+def _is_today(asof: str | None) -> bool:
+    """Return True when the asof timestamp is from today (IST).
+
+    Used to suppress stale coverage counters (usable, universe_size, etc.)
+    that persist in the state file from previous sessions.
+    """
+    if not asof:
+        return False
+    today = datetime.now(IST).strftime("%Y-%m-%d")
+    return str(asof)[:10] == today
 
 
 def _load_dotenv() -> None:

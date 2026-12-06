@@ -36,11 +36,15 @@ export function FeedHealthPage() {
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
                     gap: 12, marginBottom: 16 }}>
         <div className="card">
-          <Metric label="Universe Size" value={data?.universe_size ?? '—'} />
+          <Metric label="Universe Size" value={data?.universe_size ?? '—'}
+            sub={data?.universe_size == null ? 'Engine not running' : undefined} />
         </div>
         <div className="card">
           <Metric label="Usable Instruments" value={data?.usable ?? '—'}
-            color={((data?.usable ?? 0) / (data?.universe_size ?? 1)) > 0.9 ? 'green' : 'yellow'} />
+            color={data?.usable != null && data?.universe_size != null && ((data.usable / data.universe_size) > 0.9) ? 'green' : 'yellow'}
+            sub={data?.usable != null && data?.universe_size != null
+              ? `${((data.usable / data.universe_size) * 100).toFixed(0)}% coverage`
+              : undefined} />
         </div>
         <div className="card">
           <Metric label="Scanned" value={data?.scanned ?? '—'} />

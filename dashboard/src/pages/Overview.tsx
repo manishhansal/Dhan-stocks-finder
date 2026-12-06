@@ -184,7 +184,9 @@ export function OverviewPage() {
             )}
             <div style={{ fontSize: 12 }}>
               <span className="mut">Universe: </span>
-              {data?.usable ?? '—'} / {data?.universe_size ?? '—'} instruments
+              {data?.usable != null
+                ? `${data.usable}${data?.universe_size != null ? `/${data.universe_size}` : ''} instruments`
+                : '—'}
             </div>
             <div style={{ fontSize: 12 }}>
               <span className="mut">Session: </span>
