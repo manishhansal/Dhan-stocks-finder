@@ -495,6 +495,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--paper-report", nargs="?", const="today", metavar="YYYY-MM-DD",
                     help="rigorous paper trading simulation: quality-filtered top picks, "
                          "Rs 2k target / Rs 500 stop, actual option candles bar-by-bar")
+    ap.add_argument("--backtest-today", action="store_true",
+                    help="full end-of-day pipeline: download today's candles fresh from Dhan, "
+                         "re-generate all signals via the backtester, run paper simulation against "
+                         "live option candles, and print the full session report. "
+                         "Equivalent to: quantedge.backtest --refresh --days 10 "
+                         "then --paper-report today.")
     ap.add_argument("--notify", action="store_true", help="macOS notification when the picks change")
     ap.add_argument("--live", action="store_true",
                     help="run the live engine now: highly active signals from quotes every few seconds")
@@ -525,6 +531,91 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         except DhanError as e:
             print(f"Report failed (network/API error): {e}", file=sys.stderr)
+            return 1
+        return 0
+
+    if a.backtest_today:
+        """End-of-day fresh backtest + paper report:
+
+        1. Clear all cached pkl files so nothing stale is used
+        2. Download the last N days of 5m futures+index candles from Dhan
+        3. Extract features (re-computed from scratch, not from cache)
+        4. Run the production variant against today's session only
+        5. Run the full paper-trading simulation against live option candles from Dhan
+        """
+        from .backtest import _clear_cache, download as bt_download, extract, latest_data
+        from .backtest import run_variant, production_variant, _mood_series, report, summarize
+        from datetime import date as _date
+
+        today = pd.Timestamp.now(tz=IST).date()
+        print("=" * 70, flush=True)
+        print(f"  BACKTEST-TODAY  {today}  (fresh data from Dhan, no cache)", flush=True)
+        print("=" * 70, flush=True)
+
+        # Step 1: clear all stale pkl files
+        print("\n[1/4] Clearing cache…", flush=True)
+        _clear_cache(keep_data_days=0)
+
+        # Step 2: download today + enough prior sessions for warm-up context
+        # 10 days covers ~7 trading sessions (enough for ATR, RVOL, OI history)
+        _bt_days = 10
+        print(f"\n[2/4] Downloading last {_bt_days} calendar days of 5m candles from Dhan…", flush=True)
+        try:
+            bt_download(_bt_days)
+        except DhanAuthError as e:
+            print(f"  Authentication failed: {e}", file=sys.stderr)
+            return 1
+        except (DhanError, Exception) as e:
+            print(f"  Download error: {e}", file=sys.stderr)
+            return 1
+
+        # Step 3: extract features fresh (no_cache=True skips any residual pkl)
+        print("\n[3/4] Extracting signal features (bypassing cache)…", flush=True)
+        from .config import Config as _Cfg
+        _cfg = _Cfg()
+        _data = latest_data()
+        _feat = extract(_data, _cfg, no_cache=True)
+
+        # Step 4: run production variant for today only
+        print(f"\n[4/4] Running production variant for {today}…", flush=True)
+        from dataclasses import replace as _replace
+        _today_feat = _feat[_feat["day"] == today]
+        if _today_feat.empty:
+            print(f"  No signal data extracted for {today}. "
+                  "Market may have been closed or data not yet available.", flush=True)
+        else:
+            _moods = _mood_series(_feat, _data["idx"], _cfg)
+            _v = production_variant(_cfg)
+            # Run on the full feature set so the variant has proper warm-up context,
+            # then filter the trade results down to today.
+            _all_trades = run_variant(_feat, _data, _moods, _cfg, _v)
+            _today_trades = _all_trades[_all_trades["day"] == today]
+            n_today = len(_today_trades)
+            if n_today:
+                wins  = (_today_trades["net"] > 0).sum()
+                net_r = _today_trades["net"].sum()
+                print(f"\n  Backtest signals for {today}:")
+                print(f"    {n_today} trades · {wins}W/{n_today-wins}L "
+                      f"· net {net_r:+.3f}R · win rate {wins/n_today:.0%}", flush=True)
+                # Print individual trades
+                for _, row in _today_trades.iterrows():
+                    print(f"    {row.t.strftime('%H:%M')}  {row.side:<5} {row.sym:<14} "
+                          f"{row.outcome:<12}  {row.r:+.3f}R  net {row.net:+.3f}R", flush=True)
+            else:
+                print(f"  Production variant generated 0 trades for {today} "
+                      "(all signals gated out by current production rules).", flush=True)
+
+        # Step 5: paper trading simulation against live Dhan option candles
+        print(f"\n{'=' * 70}", flush=True)
+        print(f"  PAPER TRADING SIMULATION  {today}  (option candles live from Dhan)", flush=True)
+        print(f"{'=' * 70}", flush=True)
+        try:
+            print(tracker.paper_report(client, cfg, OUT_DIR, today))
+        except DhanAuthError as e:
+            print(f"  Authentication failed: {e}", file=sys.stderr)
+            return 1
+        except DhanError as e:
+            print(f"  Paper report failed (network/API error): {e}", file=sys.stderr)
             return 1
         return 0
 

@@ -216,7 +216,40 @@ def _config_fingerprint(cfg: Config) -> str:
     return hashlib.md5(raw.encode()).hexdigest()[:8]
 
 
-def extract(data: dict, cfg: Config, workers: int | None = None) -> pd.DataFrame:
+def _clear_cache(keep_data_days: int = 0) -> None:
+    """Remove cached data and feature pkl files from CACHE.
+
+    keep_data_days=0  → delete ALL data_*.pkl files (full refresh)
+    keep_data_days=N  → keep the N most-recent data_*.pkl files
+    Feature caches (feat_*.pkl) are always deleted — they will be rebuilt
+    from the freshly-downloaded data files.
+    """
+    CACHE.mkdir(parents=True, exist_ok=True)
+    removed = 0
+    # Remove all feature cache files (always stale once data changes)
+    for f in sorted(CACHE.glob("feat_*.pkl")):
+        f.unlink()
+        removed += 1
+        print(f"  removed feature cache: {f.name}", file=sys.stderr)
+    # Remove data files
+    data_files = sorted(CACHE.glob("data_*.pkl"))
+    if keep_data_days > 0:
+        data_files = data_files[:-keep_data_days] if len(data_files) > keep_data_days else []
+    for f in data_files:
+        f.unlink()
+        removed += 1
+        print(f"  removed data cache:    {f.name}", file=sys.stderr)
+    print(f"  cache cleared: {removed} file(s) removed", file=sys.stderr)
+
+
+def extract(data: dict, cfg: Config, workers: int | None = None,
+            no_cache: bool = False) -> pd.DataFrame:
+    """Extract per-bar signal features for all instruments and sessions.
+
+    Args:
+        no_cache: when True, skip reading the feature cache and rebuild from scratch.
+                  The rebuilt result is still written to cache for subsequent runs.
+    """
     frames, uni = data["frames"], data["universe"]
     sess = sessions(frames)
     days = sess[3:]                                          # need previous sessions for RVOL / OI baselines
@@ -226,7 +259,7 @@ def extract(data: dict, cfg: Config, workers: int | None = None) -> pd.DataFrame
     cfg_fp = _config_fingerprint(cfg)
     key = f"feat_{sess[0]:%Y%m%d}_{sess[-1]:%Y%m%d}_{len(uni)}_{cfg_fp}.pkl"
     path = CACHE / key
-    if path.exists():
+    if path.exists() and not no_cache:
         return pd.read_pickle(path)
     jobs = [(st, frames.get(st.symbol), days, cfg) for st in uni]
     rows: list[dict] = []
@@ -1100,6 +1133,10 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="quantedge.backtest")
     ap.add_argument("--download", action="store_true", help="fetch history from Dhan first")
     ap.add_argument("--days", type=int, default=60)
+    ap.add_argument("--refresh", action="store_true",
+                    help="clear ALL cached pkl files then re-download from Dhan (implies --download)")
+    ap.add_argument("--no-cache", action="store_true",
+                    help="skip the feature cache read (rebuild features from already-downloaded data)")
     ap.add_argument("--cost", type=float, default=1.0,
                     help="multiplier on the option cost model (1.0 = estimate; 1.5 = pessimistic)")
     ap.add_argument("--split", type=float, default=0.6, help="fraction of sessions used as in-sample")
@@ -1110,6 +1147,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--quality-check", action="store_true",
                     help="report instruments with sparse or missing candle data")
     a = ap.parse_args(argv)
+    if a.refresh:
+        print("clearing cache (--refresh)…", file=sys.stderr, flush=True)
+        _clear_cache(keep_data_days=0)
+        a.download = True            # always re-download when refreshing
     if a.download:
         download(a.days)
     data = latest_data()
@@ -1125,8 +1166,10 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print("\nData quality: all instruments have adequate candle coverage.")
 
-    print("extracting features (cached after the first run)...", file=sys.stderr, flush=True)
-    feat = extract(data, cfg)
+    no_cache = a.no_cache or a.refresh
+    print(f"extracting features {'(bypassing cache)' if no_cache else '(cached after the first run)'}…",
+          file=sys.stderr, flush=True)
+    feat = extract(data, cfg, no_cache=no_cache)
     moods = _mood_series(feat, data["idx"], cfg)
     days = sorted(feat.day.unique())
     split_day = days[int(len(days) * a.split)]
