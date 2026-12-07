@@ -333,6 +333,7 @@ class LiveTrader:
             f"  LiveTrader session started {self._session_date} "
             f"| status={self._status}"
         )
+        self._persist_state()   # write session_date to disk immediately
 
     def close_session(self, now: pd.Timestamp) -> None:
         """Call at session end. Writes summary and disables new entries."""
