@@ -589,7 +589,9 @@ def main(argv: list[str] | None = None) -> int:
             # Run on the full feature set so the variant has proper warm-up context,
             # then filter the trade results down to today.
             _all_trades = run_variant(_feat, _data, _moods, _cfg, _v)
-            _today_trades = _all_trades[_all_trades["day"] == today]
+            _today_trades = _all_trades[_all_trades["day"] == today].copy()
+            # compute net R (gross − cost) with default cost multiplier 1.0
+            _today_trades["net"] = _today_trades["r"] - _today_trades["cost_r"]
             n_today = len(_today_trades)
             if n_today:
                 wins  = (_today_trades["net"] > 0).sum()
