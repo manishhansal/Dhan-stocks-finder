@@ -147,7 +147,30 @@ class Config:
     paper_max_quote_age_s: float    = 30.0  # reject entries when option quote is older than this (seconds)
     # aggregate risk management: sum of all open trades' max_risk_rs ≤ this limit
     # 0 = disabled (no aggregate cap beyond max_positions × loss_limit_rs)
-    paper_max_aggregate_risk_rs: float = 0.0
+    # With paper_max_positions=3 and paper_max_loss_per_trade_rs=1000, total open risk
+    # can reach Rs 3,000 without an aggregate cap. Set to 3*loss_limit to enforce parity
+    # with the live-trading LiveConfig.max_aggregate_risk_rs default (Rs 5,000).
+    paper_max_aggregate_risk_rs: float = 3_000.0  # M-6: enabled; was 0.0 (disabled)
+
+    # L-4: paper-trading entry gate thresholds — previously hardcoded in papertrader.py
+    # surfaced here so they can be tuned via Config without source edits.
+    paper_min_rank: float      = 55.0   # minimum signal rank score to enter
+    paper_min_rvol: float      = 1.2    # minimum relative volume at entry
+    paper_min_entry_px: float  = 3.0    # skip options trading below this Rs/unit (penny options)
+    paper_min_stop_pct: float  = 5.0    # stop distance must be >= this % of option entry price
+
+    # ── Order Flow gate ──────────────────────────────────────────────────────
+    # Pre-entry confirmation check: before opening any paper/live position, the
+    # underlying future's real-time order book and volume delta must confirm the
+    # signal direction.  Set of_enabled=False to skip the gate entirely.
+    of_enabled: bool           = True
+    of_window_s: float         = 90.0   # rolling window (seconds) for delta and OI analysis
+    of_min_samples: int        = 3      # minimum polls in window before rejecting (avoid false REJECT)
+    of_min_score: float        = -0.25  # score below this → REJECT (block entry)
+    of_confirm_score: float    = 0.30   # score at/above this → CONFIRM (logged as high-conviction)
+    of_book_weight: float      = 0.40   # weight: current bid/ask depth imbalance
+    of_delta_weight: float     = 0.40   # weight: volume-weighted price delta
+    of_oi_weight: float        = 0.20   # weight: OI direction alignment
     # paper trading transaction costs (Rs per lot round-trip, NSE/BSE equities 2025 schedule)
     paper_brokerage_rs: float = 20.0        # flat per lot (zero-brokerage model; conservative upper bound)
     paper_stt_sell_pct: float = 0.0625      # STT 0.0625% of sell-side turnover (options only)

@@ -18,6 +18,7 @@ Regime (QuantEdge v0.3 method) drives the weights and gates one of them:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -110,7 +111,9 @@ class Candidate:
     mood_adj: float = 0.0
     rel_strength: float = 0.0
     final_score: float = 0.0
-    feats: dict[str, float] = field(default_factory=dict)
+    # L-8: feats stores enum values (RegimeState, UTBotState, etc.) alongside floats;
+    # dict[str, Any] is the correct type — the dict[str, float] annotation was misleading.
+    feats: dict[str, Any] = field(default_factory=dict)
     held_since: str | None = None
 
     # ── Phase 2: Signal Intelligence additions ───────────────────────────────

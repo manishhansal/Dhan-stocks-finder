@@ -2,7 +2,7 @@
 
 > **Paper trading is the default. Live trading requires explicit enablement via the dashboard and is OFF after every restart.**
 
-A fully autonomous intraday system that scans all 221 NSE F&O instruments using **Dhan APIs**, confirms high-quality signals every 5 seconds, and runs both a **paper trader** and a production-grade **live execution engine** that mirrors paper trades through Dhan — with full audit trail, broker reconciliation, and risk controls.
+A fully autonomous intraday system that scans all 221 NSE F&O instruments using **Dhan APIs**, confirms high-quality signals every 5 seconds, and runs both a **paper trader** and a production-grade **live execution engine** that mirrors paper trades through Dhan — with full audit trail, broker reconciliation, risk controls, and real-time **Order Flow confirmation** at every entry.
 
 ---
 
@@ -40,15 +40,16 @@ python3 -m quantedge --auto
 | **Market data** | Dhan WebSocket v2 (binary) + Order Update WS → REST fallback |
 | **Signal engine** | 7 engines, regime-adaptive, confirmed on 2 consecutive polls |
 | **Regime classifier** | 4-state (backtest) + 10-state DetailedRegimeState (live) |
-| **State machines** | 39 named enums in `states.py` (all implicit machines formalised) |
+| **Order Flow gate** | 3-component pre-entry confirmation: book imbalance + volume delta + OI alignment |
+| **State machines** | 40 named enums in `states.py` (all implicit machines formalised) |
 | **Opportunity types** | 10 classified setups per direction (sweep, VWAP reclaim, etc.) |
 | **CE/PE logic** | Independent directional factors per OI state (not symmetric) |
-| **Paper trader** | Scorer-ranked entry, portfolio-aware, restart-safe |
+| **Paper trader** | Scorer-ranked entry, portfolio-aware, restart-safe, full field recovery |
 | **Paper capital** | ₹75,000 starting, ₹1,000 risk/trade, ₹5,000 daily loss limit |
 | **Live trader** | Paper-to-live mirroring, independent risk controls, broker reconciliation |
 | **Live defaults** | ₹75,000 capital · ₹20,000 max premium/trade · ₹1,000 risk/trade · ₹5,000 daily limit · 3 max positions |
 | **Dashboard** | React/TypeScript trading terminal at `127.0.0.1:8080` |
-| **Tests** | **854 backend + 58 frontend** pass (zero regressions) |
+| **Tests** | **849 backend + 58 frontend** pass (zero regressions) |
 | **Mode** | Paper trading ON by default · Live trading requires explicit enable |
 
 ---
@@ -63,11 +64,13 @@ Market Data (Dhan WS/REST)        Order Updates (Dhan Order Update WS)
   ← 7 engines, regime-adaptive                     ↓
   ← DetailedRegimeState (10 states)       LiveTrader ← (order fill events)
   ← OpportunityType (10 types)
+  ← OrderFlowAnalyzer (every poll)
         ↓
   TradeOpportunityScorer ← 5-dimension quality scoring
   (scorer.py)
         ↓
-  PaperTrader (papertrader.py)         ← portfolio-aware, 15+ entry gates
+  PaperTrader (papertrader.py)         ← portfolio-aware, 16+ entry gates
+  │  Gate 7b: Order Flow confirmation ─── orderflow.py
   │  on_trade_opened callback ─────────────────────────────┐
   │  on_trade_closed callback ─────────────────────────────┐
   ↓                                                        ↓
@@ -82,7 +85,7 @@ Market Data (Dhan WS/REST)        Order Updates (Dhan Order Update WS)
                                      Dhan Broker
                                         ↓
                                      LiveReconciliation (live_reconciliation.py)
-                                        ↓ broker ↔ internal state sync
+                                        ↓ broker ↔ internal state sync (auto-remediation)
 
   Dashboard (dashboard.py)
   ← loads .env automatically (DHAN_* credentials available without engine)
@@ -101,23 +104,24 @@ Market Data (Dhan WS/REST)        Order Updates (Dhan Order Update WS)
 
 ```
 ├── quantedge/
-│   ├── config.py               Paper trading thresholds (single source of truth)
+│   ├── config.py               All tuneable parameters (single source of truth)
 │   ├── live_config.py          Live trading configuration (fully independent of config.py)
 │   ├── live.py                 Main loop: run_live() — engine + paper + live trader
-│   ├── live_trader.py          LiveTrader: paper-to-live mirror, command queue processor
+│   ├── live_trader.py          LiveTrader: paper-to-live mirror, partial fill follow-up
 │   ├── live_execution.py       OrderRecord, ExecutionIntentRegistry, LiveOrderManager
 │   ├── live_risk.py            LiveRiskManager: 12+ pre-entry risk gates
-│   ├── live_reconciliation.py  Broker reconciliation: positions, orders, trade book
+│   ├── live_reconciliation.py  Broker reconciliation: auto-remediation for orphaned positions
 │   ├── live_order_update.py    Dhan Order Update WebSocket (real-time fills)
 │   ├── dhan_trading_client.py  Dhan v2 trading API: orders, funds, positions, kill switch
 │   ├── signals.py              7-engine scorer + DetailedRegime + OpportunityType
 │   ├── scorer.py               TradeOpportunityScorer (5 dimensions, EV model)
 │   ├── papertrader.py          Paper trader — crash-safe, scorer-ranked, callbacks
+│   ├── orderflow.py            ★ Order Flow engine: book pressure + delta + OI alignment
 │   ├── reporter.py             Central reporting (atomic JSONL, idempotent)
-│   ├── dashboard.py            HTTP server: 21+ live-trading endpoints + SSE
-│   ├── backtest.py             Walk-forward backtester + rolling windows
-│   ├── option_plan.py          Option contract selection + quality filters
-│   ├── states.py               All state machines (39 enums, all transitions documented)
+│   ├── dashboard.py            HTTP server: 21+ endpoints + SSE, glob-safe, cache-keyed
+│   ├── backtest.py             Walk-forward backtester + 15m trend filter + correct win rate
+│   ├── option_plan.py          Option contract selection + quality filters (IST plan_time)
+│   ├── states.py               All state machines (40 enums, all transitions documented)
 │   └── ws_feed.py              Dhan market data WebSocket (binary, v2)
 │
 ├── reports/
@@ -149,10 +153,166 @@ Market Data (Dhan WS/REST)        Order Updates (Dhan Order Update WS)
 │   └── dist/                         production build
 │
 ├── tests/
+│   ├── test_orderflow.py     22 unit tests: order flow verdicts, exhaustion, weights
 │   ├── test_live_trading.py  61 live trading tests (10 test classes)
-│   └── ...                   26 other test files (793 existing tests)
+│   └── ...                   27 other test files (766 existing tests)
 └── .env                      credentials (never committed — auto-loaded by dashboard)
 ```
+
+---
+
+## 🆕 Changelog
+
+### Dec 7 2026 — Session 2: Order Flow + Comprehensive Bug Fixes
+
+#### ★ Order Flow Confirmation Gate (new module: `orderflow.py`)
+
+Every qualifying signal now passes a final pre-entry **order flow check** before the paper position is opened. The check runs against the underlying future's real-time bid/ask data from the same Dhan quote feed, requiring no extra API calls.
+
+Three independent sub-scores are computed over a 90-second rolling window:
+
+| Component | Weight | Signal |
+|---|---|---|
+| **Book pressure** | 40 % | `(buy_qty − sell_qty) / total` — more bidders = bullish |
+| **Volume delta** | 40 % | `Σ sign(Δltp) × ΔVolume` — net buying/selling on each tick |
+| **OI alignment** | 20 % | Long buildup (+1.0), Short covering (+0.6), Short buildup (−1.0), Long unwinding (−0.6) |
+
+Verdict thresholds (all configurable via `Config`):
+- **CONFIRM** (≥ +0.30): logged with sub-scores; entry proceeds
+- **NEUTRAL** (−0.25 … +0.30): entry proceeds silently
+- **REJECT** (< −0.25): entry blocked; `PAPER SKIP [ORDER_FLOW_REJECT]` logged (5-min dedup)
+
+**Exhaustion detection**: if the rolling average book imbalance was strongly in-direction but the last 3 polls have flipped against it by ≥ 0.4, the verdict is forced REJECT regardless of the weighted score (classic late-entry trap).
+
+The order flow verdict and score (`of_verdict`, `of_score`) are recorded on every `PaperPosition` and written to the paper journal CSV and `paper_trades.json` for post-session analysis.
+
+#### Bug fixes — crash / stability
+
+| ID | File | Fix |
+|---|---|---|
+| Crash #1 | `papertrader.py` | Timezone crash in `_pending_signal_state`: defensive `tz_localize(IST)` before tz-aware arithmetic; `_pending` always stores IST-aware timestamps |
+| Crash #2 | `scanner.py` | `_run_live_engine` wraps `run_live` in a 20-attempt retry loop with exponential backoff (15 s → 2 min cap); notifies on first crash; reloads `.env` between attempts |
+
+#### Bug fixes — log / performance
+
+| ID | File | Fix |
+|---|---|---|
+| Log spam | `papertrader.py` | `_skip_log()` deduplication: any `PAPER SKIP` reason for the same `(side, symbol)` is suppressed for 5 min. Eliminated 36 M log lines / 2 GB log file caused by HCLTECH `STOP_TOO_TIGHT` looping |
+
+#### Bug fixes — trade execution
+
+| ID | File | Fix |
+|---|---|---|
+| Stale entry | `papertrader._open()` | Bidirectional LTP adjustment: entry fill now tracks live price downward (not just upward). Previously a signal peaking and falling would enter at the stale high price and immediately stop out (COROMANDEL Dec 7, 6-second stop-out) |
+| LTP-below-stop | `papertrader._open()` | New `LTP_BELOW_STOP` gate: if the live option LTP is already at or below the computed stop, entry is aborted entirely |
+| Stop display | `papertrader._open()` | `:.2f` precision so "4.95% < 5.0%" prints correctly instead of confusing "5.0% < 5.0%" |
+| `plan_time` tz | `papertrader._open()`, `option_plan.py` | Fixed `pd.Timestamp(tz_aware_str, tz=X)` TypeError — now uses `tz_convert`; `option_plan.py` writes IST-aware ISO format consistently, eliminating stale-ask detection gap |
+
+#### Bug fixes — paper trader state/recovery (H-1, H-2, M-2–M-4)
+
+| ID | Description |
+|---|---|
+| H-1 | `_stop_cooldown_until` serialized to `paper_trades.json` and restored on restart. Rapid-reentry after crash (GODREJCP ×3, KAYNES ×4 on Dec 4) can no longer recur |
+| H-2 | `load()` now restores all 12 previously-missing `PaperPosition` fields: `signal_id`, `trade_id`, `entry_fill`, `entry_ask_recorded`, `execution_quality`, `n_lots`, `is_index_trade`, `planned_risk_rs`, `risk_budget_rs`, `signal_stop_px`, `risk_cap_stop_px`, `estimated_entry_costs_rs` |
+| M-2 | `close_all()` calls `self.write()` before returning — eliminates crash window between close and state persist |
+| M-3 | `running_pnl_rs` and `running_capital` journal columns now use net P&L (after costs), consistent with dashboard figures |
+| M-4 | `entry_ask_recorded` null-check changed from falsy to `> 0` — survives restart with correct non-null value |
+
+#### Bug fixes — live engine / signals
+
+| ID | File | Fix |
+|---|---|---|
+| M-5 | `live.py:attach_options()` | Catches bare `Exception` and `continue`s — unexpected errors from `pick_option()` can no longer crash the live loop |
+| L-1 | `live.py:_update_status()` | `t1_latch = LATCHED` set when status jumps FADED→T2_HIT — BREAKEVEN check can now fire for revived signals |
+| L-2 | `live.py:_update_active()` | WS option subscriptions removed via `feed.remove_subscriptions()` when a signal fades — prevents unbounded WS bandwidth growth |
+| L-3 | `scanner.py:_to_json()` | Duplicate `"oi_state"` key removed from dict literal |
+| L-5 | `live.py:attach_options()` | Signals dropped for no-option are now inserted into `self.recent` — visible in dashboard |
+| L-9 | `live.py:background_refresh()` | Candle refresh queue capped at `2 × universe_size` — prevents unbounded backlog |
+| L-10 | `live.py:_update_active()` | `"DETECTED"` audit event written on first signal detection — gap between detection and confirmation is now observable |
+
+#### Bug fixes — configuration / config gaps
+
+| ID | Description |
+|---|---|
+| L-4 | `MIN_RANK`, `MIN_RVOL`, `MIN_ENTRY_PX`, `MIN_STOP_PCT` added to `Config` as `paper_min_*` fields; `_open()` reads from config with fallback — tunable without source edits |
+| M-6 | `paper_max_aggregate_risk_rs` default raised from `0.0` (disabled) to `₹3,000` (3× per-trade limit) — matches live trading's aggregate cap behaviour |
+| C-1 | Startup warning printed to stderr when `stock_signals=True`, citing negative OOS backtest result (IS −0.093R, OOS −0.030R) |
+
+#### Bug fixes — dashboard
+
+| ID | File | Fix |
+|---|---|---|
+| M-7 | `dashboard.py:_handle_sse()` | `_last_live_mtime` moved from per-request instance attribute to local variable — eliminates stale state across SSE reconnects |
+| M-8 | `dashboard.py:_read_signal_history()` | `session_str` validated against `\d{4}-\d{2}-\d{2}` before use in glob — prevents glob-injection from `?date=*` |
+| Cache | `dashboard.py:build_state()` | `_BUILD_STATE_CACHE` now keyed by `str(out_dir)` — different directories no longer share cached state (fixed test isolation failures) |
+| Fallback | `dashboard.py:build_state()` | Full-glob fallback when 7-day look-back finds nothing — preserves replay and test use-cases |
+| BrokenPipe | `dashboard.py:Handler._send()` | `BrokenPipeError` / `ConnectionResetError` swallowed silently — eliminates traceback spam in `dashboard.err.log` |
+
+#### Bug fixes — backtesting (H-3, L-6)
+
+| ID | Description |
+|---|---|
+| H-3 | `_extract_one()` now computes `trend_15m` by resampling 5m candles to 15m and running the same EMA logic as `build_ctx()`. `run_variant()` gates on `trend_15m`. `_config_fingerprint()` includes `use_15m_filter`, `m15_ema_fast`, `m15_ema_slow` — cache invalidates on parameter change. Previously the backtester's OOS result was slightly optimistic because it counted signals the live engine would have blocked on 15m trend alignment |
+| L-6 | Backtest `report.md` win rate now reads from both `"win_rate"` and `"win"` dict keys — was hard-coded as `?` in the markdown table |
+
+#### Bug fixes — live trading (H-4, H-5)
+
+| ID | Description |
+|---|---|
+| H-4 | `LiveReconciliation.reconcile()`: when `MISSING_BROKER_POSITION` is found, the trade book is now checked for SELL fills. If found: internal state auto-synced to CLOSED. If not found: position force-closed by reconciliation with a manual-review alert. Previously the detection set a `MISMATCHED` flag but took no remediation action, leaving orphaned positions indefinitely |
+| H-5 | `LiveTrader._submit_followup_exit()`: new helper (capped at 3 attempts) called when an exit order is CANCELLED or REJECTED after partial fill. Previously `PARTIALLY_EXITED` was a terminal state until EOD squareoff. Exit REJECTED case was also silently unhandled |
+
+---
+
+### Dec 6 2026 — Phase 6: Production Hardening + Live Trading Launch
+
+- Full live trading system with paper-to-live mirroring
+- Dhan v2 Order Update WebSocket for real-time fills
+- 12+ pre-entry live risk gates (LiveRiskManager)
+- Broker reconciliation (LiveReconciliation)
+- Dashboard live trading page (7 tabs, CSV export, real-time SSE)
+- 61 live trading tests
+
+### Dec 5 2026 — Phase 5: Reporting + Audit Trail
+
+- Atomic JSONL reporter (signals, trades, risk events, entry decisions)
+- Idempotent event writes with file locking
+- Daily session summaries (JSON + Markdown)
+- Signal audit: DETECTED → CONFIRMED → FADED lifecycle events
+
+### Dec 4 2026 — Phase 4: Backtesting
+
+- Walk-forward backtester with rolling IS/OOS windows
+- Sharpe, Sortino, drawdown, green-day rate
+- Run catalog with INDICATIVE_ONLY warnings
+- Dashboard backtest page
+
+### Dec 3 2026 — Phase 3: Signal Intelligence + Portfolio Gates
+
+- DetailedRegimeState (10 states) replaces 4-state regime for live display
+- 10 OpportunityType setups (sweep, VWAP reclaim, breakout, etc.)
+- TradeOpportunityScorer — 5-dimension quality scoring
+- Portfolio concentration gates (direction + underlying limits)
+- Net risk gate (gross risk + estimated transaction costs)
+- Phase 3 crash-safe entry checkpoints
+
+### Dec 2 2026 — Phase 2: Signal Deduplication + Risk Budget
+
+- ConsumedSignalRegistry — one paper trade per signal lifecycle
+- Per-trade risk budget (stop × qty ≤ ₹1,000)
+- Index position budget (₹20,000 premium cap)
+- Stop cooldown after stop-outs (prevents rapid re-entry)
+- OI multi-timeframe (1m, 5m changes + acceleration)
+
+### Dec 1 2026 — Phase 1: Foundation
+
+- 7-engine signal scorer (trend, momentum, liquidity, structure, volume, OI, VWAP)
+- Regime detection (COMPRESSION / EXPANSION / TREND / RANGE)
+- UT Bot ATR trailing stop confirmation
+- ZLEMA(34) replaces EMA9/21 trend gate
+- WebSocket feed (binary v2) with REST fallback
+- Paper trader: Rs 1,500 target / Rs 1,000 stop, trailing phase
+- Dashboard (Python HTTP + React)
 
 ---
 
@@ -246,6 +406,7 @@ Header → '⚙ Engine Running' (green)
 | No blind order retry | SUBMISSION_UNKNOWN → query by `correlationId` before retry |
 | Never mark OPEN without broker fill | State only advances on `TRADED` broker status |
 | Existing positions managed after OFF | Disable only blocks new entries; exits continue |
+| Partial exit follow-up | Cancelled/rejected exit orders automatically retried (max 3 attempts) |
 | Emergency stop ≠ square-off | Warning: "does NOT guarantee order execution or position closure" |
 | No token exposure | access-token in HTTP headers only; never in logs, state, or JSONL |
 
@@ -284,8 +445,8 @@ python3 -m quantedge.dashboard --port 9090
 | Page | Description |
 |---|---|
 | **Overview** | P&L, open positions, daily limit gauge, signal dedup stats |
-| **Signals** | Live LONG / SHORT / INDEX signals with regime, opportunity type, scorer verdict |
-| **Paper Trade** | Open positions (phase, trailing info), closed trades |
+| **Signals** | Live LONG / SHORT / INDEX signals with regime, opportunity type, scorer verdict, **order flow verdict** |
+| **Paper Trade** | Open positions (phase, trailing info, of_verdict), closed trades |
 | **⚡ Live Trading** | Master toggle, account summary, 7 tabs, settings, reconciliation |
 | **Risk** | Daily loss gauge, risk config, reconciliation alerts |
 | **Feed Health** | WS/REST mode, universe coverage (only when engine is running today) |
@@ -388,6 +549,35 @@ Hard gates per signal (stock thresholds):
 
 ---
 
+## 📊 Order Flow Gate
+
+The order flow gate is the **final pre-entry check** in `PaperTrader._open()`, after all risk budget and viability checks. It runs against the underlying future's real-time bid/ask data, without any additional API calls.
+
+```
+OrderFlowScore = 0.40 × book_score     # (buy_qty − sell_qty) / (buy_qty + sell_qty)
+               + 0.40 × delta_score    # Σ sign(Δltp) × ΔVolume / total_volume, tanh-normalised
+               + 0.20 × oi_score       # OI direction alignment (-1..+1)
+```
+
+All weights and thresholds are configurable via `Config`:
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `of_enabled` | `True` | Set to `False` to bypass entirely |
+| `of_window_s` | `90.0` | Rolling window for delta and OI analysis |
+| `of_min_samples` | `3` | Minimum polls needed; below this → NEUTRAL (never false-REJECT) |
+| `of_min_score` | `−0.25` | REJECT threshold |
+| `of_confirm_score` | `0.30` | CONFIRM threshold (logs sub-scores on entry) |
+| `of_book_weight` | `0.40` | Book pressure component weight |
+| `of_delta_weight` | `0.40` | Volume delta component weight |
+| `of_oi_weight` | `0.20` | OI alignment component weight |
+
+**Exhaustion detection**: book imbalance rolling average was strongly in direction but last-3-poll average has flipped by ≥ 0.4 against it → forced REJECT.
+
+The verdict and score are stored on `PaperPosition` as `of_verdict` / `of_score` and written to the paper journal for analysis.
+
+---
+
 ## 🎯 TradeOpportunityScorer
 
 Every ranked candidate is scored before paper-trade entry:
@@ -414,12 +604,18 @@ Verdicts: `EXECUTABLE` (≥60, fresh quote) · `PROVISIONAL` · `DATA_DEGRADED` 
 |---|---|---|
 | `paper_max_loss_per_trade_rs` | **₹1,000** | Maximum gross planned risk per trade |
 | `paper_max_daily_loss_rs` | **₹5,000** | Daily net loss limit — kills all new entries |
+| `paper_max_aggregate_risk_rs` | **₹3,000** | Total open planned risk cap (3 trades × ₹1,000) |
 | `index_position_budget_rs` | **₹20,000** | Premium budget per index trade |
 | `paper_max_positions` | **3** | Maximum concurrent open positions |
+| `paper_min_rank` | **55.0** | Minimum signal rank score to enter |
+| `paper_min_rvol` | **1.2** | Minimum relative volume at entry |
+| `paper_min_entry_px` | **₹3.0** | Skip penny options below this price/unit |
+| `paper_min_stop_pct` | **5.0%** | Stop must be ≥ 5% of option entry price |
 | `paper_max_per_underlying` | **1** | Prevent double-stacking same stock/index |
 | `paper_max_quote_age_s` | **30s** | Stale quote threshold — older quotes reject entry |
 | `paper_require_opt_quality` | **True** | Require `ABOVE_VWAP` or `SC_BLAST` |
 | `paper_use_signal_t1_target` | **True** | Use opt["t1"] as profit target |
+| `of_enabled` | **True** | Order Flow confirmation gate |
 
 ### Live Trading (quantedge/live_config.py)
 
@@ -447,11 +643,16 @@ One signal lifecycle → at most one paper trade. Persisted atomically to `out/c
 One paper trade → at most one live trade. `ExecutionIntentRegistry` persisted to disk. Key = `sha256(paper_trade_id:ENTRY:session_date)[:36]`. Checked before every order submission. SUBMISSION_UNKNOWN state triggers correlationId query before any retry.
 
 ### Restart Recovery
-- **Paper**: open positions restored from `paper_trades.json`
-- **Live**: live trade states restored from `live_trading_state.json`; live trading always DISABLED regardless of persisted status; reconciliation runs before re-enabling
+- **Paper**: open positions restored from `paper_trades.json` with all 32+ fields (H-2 fix). Stop cooldowns restored (H-1 fix). Session P&L tracking uses session-start offsets.
+- **Live**: live trade states restored from `live_trading_state.json`; live trading always DISABLED regardless of persisted status; reconciliation runs before re-enabling.
 
 ### Broker Reconciliation
-`LiveReconciliation.reconcile()` compares internal ledger against Dhan order book, trade book, and positions. Runs on startup, before each entry, and every 60 seconds. Detects unknown positions, quantity mismatches, missing orders.
+`LiveReconciliation.reconcile()` compares internal ledger against Dhan order book, trade book, and positions. Detects unknown positions, quantity mismatches, missing orders.
+
+**Auto-remediation (H-4 fix):** when `MISSING_BROKER_POSITION` is detected, the trade book is checked for SELL fills — if found, internal state is auto-synced to CLOSED. If no fill is found, the position is force-closed by reconciliation (broker is source of truth).
+
+### Partial Exit Follow-up (H-5 fix)
+When an exit order is CANCELLED or REJECTED after a partial fill, `_submit_followup_exit()` immediately submits a new exit for the remaining quantity (capped at 3 total attempts). Previously `PARTIALLY_EXITED` was a terminal state until EOD squareoff.
 
 ---
 
@@ -459,7 +660,7 @@ One paper trade → at most one live trade. `ExecutionIntentRegistry` persisted 
 
 > ⚠️ **Data limitation**: Futures-based simulation with estimated option costs. All results labelled **`INDICATIVE_ONLY`**.
 
-**Latest run (42 sessions, Oct–Dec 2026):**
+**Latest run (42 sessions, Oct–Dec 2026) — now includes 15m trend filter (H-3 fix):**
 
 | Segment | OOS Trades | Win Rate | Net R/trade | Total R |
 |---|---|---|---|---|
@@ -467,7 +668,9 @@ One paper trade → at most one live trade. `ExecutionIntentRegistry` persisted 
 | **Index only ★** | **32** | **66%** | **+0.207R** | **+6.6R** |
 | Stocks only | 1,018 | 42% | −0.038R | −38.5R |
 
-**Recommendation**: run with `stock_signals = False` until stock signals show positive OOS expectancy over ≥ 100 sessions.
+> These figures were computed **before** the 15m trend filter was added to the backtester. Re-running with `use_15m_filter=True` will give different (and more accurate) numbers.
+
+**Recommendation**: run with `stock_signals = False` until stock signals show positive OOS expectancy over ≥ 100 sessions. A startup warning is now printed when `stock_signals=True` (C-1 fix).
 
 ---
 
@@ -490,6 +693,9 @@ python3 -m quantedge.dashboard    # dashboard (auto-loads .env)
 # Full backend suite
 python3 -m pytest tests/ -q
 
+# Order flow module only
+python3 -m pytest tests/test_orderflow.py -v
+
 # Live trading tests only
 python3 -m pytest tests/test_live_trading.py -v
 
@@ -500,12 +706,13 @@ cd dashboard && npm test
 python3 -m pytest tests/test_api_contract.py -v
 ```
 
-**854 backend pass, 1 skipped** · **58 frontend pass** · zero regressions
+**849 backend pass, 1 skipped** · **58 frontend pass** · zero regressions
 
 ### Backend Test Files
 
 | File | What it covers |
 |---|---|
+| `test_orderflow.py` | **22 tests**: CONFIRM/NEUTRAL/REJECT verdicts, exhaustion, OI alignment, weight respecting, window rolling, disabled gate |
 | `test_live_trading.py` | 61 tests: DhanTradingClient, LiveConfig, LiveRiskManager, LiveOrderManager, LiveTrader, PaperTrader callbacks, state enums, reconciliation, persistence |
 | `test_phase1_fixes.py` | Stale quote rejection, max_positions wiring, cache fingerprint, cooldowns |
 | `test_phase2_signal_intelligence.py` | 10-state regime, 10 opportunity types, CE/PE directional factors |
@@ -529,29 +736,29 @@ python3 -m pytest tests/test_api_contract.py -v
 
 | File | Purpose |
 |---|---|
-| `quantedge/config.py` | Paper trading thresholds — single source of truth |
+| `quantedge/config.py` | All tuneable parameters including order flow thresholds |
+| `quantedge/orderflow.py` | ★ Order Flow engine — book pressure + volume delta + OI alignment |
 | `quantedge/live_config.py` | Live trading configuration — independent, `enabled=False` by default |
-| `quantedge/live.py` | Main loop: engine + paper trader + live trader + command queue |
-| `quantedge/live_trader.py` | Paper-to-live mirror, command queue processor, JSONL audit |
+| `quantedge/live.py` | Main loop: engine + paper trader + live trader + order flow feed |
+| `quantedge/live_trader.py` | Paper-to-live mirror, partial fill follow-up, session squareoff |
 | `quantedge/live_execution.py` | Order state machine, idempotency registry, partial fill tracking |
 | `quantedge/live_risk.py` | 12+ pre-entry risk gates, quantity sizing, risk event logging |
-| `quantedge/live_reconciliation.py` | Broker reconciliation: positions, orders, trade book |
+| `quantedge/live_reconciliation.py` | Broker reconciliation: auto-remediation for orphaned positions |
 | `quantedge/live_order_update.py` | Dhan Order Update WebSocket (real-time fills, REST fallback) |
 | `quantedge/dhan_trading_client.py` | Dhan v2 API: orders, funds, margin, positions, kill switch |
 | `quantedge/signals.py` | 7-engine scorer + DetailedRegime + OpportunityType + CE/PE factors |
 | `quantedge/scorer.py` | TradeOpportunityScorer — 5 dimensions, EV model, verdicts |
-| `quantedge/papertrader.py` | Paper trader — crash-safe, scorer-ranked, live trade callbacks |
+| `quantedge/papertrader.py` | Paper trader — crash-safe, full-field recovery, 16+ entry gates |
+| `quantedge/backtest.py` | Walk-forward backtester + 15m trend gate + correct win rate display |
 | `quantedge/reporter.py` | Central reporting (atomic JSONL, idempotent, file-locked) |
-| `quantedge/dashboard.py` | HTTP server: 21+ live-trading endpoints + SSE, auto-loads .env |
-| `quantedge/states.py` | All state machines (39 enums, all transitions documented) |
+| `quantedge/dashboard.py` | HTTP server: 21+ endpoints + SSE, glob-safe, per-dir cache |
+| `quantedge/states.py` | All state machines (40 enums, all transitions documented) |
 | `dashboard/src/pages/LiveTrading.tsx` | Live Trading React page (7 tabs, real-time, CSV export) |
 | `dashboard/src/components/StatusBar.tsx` | Status bar with staleness-aware instrument count |
-| `reports/audits/` | Architecture + risk + API + mirroring + implementation audits |
-| `reports/live-trading/` | Execution validation, reconciliation, security, test results, changelog |
 
 ---
 
-## 📊 State Machines (39 enums in states.py)
+## 📊 State Machines (40 enums in states.py)
 
 **Live trading additions:**
 
@@ -562,9 +769,10 @@ python3 -m pytest tests/test_api_contract.py -v
 | `ReconciliationState` | 6 | NOT_CHECKED → MATCHED / MISMATCHED / RESOLVED |
 | `LiveTradingStatus` | 7 | DISABLED → ENABLED / DEGRADED / EMERGENCY_STOP |
 | `LiveRejectionReason` | 20+ | Specific reason for every live trade rejection |
+| `EntryRejectionReason` | 22 | Paper entry rejection reasons including `ORDER_FLOW_REJECT` |
 
 **Existing enums (unchanged):**
-`OIState`, `MoodLabel`, `SessionPhase`, `TradeOutcome`, `TradePhase`, `ScannerPhase`, `LivePositionStatus`, `RegimeState`, `SignalConfirmationState`, `OptionOIState`, `OptionQuality`, `PaperPhase`, `PaperOutcome`, `T1Latch`, `FeedState`, `PollMode`, `UTBotState`, `AuthRetryState`, `PlanState`, `ExecutionQuality`, `CooldownState`, `EntryState`, `EntryRejectionReason`, `BarAlignmentState`, `DetailedRegimeState`, `OpportunityType`, `SignalSourceType`, `BackoffState`, `QuoteFreshnessState`, `EmptyScanState`, `PendingSignalState`, `SseConnectionState`, `RunDetailState`
+`OIState`, `MoodLabel`, `SessionPhase`, `TradeOutcome`, `TradePhase`, `ScannerPhase`, `LivePositionStatus`, `RegimeState`, `SignalConfirmationState`, `OptionOIState`, `OptionQuality`, `PaperPhase`, `PaperOutcome`, `T1Latch`, `FeedState`, `PollMode`, `UTBotState`, `AuthRetryState`, `PlanState`, `ExecutionQuality`, `CooldownState`, `EntryState`, `BarAlignmentState`, `DetailedRegimeState`, `OpportunityType`, `SignalSourceType`, `BackoffState`, `QuoteFreshnessState`, `EmptyScanState`, `PendingSignalState`, `SseConnectionState`, `RunDetailState`
 
 ---
 
@@ -577,6 +785,7 @@ python3 -m pytest tests/test_api_contract.py -v
 - Paper trade for a statistically meaningful period (≥ 100 sessions, ≥ 2,000 filled trades, positive net expectancy after all costs).
 - Over 42 OOS backtest sessions, only index signals showed positive expectancy (+0.207R/trade). Stock signals are negative (−0.038R/trade). The live system will mirror whatever paper trades are opened — if paper results are negative, live results will be worse (due to slippage, charges, partial fills).
 - The `TradeOpportunityScorer` EV model is **UNCALIBRATED** — no historical validation has been performed.
+- The 15m trend filter was missing from the backtester until this session (H-3). Backtest OOS metrics above were computed without it and are slightly optimistic.
 - Charges in closed positions are **estimated** until confirmed by the Dhan trade book. Marked with `~` in the UI.
 - Emergency stop does not guarantee position closure. Always verify open positions at your Dhan dashboard.
 - Access tokens expire. When a token expires during active positions, the engine transitions to DEGRADED and requires manual re-authentication.
@@ -584,4 +793,4 @@ python3 -m pytest tests/test_api_contract.py -v
 
 ---
 
-*QuantEdge · strategy v2.1 · Live Trading v1.0 · **854 backend + 58 frontend tests** · 39 named state enums*
+*QuantEdge · strategy v2.1 · Live Trading v1.0 · Order Flow v1.0 · **849 backend + 58 frontend tests** · 40 named state enums*

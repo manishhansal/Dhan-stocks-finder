@@ -117,7 +117,25 @@ def _extract_one(args) -> list[dict]:
     out: list[dict] = []
     if df is None or df.empty:
         return out
+
+    # H-3: pre-compute 15m candles once per instrument (same window used by all scan times).
+    # The 15m trend gate is applied in the live engine but was missing from the backtester,
+    # making OOS results slightly more optimistic than actual live performance.
+    df15: pd.DataFrame | None = None
+    if cfg.use_15m_filter:
+        try:
+            df15 = (
+                df.resample("15min", label="left", closed="left")
+                  .agg({"open": "first", "high": "max", "low": "min",
+                        "close": "last", "volume": "sum", "oi": "last"})
+                  .dropna(subset=["close"])
+            )
+        except Exception:
+            df15 = None   # graceful degradation: skip 15m filter on error
+
     dates = df.index.date
+    _bar15 = pd.Timedelta(minutes=15)
+
     for d in days:
         lo = d - timedelta(days=cfg.lookback_days)          # identical window to the live scanner's request
         w = df[(dates >= lo) & (dates <= d)]
@@ -127,6 +145,23 @@ def _extract_one(args) -> list[dict]:
             c = analyze(st, w, cfg, t)
             if c is None:
                 continue
+
+            # H-3: compute trend_15m for this scan time and store in feats
+            if cfg.use_15m_filter and df15 is not None:
+                trend_15m = 0.0
+                try:
+                    # Only use completed 15m bars (closed before scan time t)
+                    d15_window = df15[(df15.index + _bar15) <= t]
+                    if len(d15_window) >= cfg.m15_ema_slow + 1:
+                        ef15 = d15_window.close.ewm(span=cfg.m15_ema_fast, adjust=False).mean()
+                        es15 = d15_window.close.ewm(span=cfg.m15_ema_slow, adjust=False).mean()
+                        diff = float(ef15.iloc[-1] - es15.iloc[-1])
+                        if abs(diff) > 0:
+                            trend_15m = 1.0 if diff > 0 else -1.0
+                except Exception:
+                    trend_15m = 0.0
+                c.feats["trend_15m"] = trend_15m
+
             out.append({"day": d, "t": t, "sym": st.symbol, "index": st.is_index, "feats": dict(c.feats),
                         "oi_state": str(c.oi_state), "price_day_pct": c.price_day_pct, "vwap_dist_atr": c.vwap_dist_atr,
                         "composite": c.composite, "atr": c.atr, "close": c.close,
@@ -174,6 +209,8 @@ def _config_fingerprint(cfg: Config) -> str:
         cfg.first_signal_bars, cfg.max_stale_bars,
         # liquidity gate
         cfg.min_turnover_12bars, cfg.min_oi,
+        # 15m trend filter (H-3: added so cache invalidates when 15m params change)
+        cfg.use_15m_filter, cfg.m15_ema_fast, cfg.m15_ema_slow,
     )
     raw = "|".join(str(v) for v in signal_fields)
     return hashlib.md5(raw.encode()).hexdigest()[:8]
@@ -318,6 +355,11 @@ def run_variant(feat: pd.DataFrame, data: dict, moods: dict, base: Config, v: Va
                 for side in ("LONG", "SHORT"):
                     if gate_fails(r.feats, side, cfg, r.oi_state, is_index=bool(r.index)):
                         continue
+                    # H-3: apply 15m trend filter, mirroring the live engine's evaluate() gate
+                    if cfg.use_15m_filter:
+                        t15m = float(r.feats.get("trend_15m", 0.0))
+                        if t15m != 0.0 and (1.0 if side == "LONG" else -1.0) * t15m < 0:
+                            continue   # 15m trend opposes signal direction
                     c = SimpleNamespace(composite=r.composite, price_day_pct=r.price_day_pct, fails_long=[], fails_short=[],
                                         mood_adj=0.0, rel_strength=0.0, final_score=abs(r.composite))
                     if m is not None:
@@ -1314,7 +1356,8 @@ def save_run(
     for period, s_dict in summary.items():
         if isinstance(s_dict, dict):
             trades_n = s_dict.get("n", 0)
-            wr = s_dict.get("win_rate", "?")
+            # L-6: summarize() uses "win" key; extended metrics use "win_rate" — handle both
+            wr = s_dict.get("win_rate") if s_dict.get("win_rate") is not None else s_dict.get("win", "?")
             net = s_dict.get("net", "?")
             if isinstance(wr, float):
                 wr = f"{wr:.1%}"

@@ -532,6 +532,7 @@ class EntryRejectionReason(StrEnum):
     MAX_POSITIONS_REACHED   = "MAX_POSITIONS_REACHED"     # open_count >= max_positions
     AGGREGATE_RISK_CAP      = "AGGREGATE_RISK_CAP"        # would exceed paper_max_aggregate_risk_rs
     NO_OPT_QUALITY          = "NO_OPT_QUALITY"            # option quality UNKNOWN with known VWAP (require ABOVE_VWAP or SC_BLAST)
+    ORDER_FLOW_REJECT       = "ORDER_FLOW_REJECT"         # order flow analysis: opposing bid/ask/delta/OI
     SIGNAL_CONSUMED         = "SIGNAL_CONSUMED"           # audit: trade opened, signal now consumed
     CHECKPOINT_RECOVERY     = "CHECKPOINT_RECOVERY"       # audit: position recovered from crash checkpoint
 

@@ -772,20 +772,30 @@ class TestOptEntryRefresh:
                     f"Entry fill {t.positions[0].entry_px} should be >= original ask {opt_entry}"
                 )
 
-    def test_entry_fill_unchanged_when_live_ltp_lower(self):
-        """When option_ltp < opt['entry'], use original ask (option moved in buyer's favour)."""
+    def test_entry_fill_updated_when_live_ltp_lower(self):
+        """When option_ltp < opt['entry'] by >2%, entry_fill should track the lower LTP.
+
+        Root-cause fix: previously the code kept the stale plan ask when LTP dropped,
+        which caused phantom fills at a price higher than the actual market.  This led
+        to instant stop-outs (COROMANDEL, Dec 7) when the entry fill was above the market
+        but the first LTP check came back at the actual (lower) level.
+        The new behaviour: use live_ltp + half-spread as the fill (bidirectional update).
+        """
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Config(paper_max_quote_age_s=30.0)
             t = PaperTrader(cfg, Path(tmp))
             opt_entry = 50.0
-            live_ltp = 45.0  # option has moved down — buyer's benefit, keep original ask
+            live_ltp = 45.0  # option moved down >2% — entry should track current market
             sig = self._make_sig(opt_entry=opt_entry, live_ltp=live_ltp, security_id="LOWER1")
             t._option_ltp_time["LOWER1"] = NOW
             t._open(sig, NOW)
             if t.positions:
-                # Entry fill should equal original ask (no upward adjustment)
-                assert t.positions[0].entry_px == pytest.approx(opt_entry, abs=0.5), (
-                    f"Entry should use original ask {opt_entry}, got {t.positions[0].entry_px}"
+                # Entry fill should be near live_ltp (not the stale high plan ask)
+                assert t.positions[0].entry_px < opt_entry, (
+                    f"Entry fill {t.positions[0].entry_px} should be < stale plan ask {opt_entry}"
+                )
+                assert t.positions[0].entry_px == pytest.approx(live_ltp, abs=1.0), (
+                    f"Entry fill {t.positions[0].entry_px} should be close to live_ltp {live_ltp}"
                 )
 
     def test_entry_fill_capped_at_20pct_above_original(self):

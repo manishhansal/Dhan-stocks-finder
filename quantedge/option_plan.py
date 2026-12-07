@@ -8,7 +8,7 @@ Core Value Research / Dhanvaan signal-quality rules applied here:
 """
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timezone, timedelta
 
 from .config import Config
 from .optionchain import _f
@@ -157,6 +157,6 @@ def pick_option(data: dict, side: str, risk: float, lot: int, expiry: str, cfg: 
             f"hard exit by {cfg.opt_hard_exit:%H:%M}",
             f"option quality: {quality_note}  (OI {oi_opt_state}, session {oi_session_chg*100:+.1f}%)",
         ],
-        # Timestamp when this plan was created — used to detect stale ask prices in _open()
-        "plan_time": datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+        # L-7: use IST-aware ISO format consistently (matches live.py which also uses IST ISO)
+        "plan_time": datetime.now(tz=timezone(timedelta(hours=5, minutes=30))).isoformat(),
     }

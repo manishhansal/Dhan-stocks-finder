@@ -271,7 +271,7 @@ def _to_json(result: dict) -> dict:
                     "oi_30m_pct": round(c.oi_30m_pct, 2), "oi_day_pct": round(c.oi_day_pct, 2),
                     "rvol": round(c.rvol, 2), "scores": {k: round(v, 1) for k, v in c.scores.items()},
                     "early": c.early, "n_bars": c.n_bars, "rel_strength": round(c.rel_strength, 2),
-                    "mood_adj": round(c.mood_adj, 2), "oi_state": c.oi_state, "opt_quality": opt_quality,
+                    "mood_adj": round(c.mood_adj, 2), "opt_quality": opt_quality,
                     "future_plan": c.plan[side], "option": c.option, "chain_oi": c.chain}
     for side in ("LONG", "SHORT"):
         j[side] = [pick(c, side) for c in result[side]]
@@ -425,13 +425,54 @@ def prepare_session(client: DhanClient, cfg: Config, symbols: str | None) -> lis
 def _run_live_engine(client: DhanClient, universe: list[FnoStock], cfg: Config,
                      until: pd.Timestamp | None = None) -> int:
     from .live import run_live
-    try:
-        return run_live(client, universe, cfg, OUT_DIR, notify=notify, until=until)
-    except DhanAuthError as e:
-        msg = "Dhan token rejected during the live session. Update .env and restart the job."
-        print(f"{msg} [{e}]", file=sys.stderr, flush=True)
-        notify(msg)
-        return 1
+    max_retries = 20          # generous: each session is at most 5.5 h
+    base_delay_s = 15         # wait before first retry
+    max_delay_s = 120         # cap exponential backoff at 2 min
+
+    for attempt in range(1, max_retries + 1):
+        try:
+            return run_live(client, universe, cfg, OUT_DIR, notify=notify, until=until)
+        except DhanAuthError as e:
+            msg = "Dhan token rejected during the live session. Update .env and restart the job."
+            print(f"{msg} [{e}]", file=sys.stderr, flush=True)
+            notify(msg)
+            return 1
+        except Exception as e:
+            now = pd.Timestamp.now(tz="Asia/Kolkata")
+            # If the market session has ended, don't retry — just log and exit cleanly.
+            if hasattr(cfg, "last_entry") and now.time() > cfg.last_entry:
+                print(
+                    f"[{now:%H:%M:%S}] run_live exited after session end: {e}",
+                    file=sys.stderr, flush=True,
+                )
+                return 0
+            delay_s = min(base_delay_s * (2 ** (attempt - 1)), max_delay_s)
+            print(
+                f"[{now:%H:%M:%S}] run_live crashed (attempt {attempt}/{max_retries}):"
+                f" {type(e).__name__}: {e}."
+                f" Restarting in {delay_s}s...",
+                file=sys.stderr, flush=True,
+            )
+            import traceback
+            traceback.print_exc(file=sys.stderr)
+            if attempt == 1:
+                notify(f"⚠ QuantEdge live engine crashed ({type(e).__name__}). Auto-restarting...")
+            time.sleep(delay_s)
+            # Reload .env in case credentials were refreshed during the downtime.
+            _load_dotenv(ENV_PATH, override=True)
+            import os as _os
+            client.set_credentials(
+                _os.getenv("DHAN_CLIENT_ID", ""),
+                _os.getenv("DHAN_ACCESS_TOKEN", ""),
+            )
+
+    print(
+        f"[{pd.Timestamp.now(tz='Asia/Kolkata'):%H:%M:%S}]"
+        f" run_live exhausted {max_retries} restart attempts. Giving up.",
+        file=sys.stderr, flush=True,
+    )
+    notify("⚠ QuantEdge live engine: too many crashes. Please restart manually.")
+    return 1
 
 
 def main(argv: list[str] | None = None) -> int:

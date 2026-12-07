@@ -156,16 +156,53 @@ class LiveReconciliation:
             broker_pos = broker_pos_by_sid.get(lt.security_id)
 
             if broker_pos is None:
-                # We show open but broker shows no position
+                # We show open but broker shows no position.
+                # H-4: attempt auto-remediation rather than simply blocking.
+                # Strategy: if the trade book contains a SELL fill for this instrument,
+                # the position was already closed (we missed the callback) — sync state.
+                # Otherwise, force-close by marking CLOSED (broker is source of truth; qty=0).
                 if lt.entry_filled_qty > 0:
-                    result.missing_broker_positions.append(lt.live_trade_id)
-                    result.issues.append(
-                        f"MISSING_BROKER_POSITION: {lt.trading_symbol} "
-                        f"(internal qty={lt.current_live_qty}, broker=0)"
-                    )
-                    result.ok = False
-                    # Mark as needing manual intervention
-                    lt.reconciliation_status = ReconciliationState.MISMATCHED
+                    sell_fills = [
+                        t for t in broker_trades
+                        if t.security_id == lt.security_id
+                        and t.transaction_type.upper() == "SELL"
+                    ]
+                    if sell_fills:
+                        # Exit fill found in trade book — sync internal state to CLOSED
+                        latest = max(sell_fills, key=lambda x: x.trade_time)
+                        lt.exit_filled_qty   = lt.entry_filled_qty   # treat as fully closed
+                        lt.exit_avg_fill_price = latest.traded_price
+                        lt.execution_status   = LiveTradeState.CLOSED
+                        lt.live_exit_time     = now.isoformat()
+                        lt.reconciliation_status = ReconciliationState.MATCHED
+                        result.resolved.append(
+                            f"AUTO_RECONCILED_FROM_TRADE_BOOK: {lt.trading_symbol}"
+                            f" @ ₹{latest.traded_price:.2f} (missed fill notification)"
+                        )
+                        self._log(
+                            f"  🔄 RECONCILIATION AUTO-CLOSE: {lt.trading_symbol}"
+                            f" — SELL fill found in trade book @ ₹{latest.traded_price:.2f};"
+                            f" internal state synced to CLOSED"
+                        )
+                    else:
+                        # No fill in trade book — broker shows 0 qty and we see no SELL.
+                        # This is unexpected (force-close by exchange/broker, or stale state).
+                        # Mark CLOSED by reconciliation (broker is authoritative source).
+                        lt.execution_status      = LiveTradeState.CLOSED
+                        lt.live_exit_time        = now.isoformat()
+                        lt.reconciliation_status = ReconciliationState.MISMATCHED
+                        result.missing_broker_positions.append(lt.live_trade_id)
+                        result.issues.append(
+                            f"MISSING_BROKER_POSITION_FORCE_CLOSED: {lt.trading_symbol}"
+                            f" — broker shows 0 qty, no fill in trade book;"
+                            f" internal state closed by reconciliation (manual review required)"
+                        )
+                        result.ok = False
+                        self._log(
+                            f"  ⚠  RECONCILIATION FORCE-CLOSE: {lt.trading_symbol}"
+                            f" — no broker position and no fill found; closing internally."
+                            f" Manual review required."
+                        )
             else:
                 # Check quantity match
                 internal_qty = lt.current_live_qty

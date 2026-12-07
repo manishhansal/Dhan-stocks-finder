@@ -903,6 +903,17 @@ class LiveTrader:
                     f"  ❌ LIVE ENTRY ORDER REJECTED: {live_trade.trading_symbol} "
                     f"| {order.rejection_reason}"
                 )
+            else:
+                # H-5: exit order rejected → submit follow-up so position doesn't stay open
+                remaining = live_trade.current_live_qty
+                if remaining > 0 and live_trade.execution_status in (
+                    LiveTradeState.EXIT_PENDING, LiveTradeState.OPEN, LiveTradeState.PARTIALLY_EXITED,
+                ):
+                    self._log(
+                        f"  ⚠  EXIT ORDER REJECTED: {live_trade.trading_symbol}"
+                        f" reason={order.rejection_reason} — submitting follow-up"
+                    )
+                    self._submit_followup_exit(live_trade, remaining, now, reason="EXIT_REJECTED")
 
         elif order.state == LiveOrderState.CANCELLED:
             if is_entry and live_trade.execution_status == LiveTradeState.PENDING_ENTRY:
@@ -911,8 +922,65 @@ class LiveTrader:
                     live_trade.rejection_reason = "ORDER_CANCELLED_UNFILLED"
                     self._write_trade_event(live_trade, "FAILED", now)
                 # If partial fill + cancellation: treat as partial open (don't mark FAILED)
+            else:
+                # H-5: exit order cancelled after a partial fill → submit follow-up for remaining qty.
+                # Without this, the position stays in PARTIALLY_EXITED forever until EOD squareoff.
+                remaining = live_trade.current_live_qty
+                if remaining > 0 and live_trade.execution_status in (
+                    LiveTradeState.PARTIALLY_EXITED, LiveTradeState.EXIT_PENDING, LiveTradeState.OPEN,
+                ):
+                    self._submit_followup_exit(live_trade, remaining, now, reason="EXIT_CANCELLED_PARTIAL")
 
         self._persist_state()
+
+    # ── Internal: follow-up exit (H-5) ───────────────────────────────────────────
+
+    def _submit_followup_exit(
+        self, live_trade: "LiveTrade", qty: int, now: "pd.Timestamp", reason: str = ""
+    ) -> None:
+        """Submit a follow-up exit order for the remaining open quantity.
+
+        Called when a previous exit order was cancelled, rejected, or only partially
+        filled.  Guards against duplicate follow-ups by capping at 3 attempts total.
+        """
+        _MAX_EXIT_ATTEMPTS = 3
+        if len(live_trade.exit_order_record_ids) >= _MAX_EXIT_ATTEMPTS:
+            self._log(
+                f"  ⚠  EXIT FOLLOW-UP SKIPPED: {live_trade.trading_symbol}"
+                f" — {_MAX_EXIT_ATTEMPTS} exit attempts already made;"
+                f" position will be caught by EOD squareoff"
+            )
+            return
+
+        bid_px = self._ltp_cache.get(live_trade.security_id, 0.0)
+        if bid_px <= 0:
+            bid_px = live_trade.entry_avg_fill_price * 0.99  # conservative fallback
+        attempt = len(live_trade.exit_order_record_ids)
+        exit_order = self._order_mgr.create_exit_order(
+            paper_trade_id   = live_trade.paper_trade_id,
+            live_trade_id    = live_trade.live_trade_id,
+            security_id      = live_trade.security_id,
+            exchange_segment = live_trade.exchange_segment,
+            quantity         = qty,
+            bid_px           = bid_px,
+            session_date     = self._session_date,
+            attempt          = attempt,
+        )
+        live_trade.exit_order_record_ids.append(exit_order.order_record_id)
+        live_trade.exit_requested_qty += qty
+        live_trade.execution_status = LiveTradeState.EXIT_PENDING
+        self._write_trade_event(live_trade, "EXIT_FOLLOWUP_SUBMITTED", now)
+        success = self._order_mgr.submit_order(exit_order)
+        if success:
+            self._log(
+                f"  🔄 EXIT FOLLOW-UP SUBMITTED: {live_trade.trading_symbol}"
+                f" qty={qty} bid=₹{bid_px:.2f} reason={reason}"
+            )
+        else:
+            self._log(
+                f"  ❌ EXIT FOLLOW-UP FAILED: {live_trade.trading_symbol}"
+                f" | {exit_order.rejection_reason}"
+            )
 
     # ── Internal: session square-off ─────────────────────────────────────────────
 

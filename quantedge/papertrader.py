@@ -184,6 +184,9 @@ TRAIL_STEP_RS     =   300.0   # Rs per trailing ratchet step
 MAX_POSITIONS     = 3
 
 # Signal quality gates (applied on top of the live engine's existing gates)
+# L-4: These are the backward-compat defaults; production code now reads from
+# cfg.paper_min_rank, cfg.paper_min_rvol, cfg.paper_min_entry_px, cfg.paper_min_stop_pct
+# so they can be tuned via Config without editing source.
 MIN_RANK           = 55.0    # slightly raised from 50 for quality
 MIN_RVOL           = 1.2
 MAX_SPREAD_PCT     = 3.0
@@ -228,6 +231,7 @@ PAPER_JOURNAL_FIELDS = [
     "trail_activated", "trail_count", "locked_pnl_rs",
     "rank", "quality", "rvol", "spread_pct",
     "running_pnl_rs", "running_capital",
+    "of_verdict", "of_score",   # order flow verdict and score at entry time
 ]
 
 
@@ -315,6 +319,9 @@ class PaperPosition:
     execution_quality: str = ExecutionQuality.LTP_ONLY  # quality at entry
     quote_age_s_at_entry: float = 0.0     # age of option quote in seconds at entry
     risk_breach_rs: float = 0.0           # > 0 when actual loss > loss_limit_rs (breach amount)
+    # ── Order flow snapshot at entry ─────────────────────────────────────────────
+    of_verdict: str  = "UNKNOWN"   # OrderFlowVerdict at the moment of entry
+    of_score: float  = 0.0         # order flow composite score at entry
 
     # ── helpers ──────────────────────────────────────────────────────────────────
     @property
@@ -499,6 +506,39 @@ class PaperTrader:
         self.on_trade_closed_callback = None   # Callable[[PaperPosition, pd.Timestamp], None] | None
         self.on_stop_changed_callback = None   # Callable[[PaperPosition, float, pd.Timestamp], None] | None
 
+        # ── Skip-log deduplication (Fix: prevent log spam) ────────────────────────
+        # Maps (side, symbol, reason_prefix) → epoch-float of last log time.
+        # A PAPER SKIP for the same (key, reason) is suppressed if it was
+        # logged within the last _SKIP_LOG_COOLDOWN_S seconds.
+        self._skip_suppressed: dict[tuple, float] = {}
+        _SKIP_LOG_COOLDOWN_S = 300.0   # re-log the same skip at most once per 5 min
+
+    # ── Skip-log deduplication helpers ───────────────────────────────────────────
+    _SKIP_LOG_COOLDOWN_S: float = 300.0   # suppress repeat skips for 5 min per (key, reason)
+
+    def _skip_log(self, key: tuple, reason_prefix: str, message: str, now: pd.Timestamp) -> None:
+        """Log a PAPER SKIP message at most once per 5 min per (side, symbol, reason).
+
+        reason_prefix is a short stable string like "STOP_TOO_TIGHT" — it must NOT
+        include the numeric value that changes every poll (that goes in `message`).
+        """
+        cache_key = (key[0], key[1], reason_prefix)
+        last_ts = self._skip_suppressed.get(cache_key, 0.0)
+        try:
+            now_epoch = now.timestamp()
+        except AttributeError:
+            now_epoch = 0.0
+        if now_epoch - last_ts < self._SKIP_LOG_COOLDOWN_S:
+            return  # suppress duplicate
+        self._skip_suppressed[cache_key] = now_epoch
+        self.log(message)
+
+    def _clear_skip_cache(self, key: tuple) -> None:
+        """Clear all cached skip entries for a signal key (call when signal disappears)."""
+        to_del = [k for k in self._skip_suppressed if k[:2] == key]
+        for k in to_del:
+            del self._skip_suppressed[k]
+
     # ── Phase 3: scorer accessor ──────────────────────────────────────────────────
     @property
     def scorer(self):
@@ -611,6 +651,9 @@ class PaperTrader:
                     entry_time = pd.Timestamp.now(tz=IST).normalize() + pd.Timedelta(
                         hours=int(hms[:2]), minutes=int(hms[3:5]), seconds=int(hms[6:8]))
                 phase = PaperPhase(item.get("phase", "ACTIVE"))
+                _ep  = float(item["entry_px"])
+                _ef  = float(item.get("entry_fill",         0.0) or 0.0)
+                _ear = float(item.get("entry_ask_recorded", 0.0) or 0.0)
                 pos = PaperPosition(
                     side             = item["side"],
                     symbol           = item["symbol"],
@@ -618,7 +661,7 @@ class PaperTrader:
                     security_id      = str(item.get("security_id") or ""),
                     opt_segment      = item.get("opt_segment", "NSE_FNO"),
                     entry_time       = entry_time,
-                    entry_px         = float(item["entry_px"]),
+                    entry_px         = _ep,
                     lot_size         = int(item["lot"]),
                     cost_rs          = float(item["cost_rs"]),
                     profit_target_rs = float(item.get("profit_target_rs", trader.profit_target_rs)),
@@ -635,12 +678,51 @@ class PaperTrader:
                     quality          = str(item.get("quality",            "")),
                     rvol             = float(item.get("rvol",             0.0)),
                     spread_pct       = float(item.get("spread_pct",       0.0)),
+                    # H-2: previously-missing fields — now fully restored
+                    signal_id               = str(item.get("signal_id",   "") or ""),
+                    trade_id                = str(item.get("trade_id",    "") or ""),
+                    entry_fill              = _ef  if _ef  > 0 else _ep,
+                    entry_ask_recorded      = _ear if _ear > 0 else (_ef if _ef > 0 else _ep),
+                    execution_quality       = str(item.get("execution_quality", ExecutionQuality.LTP_ONLY)),
+                    n_lots                  = int(item.get("n_lots", 1) or 1),
+                    is_index_trade          = bool(item.get("is_index_trade", False)),
+                    index_budget_rs         = float(item.get("index_budget_rs",          0.0) or 0.0),
+                    planned_risk_rs         = float(item.get("planned_risk_rs",          0.0) or 0.0),
+                    planned_net_risk_rs     = float(item.get("planned_net_risk_rs",      0.0) or 0.0),
+                    risk_budget_rs          = float(item.get("risk_budget_rs",           0.0) or 0.0),
+                    signal_stop_px          = float(item.get("signal_stop_px",           0.0) or 0.0),
+                    risk_cap_stop_px        = float(item.get("risk_cap_stop_px",         0.0) or 0.0),
+                    estimated_entry_costs_rs= float(item.get("estimated_entry_costs_rs", 0.0) or 0.0),
+                    # Order flow at entry
+                    of_verdict = str(item.get("of_verdict", "UNKNOWN") or "UNKNOWN"),
+                    of_score   = float(item.get("of_score", 0.0) or 0.0),
                 )
                 trader.positions.append(pos)
             except (KeyError, ValueError, TypeError):
                 continue   # skip corrupted entry; better to miss a position than crash
         if trader.positions:
             trader.log(f"  📋 PAPER RECOVERY: restored {len(trader.positions)} open position(s) from {path.name}")
+
+        # H-1: restore stop-cooldown state so rapid-reentry is still blocked after restart
+        for key_str, ts_str in state.get("stop_cooldowns", {}).items():
+            try:
+                parts = key_str.split(":", 1)
+                if len(parts) != 2:
+                    continue
+                key = (parts[0], parts[1])
+                ts  = pd.Timestamp(ts_str)
+                ts  = ts if ts.tzinfo is not None else ts.tz_localize(IST)
+                ts  = ts.tz_convert(IST)
+                # Only restore future cooldowns (past ones are expired anyway)
+                if ts > pd.Timestamp.now(tz=IST):
+                    trader._stop_cooldown_until[key] = ts
+            except (ValueError, TypeError, AttributeError):
+                continue
+        if trader._stop_cooldown_until:
+            trader.log(
+                f"  📋 PAPER RECOVERY: restored {len(trader._stop_cooldown_until)} "
+                f"stop-cooldown(s) from previous session"
+            )
 
         # Restore today's closed trades from journal CSV so summary() shows correct trade counts
         # after a restart. Capital and P&L totals are already restored from the JSON above;
@@ -898,9 +980,14 @@ class PaperTrader:
         first_seen = self._pending[key]
         sig = active.get(key)
         if sig is None:
+            self._clear_skip_cache(key)   # signal gone — reset skip-log cache
             return PendingSignalState.FADED_BEFORE_OPT
         if sig.option is None:
-            if (now - first_seen).total_seconds() > self.cfg.paper_pending_timeout_s:
+            # Ensure tz-awareness before arithmetic (defensive: should always be tz-aware)
+            if first_seen.tzinfo is None:
+                first_seen = first_seen.tz_localize(IST)
+            _now = now if now.tzinfo is not None else pd.Timestamp(now, tz=IST)
+            if (_now - first_seen).total_seconds() > self.cfg.paper_pending_timeout_s:
                 return PendingSignalState.TIMED_OUT
             return PendingSignalState.AWAITING_OPTION
         return PendingSignalState.ENTERED
@@ -1230,7 +1317,9 @@ class PaperTrader:
                         and sig.opt_quality != OptionQuality.BUYER_TRAP
                         and sig.ev.rvol >= MIN_RVOL
                         and sig.rank >= MIN_RANK):
-                    self._pending[key] = now   # tz-aware timestamp from the caller
+                    # Always store a tz-aware timestamp to prevent tz-naive/aware arithmetic crash.
+                    _ts = now if now.tzinfo is not None else pd.Timestamp(now, tz=IST)
+                    self._pending[key] = _ts   # tz-aware timestamp from the caller
                 continue
             if sig.opt_quality == OptionQuality.BUYER_TRAP:        continue
             if sig.ev.rvol < MIN_RVOL:                             continue
@@ -1493,6 +1582,12 @@ class PaperTrader:
         lot       = opt["lot"]          # contract lot size
         entry_ask = opt["entry"]        # ask price from option plan
 
+        # L-4: read per-trade thresholds from cfg (with backward-compat fallback to module constants)
+        _min_rank      = getattr(self.cfg, "paper_min_rank",      MIN_RANK)
+        _min_rvol      = getattr(self.cfg, "paper_min_rvol",      MIN_RVOL)
+        _min_entry_px  = getattr(self.cfg, "paper_min_entry_px",  MIN_ENTRY_PX)
+        _min_stop_pct  = getattr(self.cfg, "paper_min_stop_pct",  MIN_STOP_PCT)
+
         # 0a. Signal deduplication (FIRST gate)
         signal_id = getattr(sig, "signal_id", "") or ""
         if signal_id and self._signal_registry.is_consumed(signal_id):
@@ -1510,9 +1605,12 @@ class PaperTrader:
         # 0a2. Buyer-trap check — also enforced defensively inside _open()
         # so it fires even when called directly (bypassing _rank_signals).
         if sig.opt_quality == OptionQuality.BUYER_TRAP:
-            self.log(
+            _sig_key = (sig.side, sig.stock.symbol)
+            self._skip_log(
+                _sig_key, "BUYER_TRAP",
                 f"  PAPER SKIP [BUYER_TRAP]  {sig.side} {sig.stock.symbol}"
-                f"  — option below its session VWAP (institutional selling)"
+                f"  — option below its session VWAP (institutional selling)",
+                now,
             )
             self._signal_registry.add_audit(
                 signal_id, sig.stock.symbol, sig.side,
@@ -1541,11 +1639,14 @@ class PaperTrader:
             if _vwap_known:
                 _allowed = (OptionQuality.ABOVE_VWAP, OptionQuality.SHORT_COVERING_BLAST)
                 if sig.opt_quality not in _allowed:
-                    self.log(
+                    _sig_key = (sig.side, sig.stock.symbol)
+                    self._skip_log(
+                        _sig_key, "NO_OPT_QUALITY",
                         f"  PAPER SKIP [NO_OPT_QUALITY: quality={sig.opt_quality or 'UNKNOWN'}"
                         f"  option_vwap={_opt_vwap:.2f}]"
                         f"  {sig.side} {sig.stock.symbol}"
-                        f"  — require ABOVE_VWAP or SC_BLAST, got {sig.opt_quality or 'UNKNOWN'}"
+                        f"  — require ABOVE_VWAP or SC_BLAST, got {sig.opt_quality or 'UNKNOWN'}",
+                        now,
                     )
                     self._signal_registry.add_audit(
                         signal_id, sig.stock.symbol, sig.side,
@@ -1553,19 +1654,22 @@ class PaperTrader:
                     return
 
         # 1. Entry fill with configurable slippage
-        # Phase 2 fix: use the live option_ltp as a more current price estimate when
-        # the recorded ask (opt["entry"]) is stale. The option_ltp is refreshed every
-        # 5s from the quote feed while opt["entry"] is set once at attach_options() time.
-        # Only update if live_ltp is significantly higher than the recorded ask (option
-        # has moved against us) and within a 20% bound (prevents unrealistic fills).
-        # We never fill LOWER than the recorded ask — that would understate entry costs.
+        # Bidirectional LTP adjustment: use the live option_ltp as a more current price
+        # estimate when the recorded ask (opt["entry"]) is stale.
+        # • If LTP moved UP > 2%: fill at estimated current ask (conservative for buyer).
+        # • If LTP moved DOWN > 2%: also update fill downward so entry matches the market.
+        #   Without this, a signal that peaked and fell back would enter at a phantom high
+        #   price and immediately stop out on the first LTP check (COROMANDEL bug, Dec 7).
+        # Bounds: cap update at ±20% of recorded ask to prevent bad-data fills.
         live_ltp = getattr(sig, "option_ltp", None)
-        if (live_ltp is not None and live_ltp > MIN_ENTRY_PX
-                and live_ltp > entry_ask * 1.02):        # only update if LTP > ask (option moved up)
-            # Estimate current ask = live_ltp + half-spread (conservative for buyer)
-            half_spread_rs = (opt.get("spread_pct", 0) or 0) / 200.0 * live_ltp
+        half_spread_rs = (opt.get("spread_pct", 0) or 0) / 200.0 * (live_ltp or entry_ask)
+        if (live_ltp is not None and live_ltp > MIN_ENTRY_PX):
             live_ask_est = round(live_ltp + half_spread_rs, 2)
-            if live_ask_est <= entry_ask * 1.20:          # sanity bound: max 20% above recorded ask
+            if live_ltp > entry_ask * 1.02 and live_ask_est <= entry_ask * 1.20:
+                # LTP moved up: fill at higher current ask (upward adjust, as before)
+                entry_ask = live_ask_est
+            elif live_ltp < entry_ask * 0.98 and live_ask_est >= entry_ask * 0.80:
+                # LTP moved down: fill at lower current ask (bidirectional fix)
                 entry_ask = live_ask_est
         slippage_rs_pu = entry_ask * self.cfg.paper_entry_slippage_pct / 100.0
         entry_fill = round(entry_ask + slippage_rs_pu, 2)
@@ -1587,8 +1691,15 @@ class PaperTrader:
         plan_time_str = opt.get("plan_time")
         if plan_time_str:
             try:
-                plan_ts = pd.Timestamp(plan_time_str, tz=IST)
-                opt_ask_age_s = (now - plan_ts).total_seconds()
+                # M-1 fix: handle both IST-aware ISO and UTC naive formats gracefully.
+                # pd.Timestamp(tz_aware_str, tz=X) raises TypeError — use tz_convert instead.
+                plan_ts = pd.Timestamp(plan_time_str)
+                if plan_ts.tzinfo is None:
+                    plan_ts = plan_ts.tz_localize(IST)   # legacy UTC naive → treat as IST (conservative)
+                else:
+                    plan_ts = plan_ts.tz_convert(IST)
+                _now_aware = now if now.tzinfo is not None else pd.Timestamp(now, tz=IST)
+                opt_ask_age_s = (_now_aware - plan_ts).total_seconds()
             except (ValueError, TypeError):
                 pass
 
@@ -1599,11 +1710,14 @@ class PaperTrader:
             eq = ExecutionQuality.LTP_ONLY
         else:
             # Quote is known to be stale — REJECT the entry (Phase 1 fix)
-            self.log(
+            _sig_key = (sig.side, sig.stock.symbol)
+            self._skip_log(
+                _sig_key, "STALE_QUOTE",
                 f"  PAPER SKIP [STALE_QUOTE: {quote_age_s:.0f}s"
                 f" > {self.cfg.paper_max_quote_age_s:.0f}s]"
                 f"  {sig.side} {sig.stock.symbol}"
-                f"  — refusing entry with stale option LTP"
+                f"  — refusing entry with stale option LTP",
+                now,
             )
             self._signal_registry.add_audit(
                 signal_id, sig.stock.symbol, sig.side,
@@ -1688,16 +1802,34 @@ class PaperTrader:
         spread_rs     = (spread_pct / 100.0) * entry_fill
 
         # 6. Viability checks
-        if entry_fill < MIN_ENTRY_PX:
+        if entry_fill < _min_entry_px:
             self._signal_registry.add_audit(
                 signal_id, sig.stock.symbol, sig.side,
                 "REJECTED", EntryRejectionReason.INVALID_OPTION, now=now)
             return
 
-        if stop_dist <= 0 or stop_dist_pct < MIN_STOP_PCT:
-            self.log(
-                f"  PAPER SKIP [STOP_TOO_TIGHT: {stop_dist_pct:.1f}%"
-                f" < {MIN_STOP_PCT}%]  {sig.side} {sig.stock.symbol}"
+        # LTP-below-stop abort
+        if (live_ltp is not None and live_ltp > 0 and live_ltp <= final_stop):
+            _sig_key = (sig.side, sig.stock.symbol)
+            self._skip_log(
+                _sig_key, "LTP_BELOW_STOP",
+                f"  PAPER SKIP [LTP_BELOW_STOP: ltp={live_ltp:.2f} <= stop={final_stop:.2f}]"
+                f"  {sig.side} {sig.stock.symbol}"
+                f"  — LTP already at/below stop; skipping to avoid instant stop-out",
+                now,
+            )
+            self._signal_registry.add_audit(
+                signal_id, sig.stock.symbol, sig.side,
+                "REJECTED", EntryRejectionReason.STOP_TOO_TIGHT, now=now)
+            return
+
+        if stop_dist <= 0 or stop_dist_pct < _min_stop_pct:
+            _sig_key = (sig.side, sig.stock.symbol)
+            self._skip_log(
+                _sig_key, "STOP_TOO_TIGHT",
+                f"  PAPER SKIP [STOP_TOO_TIGHT: {stop_dist_pct:.2f}%"
+                f" < {_min_stop_pct}%]  {sig.side} {sig.stock.symbol}",
+                now,
             )
             self._signal_registry.add_audit(
                 signal_id, sig.stock.symbol, sig.side,
@@ -1705,9 +1837,12 @@ class PaperTrader:
             return
 
         if spread_rs > 0 and stop_dist < spread_rs:
-            self.log(
+            _sig_key = (sig.side, sig.stock.symbol)
+            self._skip_log(
+                _sig_key, "STOP_INSIDE_SPREAD",
                 f"  PAPER SKIP [STOP_TOO_TIGHT: stop inside spread"
-                f" dist={stop_dist:.2f} spread={spread_rs:.2f}]  {sig.side} {sig.stock.symbol}"
+                f" dist={stop_dist:.2f} spread={spread_rs:.2f}]  {sig.side} {sig.stock.symbol}",
+                now,
             )
             self._signal_registry.add_audit(
                 signal_id, sig.stock.symbol, sig.side,
@@ -1715,10 +1850,13 @@ class PaperTrader:
             return
 
         if planned_risk > max_loss_per_trade + 1.0:  # 1 Rs float guard
-            self.log(
+            _sig_key = (sig.side, sig.stock.symbol)
+            self._skip_log(
+                _sig_key, "RISK_BUDGET_EXCEEDED",
                 f"  PAPER SKIP [RISK_BUDGET_EXCEEDED:"
                 f" Rs {planned_risk:.0f} > Rs {max_loss_per_trade:.0f}]"
-                f"  {sig.side} {sig.stock.symbol}"
+                f"  {sig.side} {sig.stock.symbol}",
+                now,
             )
             self._signal_registry.add_audit(
                 signal_id, sig.stock.symbol, sig.side,
@@ -1737,11 +1875,14 @@ class PaperTrader:
         planned_net_risk_rs = round(planned_risk + estimated_entry_costs, 2)
         net_risk_limit = self.cfg.paper_max_net_risk_per_trade_rs
         if net_risk_limit > 0 and planned_net_risk_rs > net_risk_limit + 1.0:
-            self.log(
+            _sig_key = (sig.side, sig.stock.symbol)
+            self._skip_log(
+                _sig_key, "NET_RISK_BUDGET_EXCEEDED",
                 f"  PAPER SKIP [NET_RISK_BUDGET_EXCEEDED:"
                 f" gross Rs {planned_risk:.0f} + costs Rs {estimated_entry_costs:.0f}"
                 f" = net Rs {planned_net_risk_rs:.0f} > limit Rs {net_risk_limit:.0f}]"
-                f"  {sig.side} {sig.stock.symbol}"
+                f"  {sig.side} {sig.stock.symbol}",
+                now,
             )
             self._signal_registry.add_audit(
                 signal_id, sig.stock.symbol, sig.side,
@@ -1751,11 +1892,49 @@ class PaperTrader:
         # 7. Aggregate risk check
         if self.cfg.paper_max_aggregate_risk_rs > 0:
             if self._aggregate_open_risk_rs + planned_risk > self.cfg.paper_max_aggregate_risk_rs:
-                self.log(f"  PAPER SKIP [AGGREGATE_RISK_CAP]  {sig.side} {sig.stock.symbol}")
+                _sig_key = (sig.side, sig.stock.symbol)
+                self._skip_log(
+                    _sig_key, "AGGREGATE_RISK_CAP",
+                    f"  PAPER SKIP [AGGREGATE_RISK_CAP]  {sig.side} {sig.stock.symbol}",
+                    now,
+                )
                 self._signal_registry.add_audit(
                     signal_id, sig.stock.symbol, sig.side,
                     "REJECTED", EntryRejectionReason.AGGREGATE_RISK_CAP, now=now)
                 return
+
+        # 7b. Order flow final confirmation gate ─────────────────────────────────
+        # The order flow state is attached to the LiveSignal by LiveEngine._update_active().
+        # It reflects the CURRENT bid/ask imbalance, volume delta, and OI alignment for
+        # the UNDERLYING FUTURE (not the option) over the last of_window_s seconds.
+        # Only REJECT blocks entry; NEUTRAL and CONFIRM both allow it.
+        if getattr(self.cfg, "of_enabled", True):
+            _of_state = getattr(sig, "order_flow", None)
+            if _of_state is not None:
+                from .orderflow import OrderFlowVerdict
+                _sig_key = (sig.side, sig.stock.symbol)
+                if _of_state.verdict == OrderFlowVerdict.REJECT:
+                    self._skip_log(
+                        _sig_key, "ORDER_FLOW_REJECT",
+                        f"  PAPER SKIP [ORDER_FLOW_REJECT]  {sig.side} {sig.stock.symbol}"
+                        f"  {_of_state.detail}",
+                        now,
+                    )
+                    self._signal_registry.add_audit(
+                        signal_id, sig.stock.symbol, sig.side,
+                        "REJECTED", EntryRejectionReason.ORDER_FLOW_REJECT, now=now)
+                    return
+                # Clear skip cache on CONFIRM so the confirmation gets logged clearly
+                if _of_state.verdict == OrderFlowVerdict.CONFIRM:
+                    self._clear_skip_cache(_sig_key)
+                    self.log(
+                        f"  ✅ ORDER FLOW CONFIRMS {sig.side} {sig.stock.symbol}"
+                        f"  score {_of_state.score:+.2f}"
+                        f"  book={_of_state.book_score:+.2f}"
+                        f"  Δvol={_of_state.delta_score:+.2f}"
+                        f"  OI={_of_state.oi_score:+.2f}"
+                        f"  ({_of_state.n_samples} polls over {_of_state.window_s:.0f}s)"
+                    )
 
         # 8. Create unique trade ID
         trade_id = (
@@ -1829,6 +2008,9 @@ class PaperTrader:
             quality    = str(sig.opt_quality),
             rvol       = round(sig.ev.rvol, 2),
             spread_pct = round(spread_pct, 2),
+            # Order flow snapshot — record the state that cleared this entry
+            of_verdict = getattr(getattr(sig, "order_flow", None), "verdict", "UNKNOWN"),
+            of_score   = round(getattr(getattr(sig, "order_flow", None), "score", 0.0), 3),
         )
 
         # 9b. Write entry checkpoint (crash-safe: if we crash after this but before
@@ -2006,6 +2188,12 @@ class PaperTrader:
                 f"{trail_note}"
             )
         self.positions.clear()
+        # M-2 fix: write state immediately after all closes so there is no crash window
+        # between close_all() and the caller's paper.write() call.
+        try:
+            self.write(now, active, recent)
+        except Exception as _we:
+            self.log(f"  ! close_all write error (state may be stale): {_we}")
 
     # ── dashboard output ──────────────────────────────────────────────────────────
     def summary(self, now: pd.Timestamp, active: dict, recent: list) -> dict:
@@ -2024,8 +2212,8 @@ class PaperTrader:
                 "symbol"             : pos.symbol,
                 "contract"           : pos.contract_name,
                 "entry_px"           : round(pos.entry_px, 2),
-                "entry_ask_recorded" : round(pos.entry_ask_recorded, 2) if pos.entry_ask_recorded else None,
-                "entry_fill"         : round(pos.entry_fill, 2) if pos.entry_fill else round(pos.entry_px, 2),
+                "entry_ask_recorded" : round(pos.entry_ask_recorded, 2) if pos.entry_ask_recorded > 0 else None,
+                "entry_fill"         : round(pos.entry_fill, 2) if pos.entry_fill > 0 else round(pos.entry_px, 2),
                 "ltp"                : round(ltp, 2) if ltp else None,
                 "lot"                : pos.lot_size,
                 "n_lots"             : pos.n_lots,
@@ -2053,6 +2241,21 @@ class PaperTrader:
                 "trail_count"      : pos.trail_count,
                 "rvol"             : round(pos.rvol, 2),
                 "spread_pct"       : round(pos.spread_pct, 2),
+                # H-2 fix: previously-missing fields needed for full restart recovery
+                "signal_id"               : pos.signal_id or "",
+                "trade_id"                : pos.trade_id or "",
+                "entry_fill"              : round(pos.entry_fill, 2) if pos.entry_fill > 0 else round(pos.entry_px, 2),
+                "entry_ask_recorded"      : round(pos.entry_ask_recorded, 2) if pos.entry_ask_recorded > 0 else None,
+                "is_index_trade"          : pos.is_index_trade,
+                "index_budget_rs"         : pos.index_budget_rs,
+                "planned_risk_rs"         : round(pos.planned_risk_rs, 2),
+                "planned_net_risk_rs"     : round(pos.planned_net_risk_rs, 2),
+                "risk_budget_rs"          : round(pos.risk_budget_rs, 2),
+                "signal_stop_px"          : round(pos.signal_stop_px, 2),
+                "risk_cap_stop_px"        : round(pos.risk_cap_stop_px, 2),
+                "estimated_entry_costs_rs": round(pos.estimated_entry_costs_rs, 2),
+                "of_verdict"              : str(pos.of_verdict),
+                "of_score"                : round(pos.of_score, 3),
             }
             if pos.is_trailing:
                 item["locked_profit_note"] = f"Rs {int(pos.locked_pnl_rs):,} locked"
@@ -2154,6 +2357,11 @@ class PaperTrader:
             # Signal deduplication stats (Phase 2)
             "signal_dedup"       : self._signal_registry.stats(),
             "daily_net_pnl_rs"   : round(self._daily_net_pnl_rs, 2),
+            # H-1 fix: persist stop-cooldown state so restarts don't re-enter stopped signals
+            "stop_cooldowns"     : {
+                f"{k[0]}:{k[1]}": v.isoformat()
+                for k, v in self._stop_cooldown_until.items()
+            },
         }
 
     def write(self, now: pd.Timestamp, active: dict, recent: list) -> None:
@@ -2179,10 +2387,14 @@ class PaperTrader:
                 prior = list(csv.DictReader(f))
         prior_other = [r for r in prior if r.get("date") != today_str]
 
-        running_pnl = sum(float(r.get("pnl_rs", 0)) for r in prior_other)
+        # M-3 fix: use net P&L (after costs) for running totals — consistent with dashboard figures
+        running_pnl = sum(
+            float(r.get("net_pnl_rs") or r.get("pnl_rs") or 0)
+            for r in prior_other
+        )
         rows: list[dict] = []
         for pos in sorted(self.closed, key=lambda p: p.entry_time):
-            running_pnl += pos.pnl_rs
+            running_pnl += pos.net_pnl_rs   # net, not gross
             rows.append({
                 "trade_id"            : pos.trade_id or f"legacy_{pos.entry_time.strftime('%H%M%S')}_{pos.symbol}",
                 "date"                : today_str,
@@ -2192,8 +2404,8 @@ class PaperTrader:
                 "side"                : pos.side,
                 "symbol"              : pos.symbol,
                 "contract"            : pos.contract_name,
-                "entry_ask_recorded"  : f"{pos.entry_ask_recorded:.2f}" if pos.entry_ask_recorded else "",
-                "entry_fill"          : f"{pos.entry_fill:.2f}" if pos.entry_fill else f"{pos.entry_px:.2f}",
+                "entry_ask_recorded"  : f"{pos.entry_ask_recorded:.2f}" if pos.entry_ask_recorded > 0 else "",
+                "entry_fill"          : f"{pos.entry_fill:.2f}" if pos.entry_fill > 0 else f"{pos.entry_px:.2f}",
                 "exit_fill"           : f"{pos.exit_fill:.2f}" if pos.exit_fill else (f"{pos.exit_px:.2f}" if pos.exit_px else ""),
                 "entry_px"            : f"{pos.entry_px:.2f}",
                 "exit_px"             : f"{pos.exit_px:.2f}" if pos.exit_px is not None else "",
@@ -2229,6 +2441,8 @@ class PaperTrader:
                 "risk_cap_stop_px": f"{pos.risk_cap_stop_px:.2f}",
                 "n_lots"          : pos.n_lots,
                 "is_index_trade"  : "1" if pos.is_index_trade else "0",
+                "of_verdict"      : str(pos.of_verdict),
+                "of_score"        : f"{pos.of_score:.3f}",
             })
 
         with path.open("w", newline="") as f:

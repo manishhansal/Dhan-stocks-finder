@@ -29,6 +29,7 @@ import pandas as pd
 from .config import Config
 from .dhan_client import IST, DhanAuthError, DhanClient, DhanError
 from .mood import Mood, _label, fetch_index, smoothed_mood
+from .orderflow import OrderFlowAnalyzer, OrderFlowState, OrderFlowVerdict
 from .option_plan import pick_option
 from .frames import fetch_frame
 from .optionchain import chain_view, pick_expiry
@@ -390,6 +391,8 @@ class LiveSignal:
     ce_directional_factor: float = 0.0   # CE-specific OI quality: -1..+1
     pe_directional_factor: float = 0.0   # PE-specific OI quality: -1..+1
     source: SignalSourceType = SignalSourceType.FORMING_CANDLE   # live engine always uses forming candle
+    # Order flow state — updated each poll; None until the first verdict is computed
+    order_flow: "OrderFlowState | None" = None
 
 
 def underlying_plan(side: str, ltp: float, ctx: Ctx, snaps: deque, now: pd.Timestamp, cfg: Config) -> dict:
@@ -517,6 +520,11 @@ class LiveEngine:
         self._feed = feed   # DhanFeed | None
         # Track subscribed option IDs to avoid re-subscribing on every poll
         self._subscribed_opts: set[tuple[str, str]] = set()
+        # Order flow analysers — one per instrument, fed from every ingest() call
+        from .orderflow import OrderFlowAnalyzer
+        self._of: dict[str, OrderFlowAnalyzer] = {
+            u.symbol: OrderFlowAnalyzer(cfg, u.symbol) for u in universe
+        }
 
     # -- candles ------------------------------------------------------------------------------
     def _fetch_frame(self, st: FnoStock, now: pd.Timestamp) -> None:
@@ -574,7 +582,14 @@ class LiveEngine:
                 or (bar > self.round_bar and now - bar >= pd.Timedelta(seconds=8))):
             self.round_bar = bar
             queued = set(self.queue)
-            self.queue.extend(u.symbol for u in self.universe if u.symbol not in queued)
+            # L-9: cap the queue at 2× universe size to prevent unbounded backlog
+            # under sustained load (a previous bar's symbols may still be in-flight).
+            _cap = max(len(self.universe) * 2, 100)
+            new_symbols = [u.symbol for u in self.universe if u.symbol not in queued]
+            if len(self.queue) + len(new_symbols) <= _cap:
+                self.queue.extend(new_symbols)
+            elif len(self.queue) < _cap:
+                self.queue.extend(new_symbols[:_cap - len(self.queue)])
         deadline = time.monotonic() + budget_s
         while self.queue and time.monotonic() < deadline:
             sym = self.queue.popleft()
@@ -640,6 +655,9 @@ class LiveEngine:
             buf.append((now, q.ltp, q.volume, q.oi))
             while buf and buf[0][0] < keep:
                 buf.popleft()
+            # Feed the order flow analyser with every live quote
+            if u.symbol in self._of:
+                self._of[u.symbol].update(now, q.ltp, q.buy_qty, q.sell_qty, q.volume, q.oi)
         for sig in self._tracked():
             if sig.option and sig.option.get("security_id") is not None:
                 seg = data.get(sig.option.get("segment", "NSE_FNO")) or {}
@@ -688,6 +706,7 @@ class LiveEngine:
                 LivePositionStatus.STOPPED, LivePositionStatus.T2_HIT, LivePositionStatus.BREAKEVEN):
             return
         if ltp >= o["t2"]:
+            sig.t1_latch = T1Latch.LATCHED   # L-1: ensure latch is set when jumping straight to T2
             sig.status = LivePositionStatus.T2_HIT
         elif sig.t1_latch == T1Latch.LATCHED and ltp <= o["entry"]:
             sig.status = LivePositionStatus.BREAKEVEN
@@ -785,6 +804,9 @@ class LiveEngine:
                                      plan=underlying_plan(ev.side, q.ltp, ctx, self.snaps[u.symbol], now, cfg), ev=ev,
                                      signal_id=str(_uuid.uuid4()))   # new lifecycle → new stable ID
                 self.active[key] = sig
+                # L-10: write DETECTED event the first time a signal enters the active dict
+                if prior is None:   # genuine new detection (not a revival)
+                    _write_signal_event_safe(sig, "DETECTED", now)
                 # Critical fix: a prior "no liquid strike" should not permanently block a stock.
                 # Remove it from dropped so attach_options re-attempts a fresh option lookup
                 # when liquidity improves later in the session.
@@ -803,9 +825,23 @@ class LiveEngine:
                     sig.ce_directional_factor = ctx.base.ce_directional_factor
                 else:
                     sig.pe_directional_factor = ctx.base.pe_directional_factor
+            # Update order flow state for this active signal (cheapest: reuse analyser)
+            of_analyser = self._of.get(u.symbol)
+            if of_analyser is not None:
+                sig.order_flow = of_analyser.verdict(ev.side)
         for key, sig in list(self.active.items()):
             if self._confirmation_state(key) == SignalConfirmationState.DROPPED:
                 del self.active[key]
+                # L-2: unsubscribe the option from the WS feed when the signal fades
+                if sig.option and self._feed is not None:
+                    old_sub = (sig.option.get("segment", "NSE_FNO"),
+                               str(sig.option.get("security_id", "")))
+                    if old_sub in self._subscribed_opts:
+                        self._subscribed_opts.discard(old_sub)
+                        try:
+                            self._feed.remove_subscriptions({old_sub})
+                        except Exception:
+                            pass   # best-effort; Dhan WS may not support unsubscribe
                 if sig.option:                                   # only shown signals go to "recent"
                     sig.ended = now
                     if sig.status == LivePositionStatus.ACTIVE:
@@ -839,14 +875,22 @@ class LiveEngine:
             except DhanError as e:
                 print(f"  ! chain {sig.stock.symbol}: {e}", file=sys.stderr)
                 continue
+            except Exception as e:
+                # M-5: catch unexpected errors (KeyError in pick_option, etc.) — never crash the loop
+                import traceback as _tb
+                print(f"  ! chain {sig.stock.symbol}: unexpected {type(e).__name__}: {e}", file=sys.stderr)
+                _tb.print_exc(file=sys.stderr)
+                continue
             opt = pick_option(data, sig.side, sig.plan["risk"], st.lot_size, expiry, self.cfg, early=sig.ev.opening)
             if opt is not None:
                 opt["segment"], opt["instrument"] = st.opt_segment, st.opt_instrument
-                # Phase 2 fix: store the timestamp when the option plan was built.
-                # This enables papertrader._open() to detect and warn on stale opt["entry"].
-                opt["plan_time"] = now.isoformat()
+                opt["plan_time"] = now.isoformat()   # IST-aware ISO timestamp for stale-ask detection
             if opt is None:
                 self.dropped[sig.stock.symbol] = "no liquid strike with acceptable reward/risk"
+                # L-5: add dropped signal to recent so dashboard shows it was considered
+                sig.ended = now
+                sig.status = LivePositionStatus.FADED
+                self.recent.insert(0, sig)
                 del self.active[(sig.side, sig.stock.symbol)]
                 continue
             sig.option, sig.chain = opt, chain_view(data, sig.side, self.ctx[sig.stock.symbol].atr, self.cfg)
@@ -908,6 +952,8 @@ class LiveEngine:
                     "oi_1m_chg_pct": round(ev.oi_1m_chg_pct, 3),
                     "oi_5m_chg_pct": round(ev.oi_5m_chg_pct, 3),
                     "oi_acc": round(ev.oi_acc, 3),
+                    # Order flow
+                    "order_flow": sig.order_flow.to_dict() if sig.order_flow else None,
                     }
 
         m = self.mood
@@ -1022,6 +1068,17 @@ class LiveEngine:
 def run_live(client: DhanClient, universe: list[FnoStock], cfg: Config, out_dir: Path, notify=None,
              until: pd.Timestamp | None = None) -> int:
     from .papertrader import PaperTrader
+
+    # C-1: warn when stock option signals are enabled — production backtest shows negative OOS R.
+    # Index-only mode (stock_signals=False) is the only configuration with positive OOS evidence.
+    if cfg.stock_signals:
+        _warn = (
+            "⚠️  STRATEGY WARNING: stock_signals=True is ENABLED.\n"
+            "   Production backtest (IS: -0.093R t=-3.08, OOS: -0.030R t=-1.44) shows negative\n"
+            "   expected value for stock option signals. Consider stock_signals=False (index-only).\n"
+            "   Set cfg.stock_signals=False to suppress stock signals and this warning."
+        )
+        print(_warn, flush=True, file=sys.stderr)
 
     # ── WebSocket feed startup ────────────────────────────────────────────────
     feed = None

@@ -17,7 +17,7 @@ import re
 import sys
 import threading
 import time
-from datetime import datetime, date as _date
+from datetime import datetime, date as _date, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from queue import Empty, Queue
@@ -35,6 +35,15 @@ BACKTEST_ROOT = ROOT / "backtesting"
 REACT_BUILD_DIR = ROOT / "dashboard" / "dist"
 IST = ZoneInfo("Asia/Kolkata")
 _FILE_RE = re.compile(r"signals_(\d{8})_(\d{4}|\d{6})\.json$")
+
+# ---------------------------------------------------------------------------
+# build_state() cache — avoids re-scanning 1000s of files on every HTTP request
+# Invalidated when paper_trades.json or live_state.json changes (mtime), or after
+# _STATE_TTL_S seconds have elapsed since the last build.
+# ---------------------------------------------------------------------------
+_BUILD_STATE_CACHE: dict = {}   # "state" -> (result, monotonic_ts, (pt_mtime, ls_mtime))
+_BUILD_STATE_LOCK = threading.Lock()
+_STATE_TTL_S: float = 2.0      # Always rebuild after 2 s even if files haven't changed
 
 
 def _read_json(p: Path) -> dict | None:
@@ -60,13 +69,67 @@ def journal_stats(rows: list[dict]) -> dict:
 
 def build_state(out_dir: Path = OUT_DIR, log_file: Path = LOG_FILE, now: datetime | None = None) -> dict:
     now = now or datetime.now(IST)
-    files = sorted((p for p in out_dir.glob("signals_*.json") if _FILE_RE.search(p.name)), key=lambda p: p.name)
-    state: dict = {"now": now.strftime("%Y-%m-%d %H:%M:%S"), "has_data": bool(files), "history": [],
+
+    # ── Cache check (mtime + TTL) ─────────────────────────────────────────────
+    def _cache_key() -> tuple:
+        """Key based on modification times of the two files that change most often."""
+        try:
+            pt = (out_dir / "paper_trades.json").stat().st_mtime if (out_dir / "paper_trades.json").exists() else 0.0
+            ls = (out_dir / "live_state.json").stat().st_mtime  if (out_dir / "live_state.json").exists()  else 0.0
+            return (pt, ls)
+        except OSError:
+            return (0.0, 0.0)
+
+    ck = _cache_key()
+    with _BUILD_STATE_LOCK:
+        cached = _BUILD_STATE_CACHE.get(str(out_dir))
+        if cached is not None:
+            result, ts, prev_ck = cached
+            if time.monotonic() - ts < _STATE_TTL_S and ck == prev_ck:
+                return result
+
+    # ── Efficient signal file discovery (day-by-day, never scans full history) ─
+    # Try today first, then work backwards up to 7 calendar days so we always
+    # surface the most recent session even after a weekend or holiday.
+    # Fallback: if still no files found (e.g. replaying old signal dirs in tests),
+    # do a full glob to catch any date.
+    latest_file: Path | None = None
+    day_compact: str | None = None
+    for days_ago in range(7):
+        d = (now - timedelta(days=days_ago)).strftime("%Y%m%d")
+        day_files = sorted(
+            (p for p in out_dir.glob(f"signals_{d}*.json") if _FILE_RE.search(p.name)),
+            key=lambda p: p.name,
+        )
+        if day_files:
+            latest_file = day_files[-1]
+            day_compact = d
+            break
+
+    # Fallback: full glob across all dates (handles replays and test dirs with old dates)
+    if latest_file is None:
+        all_files = sorted(
+            (p for p in out_dir.glob("signals_*.json") if _FILE_RE.search(p.name)),
+            key=lambda p: p.name,
+        )
+        if all_files:
+            latest_file = all_files[-1]
+            day_compact = _FILE_RE.search(latest_file.name).group(1)
+
+    # Files for the same session day (used to build intra-day history).
+    files: list[Path] = []
+    if day_compact:
+        files = sorted(
+            (p for p in out_dir.glob(f"signals_{day_compact}*.json") if _FILE_RE.search(p.name)),
+            key=lambda p: p.name,
+        )
+
+    state: dict = {"now": now.strftime("%Y-%m-%d %H:%M:%S"), "has_data": bool(latest_file), "history": [],
                    "LONG": [], "SHORT": [], "INDEX": [], "index_watch": [], "mood": None, "dropped": {},
                    "recent": [], "engine": None}
-    if files:
-        latest = _read_json(files[-1]) or {}
-        day = _FILE_RE.search(files[-1].name).group(1)
+    if latest_file:
+        latest = _read_json(latest_file) or {}
+        day = day_compact  # type: ignore[assignment]
         asof = latest.get("asof", "")
         state.update({"asof": asof, "day": f"{day[:4]}-{day[4:6]}-{day[6:]}", "mood": latest.get("mood"),
                       "LONG": latest.get("LONG", []), "SHORT": latest.get("SHORT", []),
@@ -74,7 +137,7 @@ def build_state(out_dir: Path = OUT_DIR, log_file: Path = LOG_FILE, now: datetim
                       "usable": latest.get("usable"), "scanned": latest.get("scanned")})
         # the live engine rewrites live_state.json every poll; prefer it while it is the newest source
         live = out_dir / "live_state.json"
-        if live.exists() and live.stat().st_mtime >= files[-1].stat().st_mtime:
+        if live.exists() and live.stat().st_mtime >= latest_file.stat().st_mtime:
             lj = _read_json(live)
             if lj and lj.get("asof", "")[:10] == state["day"]:
                 latest, asof = lj, lj.get("asof", "")
@@ -115,7 +178,7 @@ def build_state(out_dir: Path = OUT_DIR, log_file: Path = LOG_FILE, now: datetim
                 pass
         state["age_min"] = age
         prev_key = None
-        for p in [p for p in files if _FILE_RE.search(p.name).group(1) == day]:
+        for p in files:  # already filtered to the same session day
             j = _read_json(p) or {}
             m = j.get("mood") or {}
             hhmm = _FILE_RE.search(p.name).group(2)
@@ -157,10 +220,12 @@ def build_state(out_dir: Path = OUT_DIR, log_file: Path = LOG_FILE, now: datetim
             pass
     # ─────────────────────────────────────────────────────────────────────────────
 
-    try:
-        state["log_tail"] = log_file.read_text(errors="replace").splitlines()[-40:]
-    except OSError:
-        state["log_tail"] = []
+    # ── Log tail (seek-based — never loads the full log file into memory) ────────
+    state["log_tail"] = _tail_log(log_file, 40)
+
+    # ── Store in cache ────────────────────────────────────────────────────────
+    with _BUILD_STATE_LOCK:
+        _BUILD_STATE_CACHE[str(out_dir)] = (state, time.monotonic(), ck)
 
     return state
 
@@ -192,8 +257,21 @@ def _mime(ext: str) -> str:
 
 
 def _tail_log(log_file: Path, n: int = 40) -> list[str]:
+    """Return the last *n* lines from *log_file* without loading it into memory.
+
+    Reads at most 32 KB from the end of the file — far cheaper than the
+    previous ``read_text().splitlines()[-n:]`` which loaded the whole file
+    (1.9 GB on this system) for every dashboard request.
+    """
     try:
-        return log_file.read_text(errors="replace").splitlines()[-n:]
+        file_size = log_file.stat().st_size
+        if file_size == 0:
+            return []
+        chunk = min(file_size, 32 * 1024)  # 32 KB is plenty for 40 log lines
+        with log_file.open("rb") as f:
+            f.seek(-chunk, 2)              # seek to `chunk` bytes before EOF
+            data = f.read()
+        return data.decode("utf-8", errors="replace").splitlines()[-n:]
     except OSError:
         return []
 
@@ -239,7 +317,13 @@ def _read_paper_journal(out_dir: Path, session_str: str | None) -> list[dict]:
         return []
 
 
+import re as _re
+
 def _read_signal_history(out_dir: Path, session_str: str) -> dict:
+    # M-8: validate session_str before using in glob to prevent glob-injection attacks
+    if not _re.fullmatch(r"\d{4}-\d{2}-\d{2}", session_str or ""):
+        return {"session_date": session_str, "file_count": 0, "history": [],
+                "error": "invalid date format — expected YYYY-MM-DD"}
     day_compact = session_str.replace("-", "")
     files = sorted(
         (p for p in out_dir.glob(f"signals_{day_compact}*.json") if _FILE_RE.search(p.name)),
@@ -359,14 +443,17 @@ class Handler(BaseHTTPRequestHandler):
     log_file: Path = LOG_FILE
 
     def _send(self, code: int, body: bytes, ctype: str) -> None:
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass   # client closed the connection before we finished — not an error
 
     def _send_json(self, code: int, data: Any) -> None:
         body = json.dumps(data, default=str).encode()
@@ -455,6 +542,7 @@ class Handler(BaseHTTPRequestHandler):
             out = self.out_dir
             last_state_mtime: float = 0.0
             last_paper_mtime: float = 0.0
+            last_live_mtime:  float = 0.0   # M-7: local variable, not instance attr
             tick = 0
 
             def _send_event(event: str, data: dict) -> None:
@@ -513,10 +601,8 @@ class Handler(BaseHTTPRequestHandler):
                 # ── Live trading state SSE event ──────────────────────────────
                 live_state_file = out / "live_trading_state.json"
                 lv_mtime = live_state_file.stat().st_mtime if live_state_file.exists() else 0.0
-                if not hasattr(self, "_last_live_mtime"):
-                    self._last_live_mtime = 0.0  # type: ignore[attr-defined]
-                if lv_mtime != self._last_live_mtime or tick == 1:  # type: ignore[attr-defined]
-                    self._last_live_mtime = lv_mtime  # type: ignore[attr-defined]
+                if lv_mtime != last_live_mtime or tick == 1:   # M-7: use local variable
+                    last_live_mtime = lv_mtime
                     lv = _read_json(live_state_file) or {}
                     if lv:
                         risk = lv.get("risk_summary") or {}
