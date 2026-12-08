@@ -8,11 +8,12 @@ Core Value Research / Dhanvaan signal-quality rules applied here:
 """
 from __future__ import annotations
 
-from datetime import date, datetime, timezone, timedelta
+from datetime import date, datetime
 
 from .config import Config
 from .optionchain import _f
 from .states import OptionOIState
+from .dhan_client import IST
 
 
 def _oi_opt_state(s: float, oi_chg: float) -> OptionOIState:
@@ -49,7 +50,16 @@ def pick_option(data: dict, side: str, risk: float, lot: int, expiry: str, cfg: 
         return None
     s = 1.0 if side == "LONG" else -1.0
     key = "ce" if s > 0 else "pe"
-    rows = sorted(((float(k), v or {}) for k, v in oc.items()), key=lambda kv: kv[0])
+    # Defensive: skip non-numeric strike keys to prevent crashes on malformed data
+    parsed_rows = []
+    for k, v in oc.items():
+        try:
+            parsed_rows.append((float(k), v or {}))
+        except (ValueError, TypeError):
+            continue
+    rows = sorted(parsed_rows, key=lambda kv: kv[0])
+    if not rows:
+        return None
     atm_i = min(range(len(rows)), key=lambda i: abs(rows[i][0] - spot))
     lo, hi = max(0, atm_i - cfg.opt_strike_window), min(len(rows), atm_i + cfg.opt_strike_window + 1)
 
@@ -129,7 +139,13 @@ def pick_option(data: dict, side: str, risk: float, lot: int, expiry: str, cfg: 
 
     typ = "CE" if s > 0 else "PE"
     loss_per_lot = loss * lot
-    lots = int(cfg.risk_per_trade // loss_per_lot) if loss_per_lot > 0 else 0
+    # Use the minimum of signal_lot_budget_rs and risk_per_trade for backward compatibility:
+    # Setting either one alone controls the lot sizing. The canonical field is
+    # signal_lot_budget_rs; risk_per_trade is a backward-compat alias.
+    _budget_a = getattr(cfg, "signal_lot_budget_rs", cfg.risk_per_trade)
+    _budget_b = cfg.risk_per_trade
+    lot_budget = min(_budget_a, _budget_b) if _budget_a and _budget_b else (_budget_a or _budget_b or 5000.0)
+    lots = int(lot_budget // loss_per_lot) if loss_per_lot > 0 else 0
 
     return {
         "name": f"{date.fromisoformat(expiry[:10]):%d %b %Y} {k:g} {typ}",
@@ -139,7 +155,8 @@ def pick_option(data: dict, side: str, risk: float, lot: int, expiry: str, cfg: 
         "ltp": ltp, "bid": bid, "ask": ask, "spread_pct": spread, "oi": oi, "volume": vol,
         "iv": _f(o, "implied_volatility"), "delta": delta, "gamma": gamma, "theta": theta,
         "cost_per_lot": entry * lot, "max_loss_per_lot": loss_per_lot,
-        "lots": lots, "risk_rupees": lots * loss_per_lot, "risk_budget": cfg.risk_per_trade,
+        "lots": lots, "risk_rupees": lots * loss_per_lot,
+        "risk_budget": lot_budget,  # canonical budget used for lot sizing (signal_lot_budget_rs)
         # ── option quality (Dhanvaan / Core Value Research) ──────────────────────
         "oi_opt_state": oi_opt_state,          # OptionOIState: SHORT_COVERING / NEW_SHORT_ENTRY / SHORT_BUILDUP / LONG_UNWINDING
         "oi_session_chg_pct": round(oi_session_chg * 100, 2),  # % change vs prior session
@@ -158,5 +175,5 @@ def pick_option(data: dict, side: str, risk: float, lot: int, expiry: str, cfg: 
             f"option quality: {quality_note}  (OI {oi_opt_state}, session {oi_session_chg*100:+.1f}%)",
         ],
         # L-7: use IST-aware ISO format consistently (matches live.py which also uses IST ISO)
-        "plan_time": datetime.now(tz=timezone(timedelta(hours=5, minutes=30))).isoformat(),
+        "plan_time": datetime.now(tz=IST).isoformat(),
     }
