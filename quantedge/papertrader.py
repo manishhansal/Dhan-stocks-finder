@@ -183,14 +183,17 @@ LOSS_LIMIT_RS     = 1_000.0   # stop loss per trade (Rs) — calibrated on real 
 TRAIL_STEP_RS     =   300.0   # Rs per trailing ratchet step
 MAX_POSITIONS     = 3
 
-# Signal quality gates (applied on top of the live engine's existing gates)
-# L-4: These are the backward-compat defaults; production code now reads from
-# cfg.paper_min_rank, cfg.paper_min_rvol, cfg.paper_min_entry_px, cfg.paper_min_stop_pct
-# so they can be tuned via Config without editing source.
-MIN_RANK           = 55.0    # slightly raised from 50 for quality
-MIN_RVOL           = 1.2
-MAX_SPREAD_PCT     = 3.0
-MIN_OI_LOTS        = 10.0
+# Phase 16 consolidation note:
+# These module-level constants are the PRODUCTION DEFAULTS for quality gates.
+# They are referenced via getattr(self.cfg, "paper_min_rank", MIN_RANK) in _open(),
+# so they serve as backward-compat fallbacks for callers that use Config() without
+# setting these fields. The Config fields (paper_min_rank, paper_min_rvol, etc.)
+# take precedence when explicitly set. Both sources define the same effective values.
+# Do not remove these constants — they are the guaranteed fallback.
+MIN_RANK           = 55.0    # minimum signal rank to enter
+MIN_RVOL           = 1.2     # minimum relative volume at entry
+MAX_SPREAD_PCT     = 3.0     # maximum bid/ask spread as % of mid
+MIN_OI_LOTS        = 10.0    # minimum option OI in lots
 # ── option viability: correct checks for OPTION (not stock) entry ──────────────
 # Root-cause fix: MIN_STOP_PER_UNIT = 3.0 was blocking 42/51 signals because it
 # treats options like stocks.  For options what matters is:
@@ -587,18 +590,33 @@ class PaperTrader:
     # ── shortcuts ────────────────────────────────────────────────────────────────
 
     @classmethod
-    def load(cls, cfg: "Config", out_dir: Path, **kwargs) -> "PaperTrader":
+    def load(cls, cfg: "Config", out_dir: Path, *, session_date: "str | None" = None,
+             **kwargs) -> "PaperTrader":
         """Restore a PaperTrader from a saved paper_trades.json (restart recovery).
 
         Only open positions are restored; closed trades are reloaded from the
         paper journal CSV for performance calculations.  If the JSON file does
         not exist or cannot be parsed the method returns a fresh empty trader.
+
+        Parameters
+        ----------
+        session_date : str | None
+            Override the date (YYYY-MM-DD) used for the stale-position guard.
+            Pass when the caller knows the session date differs from the real
+            wall-clock date (e.g. unit tests with a fixed ``NOW``).
+            Defaults to ``pd.Timestamp.now(tz=IST).strftime("%Y-%m-%d")`` when None.
+            The signal-dedup registry always loads from the real saved session
+            date so consumed-signal records are found regardless of this override.
         """
         trader = cls(cfg, out_dir, **kwargs)
-        # Restore signal registry for today (already initialized in __init__,
-        # just re-create with the same date to pick up persisted consumed signals)
-        _today = pd.Timestamp.now(tz=IST).strftime("%Y-%m-%d")
-        trader._signal_registry = ConsumedSignalRegistry(out_dir, _today, trader.log)
+        _real_today = pd.Timestamp.now(tz=IST).strftime("%Y-%m-%d")
+        # ``_today`` is the reference date for the stale-position guard.
+        # When ``session_date`` is provided (test override), positions whose
+        # entry_time matches ``session_date`` are treated as current-session.
+        _today = session_date if session_date is not None else _real_today
+        # The signal registry ALWAYS uses the real today first; we'll re-create
+        # it with the saved session date below once we know what it is.
+        trader._signal_registry = ConsumedSignalRegistry(out_dir, _real_today, trader.log)
         path = out_dir / "paper_trades.json"
         if not path.exists():
             # No saved state — recover from entry checkpoints if any
@@ -615,6 +633,13 @@ class PaperTrader:
         # contains belongs to a prior day.  Record the loaded values as session-start
         # offsets so _daily_net_pnl_rs correctly shows only today's P&L.
         saved_session_date = state.get("session_date", "")
+
+        # Re-initialise the signal registry using the SAVED session date so that
+        # consumed-signal records (which were written with that date) are correctly
+        # loaded.  This is especially important when ``session_date`` was overridden
+        # (e.g. in tests with a fixed NOW) and differs from _real_today.
+        _registry_date = saved_session_date if saved_session_date else _real_today
+        trader._signal_registry = ConsumedSignalRegistry(out_dir, _registry_date, trader.log)
 
         # Restore running totals
         # Prefer available_capital (net of open-position costs, accurate after Step-4 format upgrade).
@@ -650,6 +675,21 @@ class PaperTrader:
                     hms = item.get("entry_time", "09:15:00")
                     entry_time = pd.Timestamp.now(tz=IST).normalize() + pd.Timedelta(
                         hours=int(hms[:2]), minutes=int(hms[3:5]), seconds=int(hms[6:8]))
+
+                # Intraday system: positions NEVER carry over to a new trading day.
+                # If the entry date is not today, return its cost to available capital
+                # and skip — the exchange has already settled/expired it overnight.
+                entry_date = entry_time.strftime("%Y-%m-%d")
+                if entry_date != _today:
+                    cost = float(item.get("cost_rs", 0.0))
+                    trader.capital += cost
+                    trader.log(
+                        f"  ⚠ STALE POSITION SKIPPED: {item.get('side')} {item.get('symbol')}"
+                        f" from {entry_date} (not today {_today})"
+                        f" — returning Rs {cost:,.0f} to available capital"
+                    )
+                    continue
+
                 phase = PaperPhase(item.get("phase", "ACTIVE"))
                 _ep  = float(item["entry_px"])
                 _ef  = float(item.get("entry_fill",         0.0) or 0.0)
