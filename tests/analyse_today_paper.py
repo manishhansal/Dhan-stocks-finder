@@ -5,7 +5,21 @@ For each trade:
   - What actually happened (bar-by-bar)
   - Why it won or lost
   - P&L contribution
+
+IMPORTANT: This script reads from the production out/ directory.
+Run only interactively: python3 tests/analyse_today_paper.py
+DO NOT run this script in automated tests or CI — it accesses production data.
 """
+# Phase 16: Guard against accidental automated execution
+import os
+_AUTOMATED = os.environ.get("CI") or os.environ.get("PYTEST_CURRENT_TEST")
+if _AUTOMATED:
+    raise SystemExit(
+        "analyse_today_paper.py: Refusing to run in automated context. "
+        "This script reads from production out/ directory. "
+        "Run only interactively."
+    )
+
 import csv
 import json
 from pathlib import Path

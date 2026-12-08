@@ -10,6 +10,11 @@ For every loss_limit_rs in [500, 1000, 1500, 2000, 2500, signal_delta], simulate
 KEY INSIGHT: stop = entry - loss_limit / lot creates different % distances for different options.
 We want: wide enough to avoid bid-ask noise, tight enough to cap real losses.
 """
+# Phase 16: Guard against accidental automated execution
+import os as _os_guard
+if _os_guard.environ.get("CI") or _os_guard.environ.get("PYTEST_CURRENT_TEST"):
+    raise SystemExit("optimal_stop_analysis.py: Refusing to run in automated context. Run only interactively.")
+
 from __future__ import annotations
 import csv, json
 from pathlib import Path

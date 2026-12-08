@@ -1,4 +1,19 @@
-"""Enumerate today's live-engine signal files to show what paper trading had to work with."""
+"""Enumerate today's live-engine signal files to show what paper trading had to work with.
+
+IMPORTANT: This script reads from the production out/ directory.
+Run only interactively: python3 tests/check_today_signals.py
+DO NOT run this script in automated tests or CI — it accesses production data.
+"""
+# Phase 16: Guard against accidental automated execution
+import os
+_AUTOMATED = os.environ.get("CI") or os.environ.get("PYTEST_CURRENT_TEST")
+if _AUTOMATED:
+    raise SystemExit(
+        "check_today_signals.py: Refusing to run in automated context. "
+        "This script reads from production out/ directory. "
+        "Run only interactively."
+    )
+
 import json
 from pathlib import Path
 

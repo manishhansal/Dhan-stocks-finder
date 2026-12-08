@@ -24,7 +24,6 @@ Design goals
 from __future__ import annotations
 
 import csv
-import fcntl
 import hashlib
 import json
 import os
@@ -35,6 +34,19 @@ from typing import Any
 import pandas as pd
 
 from .dhan_client import IST
+
+# fcntl is Unix-only. Import it when available; fall back to a no-op on Windows.
+try:
+    import fcntl as _fcntl
+    def _flock(f, op):       # type: ignore[override]
+        _fcntl.flock(f, op)
+    _FLOCK_EX = _fcntl.LOCK_EX
+    _FLOCK_UN = _fcntl.LOCK_UN
+except ImportError:  # Windows
+    def _flock(f, op):  # noqa: F811
+        pass  # no-op; Windows doesn't support fcntl
+    _FLOCK_EX = 0
+    _FLOCK_UN = 0
 
 SCHEMA_VERSION = "3.0"
 _REPORTS_ROOT: Path | None = None  # set once via init()
@@ -119,12 +131,12 @@ class _EventLog:
         # Use file locking so concurrent writers don't corrupt the JSONL
         with self.path.open("a") as f:
             try:
-                fcntl.flock(f, fcntl.LOCK_EX)
+                _flock(f, _FLOCK_EX)
                 f.write(json.dumps(record, default=str) + "\n")
                 f.flush()
                 os.fsync(f.fileno())
             finally:
-                fcntl.flock(f, fcntl.LOCK_UN)
+                _flock(f, _FLOCK_UN)
         if event_id:
             self._seen.add(event_id)
         return True

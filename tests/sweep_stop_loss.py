@@ -7,6 +7,11 @@ and compare the outcomes. This gives HONEST numbers because:
 
 Usage: python3 tests/sweep_stop_loss.py
 """
+# Phase 16: Guard against accidental automated execution
+import os as _os_guard
+if _os_guard.environ.get("CI") or _os_guard.environ.get("PYTEST_CURRENT_TEST"):
+    raise SystemExit("sweep_stop_loss.py: Refusing to run in automated context. Run only interactively.")
+
 from __future__ import annotations
 import os, sys
 from pathlib import Path

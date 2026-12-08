@@ -1,5 +1,10 @@
 """Quick verification script: checks that live_state.json and paper_trades.json
 contain all new fields introduced by the three-blocker fix."""
+# Phase 16: Guard against accidental automated execution
+import os as _os_guard
+if _os_guard.environ.get("CI") or _os_guard.environ.get("PYTEST_CURRENT_TEST"):
+    raise SystemExit("check_live_output.py: Refusing to run in automated context. Run only interactively.")
+
 import json
 from pathlib import Path
 

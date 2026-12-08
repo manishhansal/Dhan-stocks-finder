@@ -166,14 +166,8 @@ class TradeOpportunityScorer:
         # 4. 15m trend alignment bonus (0 or 10)
         # ctx.base.feats has the ZLEMA slope; use it as a rough alignment check
         trend_bonus = 0.0
-        ctx = None
-        try:
-            engine = getattr(sig, "_engine", None)
-            if engine:
-                ctx = engine.ctx.get(sig.stock.symbol)
-        except Exception:
-            pass
-        # Approximate from activity components (speed component is a proxy for momentum)
+        # 15m trend alignment bonus: use live velocity as the best available proxy
+        # (the engine reference is unavailable at scoring time).
         if ev.vel > 0 and s > 0:
             trend_bonus = 10.0
         elif ev.vel < 0 and s < 0:

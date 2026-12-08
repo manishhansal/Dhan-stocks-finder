@@ -142,7 +142,7 @@ def build_ctx(stock: FnoStock, df: pd.DataFrame, cfg: Config, now: pd.Timestamp,
     if cfg.use_15m_filter and df15 is not None and not df15.empty:
         bar15 = pd.Timedelta(minutes=15)
         mins15 = df15.index.hour * 60 + df15.index.minute
-        d15 = df15[(df15.index + bar15 <= now) & (mins15 >= SESSION_MIN) & (mins15 <= LAST_BAR_MIN)]
+        d15 = df15[(df15.index + bar15 <= now) & (mins15 >= sess_min) & (mins15 <= LAST_BAR_MIN)]
         if len(d15) >= cfg.m15_ema_slow + 1:
             ef15 = d15.close.ewm(span=cfg.m15_ema_fast, adjust=False).mean()
             es15 = d15.close.ewm(span=cfg.m15_ema_slow, adjust=False).mean()
@@ -1287,8 +1287,9 @@ def run_live(client: DhanClient, universe: list[FnoStock], cfg: Config, out_dir:
             print(paper.render_heartbeat(now, eng.active, eng.recent), flush=True)
             print(f"{now:%H:%M:%S} live engine: reached {end:%H:%M}, stopping new signals.", flush=True)
             return 0
-        if now.hour * 60 + now.minute < SESSION_MIN:
-            time.sleep(min(30.0, (now.normalize() + pd.Timedelta(minutes=SESSION_MIN) - now).total_seconds() + 1))
+        sess_min_live = cfg.session_open.hour * 60 + cfg.session_open.minute
+        if now.hour * 60 + now.minute < sess_min_live:
+            time.sleep(min(30.0, (now.normalize() + pd.Timedelta(minutes=sess_min_live) - now).total_seconds() + 1))
             continue
         if eng.poll(now):
             passing = eng.evaluate_all(now)

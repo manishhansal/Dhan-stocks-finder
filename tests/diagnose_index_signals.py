@@ -7,6 +7,11 @@ index-specific thresholds against the stock thresholds.
 
 Run:  python3 tests/diagnose_index_signals.py
 """
+# Phase 16: Guard against accidental automated execution
+import os as _os_guard
+if _os_guard.environ.get("CI") or _os_guard.environ.get("PYTEST_CURRENT_TEST"):
+    raise SystemExit("diagnose_index_signals.py: Refusing to run in automated context. Run only interactively.")
+
 from __future__ import annotations
 import os
 import sys

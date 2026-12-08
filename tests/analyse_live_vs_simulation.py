@@ -4,6 +4,11 @@ The live paper trader ran during market hours using real-time WebSocket/REST quo
 The --paper-report simulation reads the saved signal files and replays them against
 historical option OHLC candles — it uses a different entry/exit/capital logic.
 """
+# Phase 16: Guard against accidental automated execution
+import os as _os_guard
+if _os_guard.environ.get("CI") or _os_guard.environ.get("PYTEST_CURRENT_TEST"):
+    raise SystemExit("analyse_live_vs_simulation.py: Refusing to run in automated context. Run only interactively.")
+
 import csv
 import json
 from pathlib import Path

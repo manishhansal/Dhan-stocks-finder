@@ -5,6 +5,11 @@ For every filled trade from the paper_report, compare:
   signal_stop  = opt["stop"]       (what option_plan.py calculated: delta × underlying risk)
   stop_pct     = stop_distance / entry × 100%
 """
+# Phase 16: Guard against accidental automated execution
+import os as _os_guard
+if _os_guard.environ.get("CI") or _os_guard.environ.get("PYTEST_CURRENT_TEST"):
+    raise SystemExit("diagnose_paper_stops.py: Refusing to run in automated context. Run only interactively.")
+
 import json
 from pathlib import Path
 import pandas as pd

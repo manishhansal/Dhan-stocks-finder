@@ -460,10 +460,9 @@ def _run_live_engine(client: DhanClient, universe: list[FnoStock], cfg: Config,
             time.sleep(delay_s)
             # Reload .env in case credentials were refreshed during the downtime.
             _load_dotenv(ENV_PATH, override=True)
-            import os as _os
             client.set_credentials(
-                _os.getenv("DHAN_CLIENT_ID", ""),
-                _os.getenv("DHAN_ACCESS_TOKEN", ""),
+                os.getenv("DHAN_CLIENT_ID", ""),
+                os.getenv("DHAN_ACCESS_TOKEN", ""),
             )
 
     print(
