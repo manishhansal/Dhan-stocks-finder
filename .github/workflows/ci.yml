@@ -1,0 +1,232 @@
+name: QuantEdge CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+jobs:
+  # ─────────────────────────────────────────────────────────────────────
+  # Python backend: lint + type check + tests + branch coverage
+  # ─────────────────────────────────────────────────────────────────────
+  backend:
+    name: Backend (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest pytest-cov hypothesis
+
+      - name: Lint with ruff (non-blocking)
+        run: |
+          pip install ruff --quiet
+          ruff check quantedge/ --select=E,W,F --ignore=E501,W503 || true
+
+      - name: Run unit tests with branch coverage
+        run: |
+          python -m pytest tests/ \
+            --cov=quantedge \
+            --cov-branch \
+            --cov-report=term-missing \
+            --cov-report=xml:coverage.xml \
+            -q \
+            --tb=short \
+            -x
+        env:
+          # Ensure no real Dhan API calls are made in CI
+          DHAN_CLIENT_ID: "ci-test-client"
+          DHAN_ACCESS_TOKEN: "ci-test-token"
+
+      - name: Check critical module coverage
+        run: |
+          python - << 'EOF'
+          import json, sys
+          # Parse coverage.xml and check critical modules
+          import xml.etree.ElementTree as ET
+          tree = ET.parse('coverage.xml')
+          root = tree.getroot()
+          
+          critical_modules = {
+              'quantedge/signals.py': 95,
+              'quantedge/option_plan.py': 95,
+              'quantedge/live_risk.py': 90,
+              'quantedge/orderflow.py': 90,
+              'quantedge/states.py': 95,
+          }
+          
+          failures = []
+          for pkg in root.iter('package'):
+              for cls in pkg.iter('class'):
+                  filename = cls.get('filename', '')
+                  for mod, min_pct in critical_modules.items():
+                      if mod in filename:
+                          line_rate = float(cls.get('line-rate', 0)) * 100
+                          if line_rate < min_pct:
+                              failures.append(f"{filename}: {line_rate:.0f}% < {min_pct}% required")
+          
+          if failures:
+              print("COVERAGE FAILURES:")
+              for f in failures:
+                  print(f"  {f}")
+              sys.exit(1)
+          else:
+              print("All critical module coverage checks passed.")
+          EOF
+
+      - name: Upload coverage to Codecov (optional)
+        uses: codecov/codecov-action@v4
+        if: matrix.python-version == '3.12'
+        with:
+          file: coverage.xml
+          fail_ci_if_error: false
+        continue-on-error: true
+
+  # ─────────────────────────────────────────────────────────────────────
+  # JavaScript frontend: type check + tests + build
+  # ─────────────────────────────────────────────────────────────────────
+  frontend:
+    name: Frontend (Node.js)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: dashboard
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript type check
+        run: npm run type-check
+
+      - name: ESLint
+        run: npm run lint
+
+      - name: Run frontend tests
+        run: npm test
+
+      - name: Production build
+        run: npm run build
+
+  # ─────────────────────────────────────────────────────────────────────
+  # Environment isolation check — ensure no test writes to production dirs
+  # ─────────────────────────────────────────────────────────────────────
+  isolation:
+    name: Test Isolation Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install pytest
+
+      - name: Snapshot production files
+        run: |
+          # Record mtime of critical production files before tests
+          python3 -c "
+          import os, json
+          from pathlib import Path
+          dirs = ['out', 'reports', 'backtesting/runs']
+          state = {}
+          for d in dirs:
+              p = Path(d)
+              if p.exists():
+                  for f in p.rglob('*'):
+                      if f.is_file():
+                          state[str(f)] = f.stat().st_mtime
+          Path('/tmp/prod_state.json').write_text(json.dumps(state))
+          print(f'Snapshotted {len(state)} production files')
+          "
+
+      - name: Run tests
+        run: |
+          python3 -m pytest tests/ -q --tb=short
+        env:
+          DHAN_CLIENT_ID: "ci-test-client"
+          DHAN_ACCESS_TOKEN: "ci-test-token"
+
+      - name: Verify no production files modified
+        run: |
+          python3 -c "
+          import json
+          from pathlib import Path
+          before = json.loads(Path('/tmp/prod_state.json').read_text())
+          dirs = ['out', 'reports', 'backtesting/runs']
+          contaminated = []
+          for d in dirs:
+              p = Path(d)
+              if p.exists():
+                  for f in p.rglob('*'):
+                      if f.is_file():
+                          old_mtime = before.get(str(f))
+                          new_mtime = f.stat().st_mtime
+                          if old_mtime is None or new_mtime > old_mtime:
+                              contaminated.append(str(f))
+          if contaminated:
+              print('CONTAMINATION DETECTED:')
+              for f in contaminated:
+                  print(f'  {f}')
+              raise SystemExit(1)
+          else:
+              print('No production files contaminated by tests.')
+          "
+
+  # ─────────────────────────────────────────────────────────────────────
+  # Heavy tests — walk-forward validation and property-based tests
+  # Run on pull requests to main only (not every push)
+  # ─────────────────────────────────────────────────────────────────────
+  validation:
+    name: Validation Tests
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' && github.base_ref == 'main'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install pytest hypothesis
+
+      - name: Run walk-forward and property-based tests
+        run: |
+          python3 -m pytest tests/unit/test_phase9_walkforward.py \
+                            tests/unit/test_property_based.py \
+                            -v --tb=short
+        env:
+          DHAN_CLIENT_ID: "ci-test-client"
+          DHAN_ACCESS_TOKEN: "ci-test-token"
