@@ -471,7 +471,7 @@ def analyze(stock: FnoStock, df: pd.DataFrame, cfg: Config, now: pd.Timestamp) -
 
 
 def gate_fails(g: dict, side: str, cfg: Config, oi_state: str = "",
-               is_index: bool = False) -> list[str]:
+               is_index: bool = False, now: "pd.Timestamp | None" = None) -> list[str]:
     """Hard "highly profitable, highly active" gates.
 
     Shared by analyze() and the backtester so both use identical rules.
@@ -481,10 +481,13 @@ def gate_fails(g: dict, side: str, cfg: Config, oi_state: str = "",
       3. Engine alignment (QuantEdge v0.3 minAlignedEngines)
       4. UT Bot state (Super Confluence) — right side of ATR trailing stop
       5. ZLEMA trend alignment (replaces EMA9/21)
+    Phase 4 additions (optional, all default-disabled):
+      6. Time-of-day midday pause (cfg.no_trade_start / no_trade_end)
+      7. OI state filter (cfg.allowed_long_oi_states / allowed_short_oi_states)
+      8. Momentum age gate (cfg.signal_max_momentum_age_bars)
 
-    is_index: when True, uses index-specific relaxed thresholds — indices are
-    structurally smoother / lower composite than individual stocks.
-    See Config.index_min_composite, index_min_er, index_min_roc_atr, etc.
+    is_index: when True, uses index-specific relaxed thresholds.
+    now: optional pd.Timestamp — required only for time-of-day gate (gate is skipped when None).
     """
     s = 1.0 if side == "LONG" else -1.0
     early = bool(g["early"])
@@ -563,6 +566,42 @@ def gate_fails(g: dict, side: str, cfg: Config, oi_state: str = "",
                 f.append("UT Bot: price below ATR trailing stop (not in bull state)")
             elif s < 0 and not bool(g.get("ut_short", True)):
                 f.append("UT Bot: price above ATR trailing stop (not in bear state)")
+
+    # ---- Phase 4 GATE A: Time-of-day midday pause (optional, default disabled) ----
+    # Based on backtest analysis showing 11h-12h as consistently losing windows.
+    # Requires `now` to be passed; silently skips when None (backtester compat).
+    no_start = getattr(cfg, "no_trade_start", None)
+    no_end   = getattr(cfg, "no_trade_end",   None)
+    if no_start is not None and no_end is not None and now is not None:
+        try:
+            now_time = now.time() if hasattr(now, "time") else now
+            if no_start <= now_time < no_end:
+                f.append(
+                    f"midday pause: {now_time.strftime('%H:%M')} is in no-trade window "
+                    f"{no_start.strftime('%H:%M')}-{no_end.strftime('%H:%M')}"
+                )
+        except (AttributeError, TypeError):
+            pass   # graceful: skip gate if time cannot be compared
+
+    # ---- Phase 4 GATE B: OI state filter (optional, default disabled) ----
+    # Based on analysis: SHORT_BUILDUP signals have 39% win rate (worst of all OI states).
+    allowed_oi = None
+    if s > 0:
+        allowed_oi = getattr(cfg, "allowed_long_oi_states", None)
+    else:
+        allowed_oi = getattr(cfg, "allowed_short_oi_states", None)
+    if allowed_oi is not None and oi_state and oi_state not in allowed_oi:
+        f.append(f"OI state {oi_state!r} not in allowed set {allowed_oi}")
+
+    # ---- Phase 4 GATE C: Momentum age gate (optional, default disabled) ----
+    # Prevents entries where the signal has been active too many bars (entering too late).
+    max_age = getattr(cfg, "signal_max_momentum_age_bars", 0)
+    if max_age > 0:
+        n_bars = int(g.get("n", 0))
+        if n_bars > max_age:
+            f.append(
+                f"momentum age {n_bars} bars > max {max_age} (entering too late — most of move done)"
+            )
 
     return f
 

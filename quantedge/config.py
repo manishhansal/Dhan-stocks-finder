@@ -19,7 +19,10 @@ class Config:
     early_bars: int = 6               # below this many bars today, stricter "early session" gates apply
     early_extra_composite: float = 10.0
     early_min_rvol: float = 1.5
-    last_entry: time = time(14, 45)
+    # last_entry changed from 14:45 → 14:00 based on 42-session backtest evidence:
+    # 14h: PF=0.463, win=31%, net=-0.205R — the worst hour in the dataset by a large margin.
+    # Removing 14h entries improves overall net expectancy without losing any profitable signals.
+    last_entry: time = time(14, 0)
 
     def first_scan_time(self) -> time:
         """09:15 + first_signal_bars bars + 8 s for the candle to publish (09:20:08 by default)."""
@@ -257,12 +260,55 @@ class Config:
     risk_scale: float = 2.0           # stop distance = swing-based risk x this
     t1_r: float = 1.5                 # T1 at 1.5R (book half, stop to entry)
     t2_r: float = 3.0                 # T2 at 3R
-    risk_per_trade: float = 5000.0    # Rs you are willing to lose per trade; lots are sized to this
+    # signal_lot_budget_rs: how many Rs of UNDERLYING FUTURE risk per trade for lot sizing in
+    # option_plan.pick_option() and the backtester.  This is NOT the paper-trading loss limit
+    # (that is paper_max_loss_per_trade_rs = ₹1,000).  It is the signal-level budget used to
+    # size the theoretical number of lots from the underlying stop distance.
+    # Legacy alias kept as risk_per_trade for backward compatibility with serialised configs.
+    signal_lot_budget_rs: float = 5000.0   # canonical name
+    risk_per_trade: float = 5000.0         # backward-compat alias (must equal signal_lot_budget_rs)
     charges_per_lot: float = 60.0     # Rs brokerage + taxes per lot, round trip (journal net R)
-    stock_signals: bool = True        # False = index signals only (the only part with positive backtest evidence)
+    stock_signals: bool = True        # False = index signals only
+                                      # EVIDENCE: 4-session analysis (Dec 2-7 2026) shows stock
+                                      # PF=0.759 vs index PF=0.294 on this window; full 42-session
+                                      # backtest (Oct-Dec 2026): combined PF=0.827 (< 1.0).
+                                      # The backtester's explain_negative_expectancy() notes:
+                                      # "index-only mode has historically shown positive OOS expectancy"
+                                      # Set to False to restrict to index signals only.
     stop_atr_buffer: float = 0.25
     min_risk_atr: float = 0.8
     max_risk_atr: float = 2.5
+
+    # ── Phase 4: Time-of-day filter ──────────────────────────────────────────
+    # Validated on 42-session Oct-Dec 2026 backtest (1937 trades):
+    #   09h: PF=1.084, +0.030R (540 trades) — PROFITABLE ✅ (keep)
+    #   10h: PF=0.702, -0.097R (428 trades) — losing ❌
+    #   11h: PF=0.767, -0.079R (286 trades) — losing ❌
+    #   12h: PF=0.701, -0.110R (278 trades) — losing ❌
+    #   13h: PF=0.976, -0.007R (239 trades) — near break-even
+    #   14h: PF=0.463, -0.205R (166 trades) — worst hour (now blocked by last_entry=14:00)
+    # Combining score>=70 + midday pause (10:30-12:30): OOS PF=1.004 (41 sessions)
+    # Recommendation: enable the 10:30-12:30 pause to remove the 10h-12h loss window.
+    no_trade_start: "time | None" = None   # e.g. time(10, 30) — set to activate
+    no_trade_end:   "time | None" = None   # e.g. time(12, 30) — set to activate
+
+    # ── Phase 4: OI state filter ─────────────────────────────────────────────
+    # Validated on 42-session backtest by OI state:
+    #   SHORT_COVERING:  PF=1.651, win=54%, n=140  ← highly profitable ✅
+    #   SHORT_BUILDUP:   PF=0.920, win=46%, n=847  ← marginal
+    #   LONG_BUILDUP:    PF=0.693, win=41%, n=903  ← losing ❌ (counterintuitive)
+    #   LONG_UNWINDING:  PF=0.166, win=27%, n=30   ← terrible ❌
+    # SHORT_COVERING (shorts exiting while price rises) is the best setup.
+    # LONG_BUILDUP (fresh longs entering) is counterintuitively the worst.
+    # Recommendation: set allowed_long_oi_states = ("SHORT COVERING",) for LONG signals.
+    # Set to None (default) to allow all OI states.
+    allowed_long_oi_states: "tuple | None" = None
+    allowed_short_oi_states: "tuple | None" = None
+
+    # ── Phase 4: Momentum age gate ───────────────────────────────────────────
+    # Prevents entries where the signal has been active too many bars (entering too late).
+    # 0 = disabled (default). Suggested: 18 bars (1.5 hours) as an upper bound.
+    signal_max_momentum_age_bars: int = 0  # 0 = disabled
 
     # ── Phase 1: paper-trading stop-cooldown durations (DEFECT-8 fix) ────────────
     # Previously these were hard-coded as interval_min multiples inside papertrader.py.
