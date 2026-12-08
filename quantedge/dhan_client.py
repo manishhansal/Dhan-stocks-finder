@@ -26,10 +26,14 @@ def normalize_timestamps(raw: list[float]) -> pd.DatetimeIndex:
     """Convert Dhan epoch values to tz-aware IST.
 
     Dhan has shipped both unix epoch and 1980-based epoch, and some feeds are
-    IST-shifted. Pick the interpretation whose bars best fit 09:15-15:30 IST.
+    IST-shifted. Try all combinations of base × shift and pick the one whose
+    bars best fit 09:15-15:30 IST.
     """
     arr = pd.Series(raw, dtype="float64")
-    base_candidates = [0.0] if arr.min() > 1.0e9 else [float(_EPOCH_1980)]
+    # Always try both epoch bases: unix (0) and Dhan's 1980-based offset.
+    # For recent dates both produce values > 1e9, so a numeric threshold cannot
+    # reliably distinguish them — we let the market-hours hit count decide.
+    base_candidates = [0.0, float(_EPOCH_1980)]
     best, best_hits = None, -1
     for base in base_candidates:
         for shift in (0, 19800, -19800):
