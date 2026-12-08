@@ -244,8 +244,23 @@ export function OverviewPage() {
         </div>
       )}
 
-      <div style={{ fontSize: 11, color: 'var(--mut)', textAlign: 'right' }}>
-        Last updated: {data?.asof ?? '—'}
+      <div style={{ fontSize: 11, color: 'var(--mut)', textAlign: 'right', display: 'flex',
+                     justifyContent: 'space-between', alignItems: 'center' }}>
+        {/* Phase 14: Engine readiness status */}
+        {data?.readiness_state && (
+          <span style={{
+            padding: '3px 10px', borderRadius: 20, fontSize: 11, fontWeight: 600,
+            background: data.engine_ready ? 'rgba(63,185,80,0.15)' : 'rgba(248,81,73,0.1)',
+            color: data.engine_ready ? 'var(--g)' : data.readiness_state === 'DATA_WARMING' ? 'var(--y)' : 'var(--r)',
+          }}>
+            {data.readiness_state === 'PAPER_READY' ? '✅ PAPER READY' :
+             data.readiness_state === 'DATA_WARMING' ? '⏳ DATA WARMING' :
+             data.readiness_state === 'FEED_STALE' ? '⚠ FEED STALE' :
+             data.readiness_state === 'DAILY_LIMIT_ACTIVE' ? '⛔ DAILY LIMIT' :
+             `⚙ ${data.readiness_state}`}
+          </span>
+        )}
+        <span>Last updated: {data?.asof ?? '—'}</span>
       </div>
     </div>
   )

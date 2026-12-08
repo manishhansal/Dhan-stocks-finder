@@ -193,6 +193,9 @@ export interface Overview {
   universe_size?: number
   usable?: number
   scanned?: number
+  // Phase 14: engine readiness
+  readiness_state?: string
+  engine_ready?: boolean
 }
 
 export interface RiskStatus {
@@ -207,6 +210,11 @@ export interface RiskStatus {
   index_budget_rs?: number
   deployed_capital?: number
   available_capital?: number
+  // Phase 14: aggregate risk budget fields
+  aggregate_open_risk_rs?: number
+  max_aggregate_risk_rs?: number
+  remaining_aggregate_rs?: number
+  risk_slots_remaining?: number
   signal_dedup?: PaperSummary['signal_dedup']
   reconciliation_status?: PaperSummary['reconciliation_status']
   settings?: Record<string, number | string | boolean>

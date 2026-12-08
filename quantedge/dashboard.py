@@ -316,12 +316,11 @@ def _read_paper_journal(out_dir: Path, session_str: str | None) -> list[dict]:
     except (OSError, csv.Error):
         return []
 
-
-import re as _re
+# Phase 16: removed duplicate `import re as _re` (re already imported at module top)
 
 def _read_signal_history(out_dir: Path, session_str: str) -> dict:
     # M-8: validate session_str before using in glob to prevent glob-injection attacks
-    if not _re.fullmatch(r"\d{4}-\d{2}-\d{2}", session_str or ""):
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", session_str or ""):
         return {"session_date": session_str, "file_count": 0, "history": [],
                 "error": "invalid date format — expected YYYY-MM-DD"}
     day_compact = session_str.replace("-", "")
@@ -633,13 +632,31 @@ class Handler(BaseHTTPRequestHandler):
         if endpoint == "overview":
             state = build_state(out, self.log_file)
             paper = state.get("paper") or {}
+            # Phase 14: derive engine readiness from available state
+            feed_age = state.get("feed_age_s")
+            asof = state.get("asof")
+            is_today_data = _is_today(asof)
+            daily_limit_active = paper.get("daily_limit_active", False)
+            if not is_today_data:
+                readiness = "DATA_WARMING"
+            elif daily_limit_active:
+                readiness = "DAILY_LIMIT_ACTIVE"
+            elif feed_age is not None and feed_age > 60:
+                readiness = "FEED_STALE"
+            elif paper.get("available_capital") is not None:
+                readiness = "PAPER_READY"
+            else:
+                readiness = "WARMING"
             self._send_json(200, {
-                "asof"           : state.get("asof"),
+                "asof"           : asof,
                 "session_date"   : state.get("day"),
                 "market_status"  : _market_status(),
                 "feed_mode"      : state.get("feed_mode", "unknown"),
-                "feed_age_s"     : state.get("feed_age_s"),
+                "feed_age_s"     : feed_age,
                 "mood"           : state.get("mood"),
+                # Phase 14: engine readiness fields
+                "readiness_state": readiness,
+                "engine_ready"   : readiness in ("PAPER_READY",),
                 "paper"          : {k: paper.get(k) for k in (
                     "starting_capital", "total_equity_rs", "available_capital",
                     "deployed_capital", "daily_net_pnl_rs", "net_realised_pnl_rs",
@@ -649,10 +666,10 @@ class Handler(BaseHTTPRequestHandler):
                 )},
                 "open_positions" : paper.get("open_positions", []),
                 "signal_dedup"   : paper.get("signal_dedup"),
-                "universe_size"  : state.get("universe_size") if _is_today(state.get("asof")) else None,
-                "ctx_loaded"     : state.get("ctx_loaded") if _is_today(state.get("asof")) else None,
-                "usable"         : state.get("usable") if _is_today(state.get("asof")) else None,
-                "scanned"        : state.get("scanned") if _is_today(state.get("asof")) else None,
+                "universe_size"  : state.get("universe_size") if is_today_data else None,
+                "ctx_loaded"     : state.get("ctx_loaded") if is_today_data else None,
+                "usable"         : state.get("usable") if is_today_data else None,
+                "scanned"        : state.get("scanned") if is_today_data else None,
             })
 
         # ── Market status ─────────────────────────────────────────────────────
@@ -776,6 +793,17 @@ class Handler(BaseHTTPRequestHandler):
         elif endpoint == "risk/status":
             paper = _read_json(out / "paper_trades.json") or {}
             settings = paper.get("settings", {})
+            # Compute aggregate open risk from open positions
+            open_pos = paper.get("open_positions", [])
+            aggregate_open_risk = sum(
+                abs(float(p.get("planned_risk_rs") or 0))
+                for p in open_pos
+            )
+            max_aggregate = float(settings.get("max_aggregate_risk_rs") or 3000)
+            remaining_aggregate = max(0.0, max_aggregate - aggregate_open_risk)
+            # Phase 14: compute number of risk slots still available
+            max_risk_per_trade = float(settings.get("max_loss_per_trade_rs") or 1000)
+            risk_slots_remaining = int(remaining_aggregate // max_risk_per_trade) if max_risk_per_trade > 0 else 0
             self._send_json(200, {
                 "asof"                   : paper.get("asof"),
                 "daily_net_pnl_rs"       : paper.get("daily_net_pnl_rs"),
@@ -783,12 +811,17 @@ class Handler(BaseHTTPRequestHandler):
                 "daily_limit_active"     : paper.get("daily_limit_active", False),
                 "remaining_daily_budget" : max(0.0, (settings.get("max_daily_loss_rs") or 5000)
                                                + (paper.get("daily_net_pnl_rs") or 0)),
-                "open_positions"         : len(paper.get("open_positions", [])),
+                "open_positions"         : len(open_pos),
                 "max_positions"          : settings.get("max_positions"),
-                "max_risk_per_trade_rs"  : settings.get("max_loss_per_trade_rs"),
+                "max_risk_per_trade_rs"  : max_risk_per_trade,
                 "index_budget_rs"        : settings.get("index_position_budget_rs"),
                 "deployed_capital"       : paper.get("deployed_capital"),
                 "available_capital"      : paper.get("available_capital"),
+                # Phase 14: aggregate risk budget fields
+                "aggregate_open_risk_rs" : aggregate_open_risk,
+                "max_aggregate_risk_rs"  : max_aggregate,
+                "remaining_aggregate_rs" : remaining_aggregate,
+                "risk_slots_remaining"   : risk_slots_remaining,
                 "signal_dedup"           : paper.get("signal_dedup"),
                 "reconciliation_status"  : paper.get("reconciliation_status"),
                 "settings"               : settings,

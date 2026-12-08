@@ -67,6 +67,47 @@ export function RiskPage() {
         </div>
       </div>
 
+      {/* Phase 14: Aggregate risk budget gauge */}
+      {data?.max_aggregate_risk_rs != null && (
+        <div className="card" style={{ marginBottom: 16 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 8 }}>
+            <span style={{ fontSize: 11, textTransform: 'uppercase', letterSpacing: '0.6px',
+                            color: 'var(--mut)', fontWeight: 600 }}>
+              Aggregate Open Risk Budget
+            </span>
+            <span style={{ fontSize: 12, color: 'var(--mut)' }}>
+              {data.risk_slots_remaining != null
+                ? `${data.risk_slots_remaining} slot${data.risk_slots_remaining !== 1 ? 's' : ''} remaining`
+                : '—'}
+            </span>
+          </div>
+          <div style={{ height: 8, background: 'var(--bg3)', borderRadius: 4, overflow: 'hidden' }}>
+            {(() => {
+              const used = data.aggregate_open_risk_rs ?? 0
+              const max_ = data.max_aggregate_risk_rs ?? 3000
+              const pct_ = Math.min(100, (used / max_) * 100)
+              return (
+                <div style={{
+                  height: '100%', width: `${pct_}%`,
+                  background: pct_ > 90 ? 'var(--r)' : pct_ > 60 ? 'var(--y)' : 'var(--g)',
+                  borderRadius: 4, transition: 'width 0.3s',
+                }} />
+              )
+            })()}
+          </div>
+          <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 4,
+                         fontSize: 11, color: 'var(--mut)' }}>
+            <span>
+              Open: ₹{(data.aggregate_open_risk_rs ?? 0).toLocaleString('en-IN')}
+              {' '}/ ₹{(data.max_aggregate_risk_rs ?? 3000).toLocaleString('en-IN')} cap
+            </span>
+            <span style={{ color: (data.remaining_aggregate_rs ?? 0) < 500 ? 'var(--r)' : '' }}>
+              Remaining: ₹{(data.remaining_aggregate_rs ?? 0).toLocaleString('en-IN')}
+            </span>
+          </div>
+        </div>
+      )}
+
       {/* Daily loss gauge */}
       <div className="card" style={{ marginBottom: 16 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 8 }}>
