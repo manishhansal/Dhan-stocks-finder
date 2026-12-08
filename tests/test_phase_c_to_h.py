@@ -467,7 +467,7 @@ class TrailingEdgeCaseTests(unittest.TestCase):
                 "closed_positions": [],
             }
             (tmp / "paper_trades.json").write_text(json.dumps(state))
-            trader = PaperTrader.load(Config(), tmp)
+            trader = PaperTrader.load(Config(), tmp, session_date=TODAY)
             self.assertEqual(len(trader.positions), 1)
             pos = trader.positions[0]
             self.assertEqual(pos.phase, PaperPhase.TRAILING)

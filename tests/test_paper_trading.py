@@ -332,7 +332,7 @@ class RestartRecoveryTests(unittest.TestCase):
             trader1.write(NOW, {}, [])
 
             # Simulate a restart
-            trader2 = PaperTrader.load(cfg, out)
+            trader2 = PaperTrader.load(cfg, out, session_date=NOW.strftime("%Y-%m-%d"))
             self.assertEqual(len(trader2.positions), 1)
             rp = trader2.positions[0]
             self.assertEqual(rp.symbol, "TEST")
@@ -356,7 +356,7 @@ class RestartRecoveryTests(unittest.TestCase):
             self.assertTrue(pos.is_trailing)
             trader1.write(NOW, {}, [])
 
-            trader2 = PaperTrader.load(cfg, out)
+            trader2 = PaperTrader.load(cfg, out, session_date=NOW.strftime("%Y-%m-%d"))
             self.assertEqual(len(trader2.positions), 1)
             rp = trader2.positions[0]
             self.assertEqual(rp.phase, PaperPhase.TRAILING)
@@ -402,7 +402,7 @@ class RestartRecoveryTests(unittest.TestCase):
                 ],
             }
             (out / "paper_trades.json").write_text(json.dumps(state))
-            t = PaperTrader.load(Config(), out)
+            t = PaperTrader.load(Config(), out, session_date=NOW.strftime("%Y-%m-%d"))
             self.assertEqual(len(t.positions), 1)
             self.assertEqual(t.positions[0].symbol, "GOOD")
 

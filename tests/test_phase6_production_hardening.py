@@ -93,7 +93,7 @@ class TestRestartRecovery:
         t.write(NOW, {}, [])
 
         # Restart: load from saved state
-        t2 = PaperTrader.load(Config(), tmp_path)
+        t2 = PaperTrader.load(Config(), tmp_path, session_date=TODAY_STR)
         assert len(t2.positions) == 1, f"Expected 1 restored position, got {len(t2.positions)}"
         rp = t2.positions[0]
         assert rp.symbol == "RELIANCE"
@@ -109,7 +109,7 @@ class TestRestartRecovery:
         capital_before = t.capital
         t.write(NOW, {}, [])
 
-        t2 = PaperTrader.load(Config(), tmp_path)
+        t2 = PaperTrader.load(Config(), tmp_path, session_date=TODAY_STR)
         # available_capital after restart should equal what was saved
         assert t2.capital == pytest.approx(capital_before, abs=1.0)
 
@@ -147,7 +147,7 @@ class TestRestartRecovery:
         t.capital -= pos.cost_rs
         t.write(NOW, {}, [])
 
-        t2 = PaperTrader.load(Config(), tmp_path)
+        t2 = PaperTrader.load(Config(), tmp_path, session_date=TODAY_STR)
         rp = t2.positions[0]
         assert rp.phase == PaperPhase.TRAILING
         assert rp.trail_stop_px   == pytest.approx(65.0)
