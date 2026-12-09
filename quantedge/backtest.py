@@ -52,7 +52,16 @@ def download(days: int = 60) -> Path:
     from .dhan_client import DhanClient
     _load_dotenv(ENV_PATH)
     cfg = Config()
-    client = DhanClient(os.environ["DHAN_CLIENT_ID"], os.environ["DHAN_ACCESS_TOKEN"], cfg.api_interval_s)
+    _cid = os.getenv("DHAN_CLIENT_ID", "")
+    _tok = os.getenv("DHAN_ACCESS_TOKEN", "")
+    if not _cid or not _tok:
+        raise EnvironmentError(
+            "DHAN_CLIENT_ID and DHAN_ACCESS_TOKEN must be set in the environment "
+            "before calling backtest.download(). Load your .env file first:\n"
+            "  from quantedge.scanner import ENV_PATH, _load_dotenv\n"
+            "  _load_dotenv(ENV_PATH)"
+        )
+    client = DhanClient(_cid, _tok, cfg.api_interval_s)
     today = date.today()
     uni = build_universe(today, cfg.roll_days)
     s = (datetime.now() - timedelta(days=days)).replace(hour=9, minute=15, second=0, microsecond=0)
