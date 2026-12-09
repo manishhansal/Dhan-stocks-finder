@@ -33,7 +33,7 @@ def _stock(symbol="TEST", is_index=False, lot=500):
     return FnoStock(symbol, "1", date(2026, 12, 25), lot, "2", kind=kind)
 
 
-def _make_opt(ask=20.0, lot=500, stop_pct=0.15, spread_pct=1.5):
+def _make_opt(ask=20.0, lot=500, stop_pct=0.09, spread_pct=1.5):  # RC-4: 9% → ₹900 natural risk
     stop = round(ask * (1 - stop_pct), 2)
     return {
         "name": "25 Dec 2026 1000 CE",
@@ -62,7 +62,7 @@ def _make_opt(ask=20.0, lot=500, stop_pct=0.15, spread_pct=1.5):
     }
 
 
-def _make_sig(symbol="TEST", ask=20.0, lot=500, stop_pct=0.15, is_index=False,
+def _make_sig(symbol="TEST", ask=20.0, lot=500, stop_pct=0.09, is_index=False,  # RC-4: 9% → ₹900
               rank=80.0, rvol=2.0, signal_id=None, spread_pct=1.5):
     from quantedge.states import OptionQuality
     opt = _make_opt(ask, lot, stop_pct, spread_pct)
@@ -108,35 +108,36 @@ class TestPerTradeRiskBoundary:
             )
 
     def test_exact_1000_risk_accepted(self, tmp_path):
-        """A trade with exactly ₹1,000 natural stop risk must open."""
+        """RC-4: A trade with natural gross risk ≤ ₹1,000 and net risk ≤ ₹1,000 must open.
+        With net risk gate enabled, gross=₹1,000 is insufficient (net ≈ ₹1,041 > ₹1,000).
+        Use stop_pct=0.09 → gross=₹900, net≈₹941 ≤ ₹1,000."""
         t = _trader(tmp_path)
-        # lot=500, need entry-stop = 2.0 for ₹1000 risk
-        # ask=20.0, stop=18.0 → risk=2.0*500=₹1,000
-        sig = _make_sig(ask=20.0, lot=500, stop_pct=0.10)  # stop=18.0 → ₹1,000
+        # lot=500, stop_pct=0.09 → stop=18.2, risk=1.8×500=₹900 (gross), net≈₹941
+        sig = _make_sig(ask=20.0, lot=500, stop_pct=0.09)
         t._open(sig, NOW)
-        # Should open (risk exactly ₹1,000 is at the boundary)
+        # Should open (gross ₹900 ≤ ₹1,000, net ≈ ₹941 ≤ ₹1,000)
         assert len(t.positions) == 1
         pos = t.positions[0]
         assert pos.planned_risk_rs <= 1_001.0
+        assert pos.planned_net_risk_rs <= 1_001.0
 
-    def test_1000_01_risk_uses_risk_cap_stop(self, tmp_path):
-        """When natural risk > ₹1,000, the stop is tightened via risk_cap_stop."""
+    def test_1000_01_risk_rejected_no_artificial_tightening(self, tmp_path):
+        """RC-4: When natural risk > ₹1,000, trade is REJECTED (not tightened).
+        Old behavior was: tighten stop to fit ₹1,000. New: reject the trade."""
         t = _trader(tmp_path)
-        # ask=20.0, lot=500, stop at 10% → risk=20*0.10*500=₹1,000 exactly
-        # Push stop slightly lower: stop_pct=0.11 → risk=₹1,100
+        # stop_pct=0.11 → natural risk=20×0.11×500=₹1,100 > ₹1,000
         sig = _make_sig(ask=20.0, lot=500, stop_pct=0.11)
         t._open(sig, NOW)
-        if t.positions:
-            pos = t.positions[0]
-            # risk_cap_stop_px must enforce ≤₹1,000
-            cap_risk = (pos.entry_px - pos.stop_px) * pos.lot_size
-            assert cap_risk <= 1_001.0, f"cap_risk={cap_risk:.2f} should be ≤₹1,001"
+        # Must be rejected — natural risk exceeds ₹1,000 and stops cannot be tightened
+        assert len(t.positions) == 0, (
+            "Trade with natural risk > ₹1,000 must be rejected, not entered with tightened stop"
+        )
 
     def test_brokerage_does_not_push_above_risk_limit(self, tmp_path):
         """Transaction costs are separate from planned_risk_rs; they don't double-count."""
         cfg = Config(paper_brokerage_rs=20.0)
         t = PaperTrader(cfg, tmp_path)
-        sig = _make_sig(ask=20.0, lot=500, stop_pct=0.10)
+        sig = _make_sig(ask=20.0, lot=500, stop_pct=0.09)
         t._open(sig, NOW)
         if t.positions:
             pos = t.positions[0]
@@ -178,7 +179,7 @@ class TestDailyLossLimit:
         """Daily limit only blocks new entries; existing positions can still be exited."""
         t = _trader(tmp_path, capital=200_000.0)
         # Open a position first
-        sig = _make_sig(ask=20.0, lot=500, stop_pct=0.10)
+        sig = _make_sig(ask=20.0, lot=500, stop_pct=0.09)
         t._open(sig, NOW)
         assert len(t.positions) == 1
         pos = t.positions[0]
@@ -222,10 +223,10 @@ class TestAggregateRisk:
         t = PaperTrader(cfg, tmp_path, starting_capital=200_000.0)
         # Open 3 positions, each with ₹1,000 risk → ₹3,000 aggregate
         for i in range(3):
-            sig = _make_sig(symbol=f"TEST{i}", ask=20.0, lot=500, stop_pct=0.10)
+            sig = _make_sig(symbol=f"TEST{i}", ask=20.0, lot=500, stop_pct=0.09)
             t._open(sig, NOW)
         # 4th position should be rejected (aggregate would exceed ₹3,000)
-        sig4 = _make_sig(symbol="TEST4", ask=20.0, lot=500, stop_pct=0.10)
+        sig4 = _make_sig(symbol="TEST4", ask=20.0, lot=500, stop_pct=0.09)
         before = len(t.positions)
         t._open(sig4, NOW)
         # Either rejected or we have exactly 3 positions
@@ -236,7 +237,7 @@ class TestAggregateRisk:
         cfg = Config(paper_max_aggregate_risk_rs=1_500.0, paper_max_positions=3)
         t = PaperTrader(cfg, tmp_path, starting_capital=200_000.0)
         # Open one position
-        sig1 = _make_sig(symbol="TEST1", ask=20.0, lot=500, stop_pct=0.10)
+        sig1 = _make_sig(symbol="TEST1", ask=20.0, lot=500, stop_pct=0.09)
         t._open(sig1, NOW)
         assert len(t.positions) == 1
         # Close the position
@@ -247,7 +248,7 @@ class TestAggregateRisk:
         t.closed.append(pos)
         t.positions.remove(pos)
         # Now open another
-        sig2 = _make_sig(symbol="TEST2", ask=20.0, lot=500, stop_pct=0.10)
+        sig2 = _make_sig(symbol="TEST2", ask=20.0, lot=500, stop_pct=0.09)
         t._open(sig2, NOW)
         # Should be able to open since aggregate cap was released
         assert len(t.positions) == 1
@@ -389,7 +390,7 @@ class TestQuoteQualityGates:
     def test_penny_option_blocked(self, tmp_path):
         """Options below MIN_ENTRY_PX (₹3) should be rejected."""
         t = _trader(tmp_path)
-        sig = _make_sig(ask=2.5, lot=500, stop_pct=0.10)  # penny option
+        sig = _make_sig(ask=2.5, lot=500, stop_pct=0.09)  # penny option
         t._open(sig, NOW)
         assert len(t.positions) == 0
 
@@ -462,7 +463,7 @@ class TestPositionSizing:
         """When exactly 1 lot costs ₹1,000 risk, the trade is accepted."""
         t = _trader(tmp_path, capital=200_000.0)
         # lot=500, ask=20, stop=18 → risk=2.0*500=₹1,000
-        sig = _make_sig(ask=20.0, lot=500, stop_pct=0.10)
+        sig = _make_sig(ask=20.0, lot=500, stop_pct=0.09)
         t._open(sig, NOW)
         # Should open with n_lots=1 and planned_risk ≤ ₹1,000
         if t.positions:
@@ -473,7 +474,7 @@ class TestPositionSizing:
     def test_valid_lot_multiples_only(self, tmp_path):
         """Quantity must always be valid lot multiples, never fractional lots."""
         t = _trader(tmp_path, capital=200_000.0)
-        sig = _make_sig(ask=20.0, lot=500, stop_pct=0.10)
+        sig = _make_sig(ask=20.0, lot=500, stop_pct=0.09)
         t._open(sig, NOW)
         if t.positions:
             pos = t.positions[0]

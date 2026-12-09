@@ -76,7 +76,7 @@ class TradeIdTests(unittest.TestCase):
             side = "LONG"
             stock = _stock      # use _stock to avoid Python class-body shadowing
             option = {
-                "entry": 20.0, "stop": 16.0, "t1": 23.0, "t2": 26.0,
+                "entry": 20.0, "stop": 18.2, "t1": 23.0, "t2": 26.0,  # RC-4: 9% → ₹900 risk
                 "lot": 500, "spread_pct": 1.0, "oi": 5000,
                 "name": "TEST 100 CE", "security_id": "1", "segment": "NSE_FNO",
             }
@@ -111,7 +111,7 @@ class TradeIdTests(unittest.TestCase):
                 side = "LONG"
                 stock = _stock2      # use _stock2 to avoid class-body shadowing
                 option = {
-                    "entry": 20.0, "stop": 16.0, "t1": 23.0, "t2": 26.0,
+                    "entry": 20.0, "stop": 18.2, "t1": 23.0, "t2": 26.0,  # RC-4: 9% → ₹900 risk
                     "lot": 500, "spread_pct": 1.0, "oi": 5000,
                     "name": "TEST2 100 CE", "security_id": "2", "segment": "NSE_FNO",
                 }

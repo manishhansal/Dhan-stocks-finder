@@ -55,7 +55,7 @@ def _run_profitable_trade(
     entry_px: float = 20.0,
     exit_px: float = 23.0,  # above target
     lot: int = 500,
-    stop_pct: float = 0.10,
+    stop_pct: float = 0.09,  # RC-4: 9% → gross=₹900, net≈₹941 ≤ ₹1,000
 ) -> tuple[PaperTrader, PaperPosition]:
     """Open a position, then simulate hitting the target."""
     t = PaperTrader(CFG, tmp_path, starting_capital=200_000.0)

@@ -374,11 +374,13 @@ class TestSessionEndBehaviour:
         assert len(t.closed) == 3, "All 3 positions must be in closed list"
 
     def test_close_all_uses_market_close_reason(self, tmp_path):
-        """close_all() must mark positions as MARKET_CLOSE."""
+        """close_all() must mark positions as MARKET_CLOSE when LTP is available."""
         t = _trader(tmp_path)
         pos = _pos(entry_px=50.0, lot=100)
         t.positions.append(pos)
         t.capital -= pos.cost_rs
+        # RC-5 fix: provide LTP so close_all can exit at a real price
+        t._ltp_cache[pos.security_id] = 52.0
 
         t.close_all(NOW, {}, [])
         assert t.closed[0].status == PaperOutcome.MARKET_CLOSE

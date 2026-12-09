@@ -26,7 +26,7 @@ TODAY = "2026-04-01"
 # ─── helpers ─────────────────────────────────────────────────────────────────
 
 def _make_opt(ask: float = 20.0, lot: int = 500, stop: float | None = None) -> dict:
-    s = stop if stop is not None else ask * 0.75
+    s = stop if stop is not None else round(ask * (1 - 0.09), 2)  # RC-4: 9% → ₹900 natural risk on lot=500
     return {
         "name": "01 Apr 2026 1000 CE", "type": "CE",
         "strike": 1000.0, "expiry": "2026-04-25",
@@ -283,7 +283,7 @@ class SignalDedupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             trader = _make_trader(Path(d), starting_capital=500_000.0, max_positions=5)
             sig_old = _make_sig(symbol="RELIANCE", ask=20.0, lot=500)
-            sig_new = _make_sig(symbol="RELIANCE", ask=22.0, lot=500)
+            sig_new = _make_sig(symbol="RELIANCE", ask=20.0, lot=500)  # RC-4: same price, diff lifecycle
             # signal_new has a different signal_id — it is a new lifecycle
             assert sig_old.signal_id != sig_new.signal_id
             trader._open(sig_old, NOW)

@@ -648,7 +648,8 @@ class TestStockSignalsFlagEnforcement:
             symbol = "NIFTY"
             is_index = True
             lot_size = 50
-        opt = _live_opt(entry=100.0, lot=50, security_id="INDEX1")
+        opt = _live_opt(entry=100.0, lot=50, security_id="INDEX1",
+                        stop=round(100.0 * (1 - 0.09), 2))  # RC-4: 9% → ₹450/lot risk
         sig = _sig_stub(opt=opt)
         sig.stock = FakeIndex()
         t._option_ltp_time["INDEX1"] = NOW  # fresh

@@ -151,7 +151,7 @@ class EntryPriceTests(unittest.TestCase):
                 "strike": 1000.0, "expiry": "2025-12-30",
                 "security_id": "777", "segment": "NSE_FNO", "instrument": "OPTSTK",
                 "lot": 500,
-                "entry": 18.1, "stop": 8.72, "t1": 23.1, "t2": 33.1,
+                "entry": 18.1, "stop": 16.3, "t1": 23.1, "t2": 33.1,  # RC-4: stop gives ₹900 risk
                 "rr_t1": 0.9, "rr_t2": 2.0, "ltp": 18.0, "bid": 17.9, "ask": 18.1,
                 "spread_pct": 1.1, "oi": 60_000, "volume": 5000,
                 "cost_per_lot": 18.1 * 500, "max_loss_per_lot": 500.0,
@@ -676,13 +676,17 @@ class MarketCloseTests(unittest.TestCase):
             t.capital -= pos.cost_rs
             t.positions.append(pos)
             self.assertEqual(t._open_count, 1)
+            # Provide LTP so close_all can exit at a real price (RC-5 fix requires LTP)
+            t._ltp_cache["777"] = 21.0
             t.close_all(NOW, {}, [], reason=PaperOutcome.MARKET_CLOSE)
             self.assertEqual(t._open_count, 0)
             self.assertEqual(len(t.closed), 1)
             self.assertEqual(t.closed[0].status, PaperOutcome.MARKET_CLOSE)
 
     def test_market_close_uses_trail_stop_if_higher(self):
-        """For trailing positions at session end, exit at max(ltp, trail_stop_px)."""
+        """RC-5 FIX: for trailing positions at session end, exit at the CURRENT LTP with
+        slippage — not at max(ltp, trail_stop_px).  The old behavior fabricated profit
+        when LTP was below the locked trail stop level."""
         with tempfile.TemporaryDirectory() as d:
             t = _make_trader(Path(d))
             pos = _make_pos(entry_px=20.0, lot=500, target_px=23.0)
@@ -693,19 +697,13 @@ class MarketCloseTests(unittest.TestCase):
             trail_locked = pos.trail_stop_px   # e.g. 23.0 (locked at target)
             # Simulate LTP dropping below trail stop just before close
             ltp_at_close = trail_locked - 0.5
-            # close_all uses max(ltp, trail_stop), so exit should be at trail_locked
-            class FakeRecent:
-                option_ltp = ltp_at_close
-                class option:
-                    security_id = "777"
-                class stock:
-                    symbol = "TEST"
-                side = "LONG"
-
+            # RC-5 fix: close_all exits at actual LTP (not max(ltp, trail_stop))
+            t._ltp_cache["777"] = ltp_at_close
             t.close_all(NOW, {}, [], reason=PaperOutcome.MARKET_CLOSE)
             self.assertEqual(len(t.closed), 1)
-            # Exit price should be at or above trail stop (ltp was replaced by max)
-            self.assertGreaterEqual(t.closed[0].exit_px, trail_locked)
+            # Exit price should be AT OR BELOW ltp_at_close (with slippage applied)
+            # NOT at or above trail_locked (old fabricated behavior)
+            self.assertLessEqual(t.closed[0].exit_px, ltp_at_close + 0.01)
 
 
 # ─── 13. No duplicate entries ────────────────────────────────────────────────────

@@ -651,10 +651,11 @@ class TestNetRiskGate:
                                rank=70.0, opt_quality="ABOVE_VWAP")
 
     def test_net_risk_gate_disabled_by_default(self, tmp_path):
-        """paper_max_net_risk_per_trade_rs = 0 means disabled; gross gate still applies."""
+        """paper_max_net_risk_per_trade_rs = 1_000.0 enforces net ≤ ₹1,000 (production default)."""
         cfg = Config()
-        assert cfg.paper_max_net_risk_per_trade_rs == 0.0, \
-            "Net risk gate must be disabled by default for backward compat"
+        assert cfg.paper_max_net_risk_per_trade_rs == 1_000.0, \
+            (f"Net risk gate must enforce ₹1,000 net limit by default (got {cfg.paper_max_net_risk_per_trade_rs})"
+             f" — production requirement: planned net risk per trade ≤ ₹1,000 including costs")
 
     def test_planned_net_risk_stored_in_position(self, tmp_path):
         """planned_net_risk_rs and estimated_entry_costs_rs must be set on opened position."""

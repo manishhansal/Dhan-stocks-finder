@@ -336,7 +336,7 @@ class TestDec04Replay:
         opt = {
             "name": "29 Dec 2026 940 CE", "type": "CE", "strike": 940.0,
             "expiry": "2026-12-29", "security_id": "2001", "lot": 500,
-            "entry": 28.20, "stop": 20.70, "t1": 31.20, "t2": 36.0,
+            "entry": 28.20, "stop": 26.40, "t1": 31.20, "t2": 36.0,  # RC-4: 9% → ₹900 risk
             "rr_t1": 1.0, "rr_t2": 2.0,
             "ltp": 28.0, "bid": 27.9, "ask": 28.20,
             "spread_pct": 1.1, "oi": 80000.0, "volume": 3000.0,
