@@ -62,6 +62,16 @@ class DhanClient:
     def set_credentials(self, client_id: str, access_token: str) -> None:
         self.s.headers.update({"client-id": client_id, "access-token": access_token})
 
+    @property
+    def client_id(self) -> str:
+        """Return the client-id header value."""
+        return self.s.headers.get("client-id", "")
+
+    @property
+    def access_token(self) -> str:
+        """Return the access-token header value."""
+        return self.s.headers.get("access-token", "")
+
     # ---- transport ----
 
     @staticmethod
@@ -105,6 +115,11 @@ class DhanClient:
     def intraday(self, security_id: str, segment: str, instrument: str, interval_min: int,
                  start: datetime, end: datetime, oi: bool = True) -> pd.DataFrame:
         """POST /charts/intraday. Returns DataFrame indexed by IST bar-start time."""
+        if start >= end:
+            raise DhanError(
+                f"intraday({security_id!r}): start ({start}) must be before end ({end}). "
+                "Check for timezone misconfiguration or inverted date range."
+            )
         body = self._post("/charts/intraday", {
             "securityId": str(security_id),
             "exchangeSegment": segment,
