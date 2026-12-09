@@ -165,6 +165,14 @@ class LiveConfig:
         if self.square_off_time > time(15, 25):
             errors.append("square_off_time must be ≤ 15:25")
 
+        # A daily loss limit smaller than a single trade's risk is incoherent: the very first trade
+        # would instantly breach the daily limit and block all subsequent entries.
+        if self.max_daily_loss_rs < self.max_risk_per_trade_rs:
+            errors.append(
+                "max_daily_loss_rs must be ≥ max_risk_per_trade_rs "
+                f"(₹{self.max_daily_loss_rs:,.0f} < ₹{self.max_risk_per_trade_rs:,.0f})"
+            )
+
         return errors
 
     def warnings(self) -> list[str]:
@@ -201,8 +209,14 @@ class LiveConfig:
                 try:
                     h, m = str(v).split(":")[:2]
                     setattr(cfg, k, time(int(h), int(m)))
-                except (ValueError, TypeError):
-                    pass
+                except (ValueError, TypeError) as exc:
+                    import warnings as _w
+                    _w.warn(
+                        f"LiveConfig.from_dict: could not parse time field {k!r} = {v!r} ({exc}); "
+                        f"using default value {getattr(cfg, k)!r}.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
             elif hasattr(cfg, k):
                 try:
                     setattr(cfg, k, type(getattr(cfg, k))(v))

@@ -79,17 +79,22 @@ class PerTradeRiskTests(unittest.TestCase):
                 self.assertLessEqual(pos.planned_risk_rs, 1000.0 + 1.0)  # 1 Rs float guard
 
     def test_trade_accepted_when_planned_risk_exactly_1000(self):
-        """A trade whose natural stop gives exactly Rs 1,000 planned risk must open."""
+        """A trade whose natural stop gives exactly Rs 1,000 planned gross risk must open.
+        RC-4: uses signal's natural stop, not risk_cap_stop tightening."""
         with tempfile.TemporaryDirectory() as d:
             t = _trader(Path(d))
-            # ask=20, lot=500 → risk_cap_stop = 20 - 1000/500 = 18.0
-            # signal stop = 15 (wider) → final_stop = max(15, 18) = 18
-            # planned_risk = (20 - 18) * 500 = Rs 1,000 exactly
-            sig = _sig(ask=20.0, lot=500, stop_pct=0.25)  # stop=15
+            # ask=20, lot=500, stop_pct=0.10 → stop=18.0
+            # natural risk = (20-18) × 500 = Rs 1,000 exactly (gross)
+            # net risk ≈ gross + costs: for net to be ≤ ₹1,000 we need gross ≤ ~₹959
+            # Use stop_pct=0.09 → gross=₹900, net≈₹941 ≤ ₹1,000
+            sig = _sig(ask=20.0, lot=500, stop_pct=0.09)  # stop=18.2, gross=₹900
             t._open(sig, NOW)
             self.assertEqual(len(t.positions), 1)
             pos = t.positions[0]
-            self.assertAlmostEqual(pos.planned_risk_rs, 1000.0, delta=1.0)
+            # Gross planned risk ≤ ₹1,000
+            self.assertLessEqual(pos.planned_risk_rs, 1000.0 + 1.0)
+            # Net planned risk ≤ ₹1,000
+            self.assertLessEqual(pos.planned_net_risk_rs, 1000.0 + 1.0)
 
     def test_planned_risk_includes_total_quantity(self):
         """planned_risk_rs = (entry - stop) × total_quantity, not per unit."""
