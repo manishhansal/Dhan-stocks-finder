@@ -1,4 +1,7 @@
 """All tunable thresholds in one place. Values are heuristics, not validated for profit."""
+from __future__ import annotations
+
+import warnings
 from dataclasses import dataclass
 from datetime import time
 
@@ -132,10 +135,10 @@ class Config:
     # ── Phase 2: single-source-of-truth risk configuration ───────────────────
     # These explicit Rs limits take precedence over the pct-based settings above.
     paper_max_loss_per_trade_rs: float = 1_000.0   # maximum planned GROSS loss per paper trade (Rs)
-    paper_max_net_risk_per_trade_rs: float = 0.0   # maximum planned NET risk (gross + estimated costs).
-                                                    # 0 = disabled (backward compat — gross-only gate).
-                                                    # Set to 1_060.0 to enforce a true net-₹1,000 limit
-                                                    # accounting for ~₹60 round-trip transaction costs.
+    paper_max_net_risk_per_trade_rs: float = 1_000.0  # maximum planned NET risk (gross + estimated costs).
+                                                    # Enforces the production requirement: net risk ≤ ₹1,000
+                                                    # including all transaction costs.  Set to 0 to disable
+                                                    # (legacy / backward-compat only — not recommended).
     paper_max_daily_loss_rs: float     = 5_000.0   # maximum daily net loss (Rs); overrides pct when > 0
     index_position_budget_rs: float    = 20_000.0  # premium capital per index trade (Rs)
     paper_max_positions: int           = 3         # maximum concurrent open paper positions
@@ -183,7 +186,11 @@ class Config:
     paper_stamp_duty_pct: float = 0.003     # Stamp duty on buy-side turnover only
 
     # option contract selection / premium plan (buy CE for longs, buy PE for shorts)
-    opt_min_dte: int = 2              # skip expiry-week contracts (gamma/theta blow-up)
+    opt_min_dte: int = 2              # skip expiry-week contracts for STOCKS (gamma/theta blow-up)
+    index_opt_min_dte: int = 0        # allow nearest available weekly expiry for INDEX options
+                                      # weekly expiry stocks expire Thursday; index weeklies expire on
+                                      # various days depending on the exchange. 0 = no minimum DTE,
+                                      # allowing same-week execution when liquidity is sufficient.
     opt_target_delta: float = 0.55    # slightly ITM: less theta, tracks the underlying
     opt_strike_window: int = 3        # strikes each side of ATM considered
     opt_max_spread_pct: float = 3.0   # bid/ask spread, % of mid
@@ -251,6 +258,10 @@ class Config:
     live_persist_polls: int = 2       # gates must pass on this many consecutive polls
     live_drop_polls: int = 3          # drop a signal after this many failing polls
     live_chain_per_cycle: int = 3     # option-chain calls per poll — 3 attaches options 3× faster on the opening rush
+    # Minimum option-chain calls reserved for index signals per cycle.
+    # Prevents a large stock universe from starving index option qualification.
+    # Set to 0 to disable reserved scheduling (all calls ranked by signal score only).
+    index_chain_reserved: int = 2     # guarantee at least 2 index chain calls per cycle
     live_recent_min: int = 90         # keep ended signals in "recent" this long
     live_notify_cooldown_min: int = 30
 
@@ -289,8 +300,8 @@ class Config:
     #   14h: PF=0.463, -0.205R (166 trades) — worst hour (now blocked by last_entry=14:00)
     # Combining score>=70 + midday pause (10:30-12:30): OOS PF=1.004 (41 sessions)
     # Recommendation: enable the 10:30-12:30 pause to remove the 10h-12h loss window.
-    no_trade_start: "time | None" = None   # e.g. time(10, 30) — set to activate
-    no_trade_end:   "time | None" = None   # e.g. time(12, 30) — set to activate
+    no_trade_start: time | None = None   # e.g. time(10, 30) — set to activate
+    no_trade_end:   time | None = None   # e.g. time(12, 30) — set to activate
 
     # ── Phase 4: OI state filter ─────────────────────────────────────────────
     # Validated on 42-session backtest by OI state:
@@ -302,8 +313,8 @@ class Config:
     # LONG_BUILDUP (fresh longs entering) is counterintuitively the worst.
     # Recommendation: set allowed_long_oi_states = ("SHORT COVERING",) for LONG signals.
     # Set to None (default) to allow all OI states.
-    allowed_long_oi_states: "tuple | None" = None
-    allowed_short_oi_states: "tuple | None" = None
+    allowed_long_oi_states: tuple | None = None
+    allowed_short_oi_states: tuple | None = None
 
     # ── Phase 4: Momentum age gate ───────────────────────────────────────────
     # Prevents entries where the signal has been active too many bars (entering too late).
@@ -345,3 +356,33 @@ class Config:
 
     # Phase 3: counterfactual tracking
     paper_track_counterfactuals: bool = True   # write rejected signals to counterfactuals.jsonl
+
+    # ── Validation ──────────────────────────────────────────────────────────────
+
+    def __post_init__(self) -> None:
+        """Validate invariants and warn on common misconfiguration."""
+        # Enforce that the two lot-budget aliases are kept in sync.
+        # If the user changes only one, the effective lot size will silently
+        # halve because option_plan.pick_option() uses min(signal_lot_budget_rs, risk_per_trade).
+        if self.signal_lot_budget_rs != self.risk_per_trade:
+            warnings.warn(
+                f"Config: signal_lot_budget_rs ({self.signal_lot_budget_rs}) != "
+                f"risk_per_trade ({self.risk_per_trade}). "
+                "These must be equal — option_plan uses min(both), so the lower value silently wins. "
+                "Set both to the same value to avoid unexpected lot sizing.",
+                UserWarning,
+                stacklevel=2,
+            )
+
+        # Warn when aggregate risk cap is tighter than a single trade's loss limit.
+        # This would immediately block new entries as soon as the first trade opens.
+        if (self.paper_max_aggregate_risk_rs > 0 and
+                self.paper_max_aggregate_risk_rs < self.paper_max_loss_per_trade_rs):
+            warnings.warn(
+                f"Config: paper_max_aggregate_risk_rs (₹{self.paper_max_aggregate_risk_rs:,.0f}) "
+                f"< paper_max_loss_per_trade_rs (₹{self.paper_max_loss_per_trade_rs:,.0f}). "
+                "The aggregate cap is smaller than a single trade's loss limit — no new positions "
+                "will ever open. Set paper_max_aggregate_risk_rs ≥ paper_max_loss_per_trade_rs.",
+                UserWarning,
+                stacklevel=2,
+            )
