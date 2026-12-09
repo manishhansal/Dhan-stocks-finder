@@ -669,7 +669,7 @@ def make_fake_live_signal(
     side: str = "LONG",
     ask: float = 20.0,
     lot: int = 500,
-    stop_pct: float = 0.15,
+    stop_pct: float = 0.09,  # RC-4 FIX: 9% gives risk=(20×0.09×500)=₹900 ≤ ₹1,000 natural limit
     is_index: bool = False,
     signal_id: str | None = None,
     opt_quality_above_vwap: bool = True,
@@ -740,6 +740,12 @@ def make_fake_live_signal(
         passes = True
         rvol = 2.0
         activity = 70.0
+        vel = 1.0
+        burst = 2.0
+        comps = {}
+        oi_state = "LONG BUILDUP"
+        oi_chg_pct = 0.0
+        fails = []
 
     sig.ev = FakeEv()
     sig.ev.rvol = rvol
