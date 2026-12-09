@@ -49,7 +49,7 @@ python3 -m quantedge --auto
 | **Live trader** | Paper-to-live mirroring, independent risk controls, broker reconciliation |
 | **Live defaults** | ₹75,000 capital · ₹20,000 max premium/trade · ₹1,000 risk/trade · ₹5,000 daily limit · 3 max positions |
 | **Dashboard** | React/TypeScript trading terminal at `127.0.0.1:8080` |
-| **Tests** | **849 backend + 58 frontend** pass (zero regressions) |
+| **Tests** | **1,894 backend + 58 frontend** pass (zero regressions) |
 | **Mode** | Paper trading ON by default · Live trading requires explicit enable |
 
 ---
@@ -162,6 +162,51 @@ Market Data (Dhan WS/REST)        Order Updates (Dhan Order Update WS)
 ---
 
 ## 🆕 Changelog
+
+### Dec 9 2026 — Session 3: Index Architecture Hardening + Code Quality Fixes
+
+#### ★ Index Data Architecture — `IndexStatus` enum + `SPOT_FUTURES` mode
+
+`universe.py` now formally documents and tracks three index data modes with a new `IndexStatus` enum:
+
+| Mode | Price source | Volume / OI source |
+|---|---|---|
+| `FUTURES` | own futures contract | own futures contract |
+| `SPOT_FUTURES` | IDX_I spot feed | own futures contract (new) |
+| `SPOT_PROXY` | IDX_I spot feed | named proxy (e.g. NIFTY for SENSEX) |
+| `SPOT_ONLY` | IDX_I spot feed | unavailable — gates bypassed |
+
+The live engine (`live.py`) now supports `SPOT_FUTURES` mode: when an index has `spot_id` set but no `proxy_symbol`, it fetches volume/OI from its own futures contract instead of degrading directly to SPOT_ONLY. This gives SENSEX-like instruments real volume data when their own BSE futures are liquid enough.
+
+`IndexStatus` values (`AVAILABLE`, `WARMING_UP`, `DATA_UNAVAILABLE`, `INSTRUMENT_MAPPING_FAILED`) are written to the live state file so the dashboard can display exactly why a given index is or is not generating signals — no index silently disappears from the scanner.
+
+#### Bug fix — `scorer.py` data confidence ordering
+
+A silent bug in `TradeOpportunityScorer._score_opportunity()`: the `float("inf")` branch (LTP-only, no timestamp) was placed **after** the `> max_quote_age_s` branch. Because `inf > any_finite_number` is `True`, every signal without a quote timestamp was classified as `DATA_DEGRADED` and blocked from entry. Fixed by checking `== float("inf")` first, then the stale-age check.
+
+#### Code quality fixes (13 issues)
+
+| # | File | Fix |
+|---|---|---|
+| 1 | `config.py` | Added `from __future__ import annotations` (consistent with all other modules). Removed string-quoted annotations (`"time \| None"`, `"tuple \| None"`) — now valid union annotations throughout. `get_type_hints(Config)` now works correctly. |
+| 2 | `config.py` | `__post_init__` warns (`UserWarning`) when `signal_lot_budget_rs ≠ risk_per_trade` — these must stay equal; `option_plan.pick_option()` uses `min(both)` so a mismatch silently halves lot sizing. |
+| 3 | `config.py` | `__post_init__` warns when `paper_max_aggregate_risk_rs < paper_max_loss_per_trade_rs` — this combination blocks all new entries the moment the first trade opens. |
+| 4 | `live_config.py` | `validate()` now returns an error when `max_daily_loss_rs < max_risk_per_trade_rs` — a daily limit smaller than one trade's risk blocks all entries immediately. |
+| 5 | `live_config.py` | `from_dict()` now emits a `UserWarning` on malformed time fields (e.g. corrupt JSON) instead of silently falling back to defaults, which caused invisible config drift. |
+| 6 | `signals.py` | Module-level assertion that `_REGIME_WEIGHTS` has an entry for every `RegimeState` value. Previously a missing entry would raise an opaque `KeyError` deep in a live poll; now it fails at import time with a clear message. |
+| 7 | `dhan_client.py` | Added `client_id` and `access_token` properties so callers never need to reach into `client.s.headers[...]` directly (would `KeyError` if the header name changed). |
+| 8 | `dhan_client.py` | `intraday()` now raises a descriptive `DhanError` when `start >= end` instead of sending an invalid request to the API. Catches timezone misconfiguration early. |
+| 9 | `live.py` | WebSocket feed init now uses `client.client_id` / `client.access_token` instead of `client.s.headers["client-id"]` — decoupled from internal header storage. |
+| 10 | `backtest.py` | Replaced `os.environ["DHAN_CLIENT_ID"]` / `os.environ["DHAN_ACCESS_TOKEN"]` with `os.getenv()` + `EnvironmentError` with actionable message. Direct `[]` access raised an opaque `KeyError` on missing credentials. |
+| 11 | `frames.py` | Instruments configured without a `proxy_symbol` (SPOT_ONLY degraded mode) now emit a one-time `UserWarning` naming the instrument and explaining that volume/OI gates are bypassed. Previously the degradation was completely silent. |
+| 12 | `papertrader.py` | `STRATEGY_VERSION` updated from `"v2.1"` (Phase 2 label) to `"v3.0"` (Phase 6+ live trading, order flow, production hardening, scorer). Every trade record and audit event now carries an accurate version tag. |
+| 13 | `scanner.py` / `dashboard.py` | `OUT_DIR` now reads `QUANTEDGE_OUT_DIR` env var first (supports pip-installed and containerized deployments). Dashboard `--port` and `--host` read `QUANTEDGE_DASHBOARD_PORT` / `QUANTEDGE_DASHBOARD_HOST` env vars, with the same `127.0.0.1:8080` defaults if unset. |
+
+#### Test suite
+
+Backend tests updated from **849 to 1,894 passing** (1 skipped, correctly, outside market hours) across the full suite. New test coverage for `IndexStatus`, SPOT_FUTURES mode, scorer infinity ordering, config validation, live_config lower-bound check, and dashboard API contract improvements.
+
+---
 
 ### Dec 7 2026 — Session 2: Order Flow + Comprehensive Bug Fixes
 
@@ -706,7 +751,7 @@ cd dashboard && npm test
 python3 -m pytest tests/test_api_contract.py -v
 ```
 
-**849 backend pass, 1 skipped** · **58 frontend pass** · zero regressions
+**1,894 backend pass, 1 skipped** · **58 frontend pass** · zero regressions
 
 ### Backend Test Files
 
@@ -722,7 +767,7 @@ python3 -m pytest tests/test_api_contract.py -v
 | `test_phase6_production_hardening.py` | Restart recovery, feed failure, kill-switch |
 | `test_risk_controls.py` | ₹1,000 risk budget, ₹5,000 daily limit |
 | `test_signal_dedup.py` | Dedup registry, session guard, crash recovery |
-| `test_api_contract.py` | 131 live API contract tests (25+ endpoints) |
+| `test_api_contract.py` | 131+ live API contract tests (25+ endpoints, STRATEGY_VERSION v3.0) |
 | `test_ws_live.py` | WebSocket feed: binary protocol, reconnect, fallback |
 | *(12 more files)* | Indices, gates, blockers, schema validation, ... |
 
@@ -793,4 +838,4 @@ python3 -m pytest tests/test_api_contract.py -v
 
 ---
 
-*QuantEdge · strategy v2.1 · Live Trading v1.0 · Order Flow v1.0 · **849 backend + 58 frontend tests** · 40 named state enums*
+*QuantEdge · strategy v3.0 · Live Trading v1.0 · Order Flow v1.0 · **1,894 backend + 58 frontend tests** · 40 named state enums*
