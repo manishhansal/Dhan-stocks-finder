@@ -81,6 +81,13 @@ _REGIME_WEIGHTS: dict[RegimeState, tuple[float, ...]] = {
     RegimeState.TREND:       (0.25, 0.18, 0.12, 0.10, 0.15, 0.10, 0.10),
     RegimeState.RANGE:       (0.14, 0.14, 0.14, 0.14, 0.12, 0.17, 0.15),
 }
+# Guard: every RegimeState must have an entry.  Catches omissions when new states are added.
+_missing_regime = set(RegimeState) - _REGIME_WEIGHTS.keys()
+if _missing_regime:
+    raise RuntimeError(
+        f"_REGIME_WEIGHTS is incomplete — missing entries for: {_missing_regime}. "
+        "Add a weight tuple for each new RegimeState value."
+    )
 
 
 @dataclass
@@ -155,7 +162,17 @@ def _oi_state(price_chg: float, oi_chg: float) -> OIState:
 
 
 def analyze(stock: FnoStock, df: pd.DataFrame, cfg: Config, now: pd.Timestamp) -> Candidate | None:
-    """Score the last completed bar.  Returns None if data is unusable."""
+    """Score the last completed bar.  Returns None if data is unusable.
+
+    Volume/OI availability
+    ----------------------
+    For spot-priced indices (SENSEX/BANKEX), volume and OI are sourced from a proxy futures
+    contract or may be entirely unavailable (volume=0, oi=0).  This is a valid operating
+    condition — the spot price analysis (trend, structure, momentum) continues normally.
+    Volume-dependent gates (RVOL, turnover, OI score) are skipped when volume=0.
+    The feats dict carries 'volume_available' and 'oi_available' flags so gate_fails()
+    can make the correct choice without duplicating the detection logic.
+    """
     if df is None or df.empty or "oi" not in df:
         return None
     bar = pd.Timedelta(minutes=cfg.interval_min)
@@ -170,8 +187,21 @@ def analyze(stock: FnoStock, df: pd.DataFrame, cfg: Config, now: pd.Timestamp) -
     prev = df[day != today]
     if len(t) < cfg.first_signal_bars or prev.empty:
         return None
-    if df.oi.isna().all() or pd.isna(t.oi.iloc[-1]) or t.oi.iloc[-1] <= 0:
-        return None
+
+    # ── OI data handling ────────────────────────────────────────────────────────
+    # For stocks and futures-priced indices: OI must be present and positive.
+    # For spot-priced indices (SENSEX/BANKEX): OI may be 0 (no traded OI from spot feed).
+    # oi=0 is treated as "data unavailable" rather than "instrument has zero open interest."
+    is_spot_priced = stock.spot_id is not None
+    if not is_spot_priced:
+        if df.oi.isna().all() or pd.isna(t.oi.iloc[-1]) or t.oi.iloc[-1] <= 0:
+            return None
+    else:
+        # Spot-priced index: allow oi=0; replace NaN with 0 so calculations don't fail
+        if df.oi.isna().any():
+            df["oi"] = df["oi"].fillna(0.0)
+            t = df[day == today]
+            prev = df[day != today]
 
     # ---- base series (full history) ----
     tp = (df.high + df.low + df.close) / 3
@@ -248,10 +278,15 @@ def analyze(stock: FnoStock, df: pd.DataFrame, cfg: Config, now: pd.Timestamp) -
     # ENGINE 4: STRUCTURE — opening range + day high/low + prior-day high/low
     # ================================================================
     vw = float(vwap.iloc[-1])
-    if not np.isfinite(vw):   # zero-volume instrument or trading halt today
-        return None           # cannot compute a valid VWAP-relative signal
+    if not np.isfinite(vw):
+        if not is_spot_priced:
+            # Stocks and futures-priced indices: a valid VWAP must be calculable
+            return None           # cannot compute a valid VWAP-relative signal
+        # Spot-priced index with volume=0: use typical price as VWAP proxy
+        # (approximates price location without real volume weights)
+        vw = float(((t.high + t.low + t.close) / 3).iloc[-1])
     vwap_dist = (close - vw) / atr
-    vwap_slope = float(vwap.iloc[-1] - vwap.iloc[-4]) / atr if n >= 4 else 0.0
+    vwap_slope = float(vwap.iloc[-1] - vwap.iloc[-4]) / atr if n >= 4 and np.isfinite(float(vwap.iloc[-4])) else 0.0
     or_hi = float(t.high.iloc[:cfg.or_bars].max())
     or_lo = float(t.low.iloc[:cfg.or_bars].min())
     hh = t.high.cummax().shift(1)
@@ -402,6 +437,11 @@ def analyze(stock: FnoStock, df: pd.DataFrame, cfg: Config, now: pd.Timestamp) -
         "ut_short": float(ut_short_state),
         # engine alignment
         "aligned_count": float(aligned_count),
+        # Data availability flags (used by gate_fails to skip irrelevant gates)
+        # volume_available=0 when volume=0 (spot-priced index with no futures data)
+        # oi_available=0    when oi=0 (spot-priced index with no futures OI)
+        "volume_available": float(float(t.volume.sum()) > 0),
+        "oi_available": float(float(t.oi.iloc[-1]) > 0),
     }
 
     # ── Phase 2: Detailed regime + opportunity + directional factors ──────────
@@ -526,14 +566,22 @@ def gate_fails(g: dict, side: str, cfg: Config, oi_state: str = "",
             f.append("ZLEMA trend not aligned")
     if s * roc6 < min_roc:
         f.append(f"6-bar move {roc6:+.2f} ATR")
-    if g["rvol"] < min_rvol:
-        f.append(f"RVOL {g['rvol']:.2f}")
+
+    # Volume-dependent gates: skip for spot-priced index when volume=0
+    # (volume=0 means no futures volume source is available, not "no trading activity")
+    vol_avail = bool(g.get("volume_available", 1.0))  # True by default (non-zero float = True)
+    oi_avail  = bool(g.get("oi_available",    1.0))
+
+    if vol_avail or not is_index:
+        if g["rvol"] < min_rvol:
+            f.append(f"RVOL {g['rvol']:.2f}")
     if g["n"] >= 3 and er < min_er_thr:
         f.append(f"choppy ER {er:.2f}")
-    if s * g["oi_score"] < min_oi_sc:
+    if (oi_avail or not is_index) and s * g["oi_score"] < min_oi_sc:
         f.append(f"OI score {s * g['oi_score']:+.0f} < {min_oi_sc:.0f} ({oi_state}, weak vs its own history)")
-    if g["turnover"] < g["min_turnover"]:
-        f.append("illiquid")
+    if vol_avail or not is_index:
+        if g["turnover"] < g["min_turnover"]:
+            f.append("illiquid")
 
     # ---- NEW GATE 1: Regime filter — block COMPRESSION (QuantEdge v0.3) ----
     if cfg.use_regime_filter and g.get("regime") == RegimeState.COMPRESSION:
