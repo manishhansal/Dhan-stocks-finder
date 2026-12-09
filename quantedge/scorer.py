@@ -484,15 +484,18 @@ class TradeOpportunityScorer:
         ev_rs, rr = self._estimate_ev_rs(sig, pt_rs, sl_rs, trade_costs_rs)
 
         # Data confidence
+        # NOTE: float("inf") must be checked FIRST — inf > any finite number is True,
+        # so placing the stale check first makes the inf branch unreachable (a silent bug
+        # that marks every no-timestamp signal as DATA_DEGRADED and blocks all entries).
         data_conf = 100.0
         is_degraded = False
-        if quote_age_s > cfg.paper_max_quote_age_s:
+        if quote_age_s == float("inf"):
+            data_conf = 60.0  # LTP_ONLY — no timestamp yet; uncertain but not stale
+        elif quote_age_s > cfg.paper_max_quote_age_s:
             data_conf = 20.0
             is_degraded = True
         elif quote_age_s > cfg.paper_max_quote_age_s * 0.5:
             data_conf = 70.0
-        elif quote_age_s == float("inf"):
-            data_conf = 60.0  # LTP_ONLY
 
         # Verdict
         reasons: list[str] = []

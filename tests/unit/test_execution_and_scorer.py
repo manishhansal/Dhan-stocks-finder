@@ -251,6 +251,26 @@ class TestTradeOpportunityScorer:
                              profit_target_rs=1500.0, loss_limit_rs=1000.0)
         assert result.verdict == VERDICT_DATA_DEGRADED
 
+    def test_inf_quote_age_is_not_data_degraded(self):
+        """quote_age_s=inf (no LTP timestamp) must NOT produce DATA_DEGRADED.
+
+        Regression test for the unreachable-elif bug: float("inf") > 30.0 is True,
+        so placing the stale check before the inf check silently kills every signal
+        whose option security_id has not yet appeared in extra_ltp — i.e. every new
+        entry candidate — marking it DATA_DEGRADED and blocking all paper trades.
+        """
+        from quantedge.scorer import VERDICT_DATA_DEGRADED
+        scorer = TradeOpportunityScorer(CFG)
+        sig = _MockSig()
+        result = scorer.score(sig, mood_score=0.0, quote_age_s=float("inf"),
+                              profit_target_rs=1500.0, loss_limit_rs=1000.0)
+        assert result.verdict != VERDICT_DATA_DEGRADED, (
+            "quote_age_s=inf must be treated as LTP_ONLY (unknown freshness), "
+            "not as a stale/degraded quote that blocks all entries"
+        )
+        assert result.data_confidence == 60.0  # LTP_ONLY confidence level
+        assert not result.is_data_degraded
+
     def test_buyer_trap_produces_low_score(self):
         """BUYER_TRAP option quality → low opportunity score or degraded verdict."""
         scorer = TradeOpportunityScorer(CFG)
