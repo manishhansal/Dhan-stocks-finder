@@ -23,7 +23,7 @@ from .signals import Candidate, analyze, select_top
 from .states import PlanState, ScannerPhase, AuthRetryState, EmptyScanState
 from .universe import FnoStock, build_universe
 
-OUT_DIR = Path(__file__).resolve().parent.parent / "out"
+OUT_DIR = Path(os.environ.get("QUANTEDGE_OUT_DIR", "") or Path(__file__).resolve().parent.parent / "out")
 
 # --- named constants for implicit thresholds ------------------------------------------------
 # Auth retry alerting: notify on the first failure, then every Nth to avoid spamming the user.

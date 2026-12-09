@@ -1642,7 +1642,21 @@ class Handler(BaseHTTPRequestHandler):
             self._send_error(404, f"Unknown live-trading POST endpoint: {endpoint}")
 
 
-def make_server(host: str = "127.0.0.1", port: int = 8080) -> ThreadingHTTPServer:
+def make_server(host: str = "127.0.0.1", port: int = 8080,
+                out_dir: "Path | None" = None) -> ThreadingHTTPServer:
+    """Create the dashboard HTTP server.
+
+    Parameters
+    ----------
+    host, port : listening address
+    out_dir    : directory containing paper_trades.json, signals_*.json, etc.
+                 Defaults to ROOT/out (production).  Pass a temp-dir in tests.
+    """
+    if out_dir is not None:
+        class _TestHandler(Handler):
+            pass
+        _TestHandler.out_dir = Path(out_dir)
+        return ThreadingHTTPServer((host, port), _TestHandler)
     return ThreadingHTTPServer((host, port), Handler)
 
 
@@ -1680,18 +1694,21 @@ def _load_dotenv() -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(prog="quantedge.dashboard")
-    ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--port", type=int,
+                    default=int(os.environ.get("QUANTEDGE_DASHBOARD_PORT", 8080)))
+    ap.add_argument("--host", type=str,
+                    default=os.environ.get("QUANTEDGE_DASHBOARD_HOST", "127.0.0.1"))
     ap.add_argument("--out", type=Path, default=OUT_DIR, help="scanner output folder (default ./out)")
     ap.add_argument("--log", type=Path, default=LOG_FILE)
     a = ap.parse_args()
     _load_dotenv()   # load .env so DHAN_* credentials are available for live trading
     Handler.out_dir, Handler.log_file = a.out, a.log
     try:
-        srv = make_server(port=a.port)
+        srv = make_server(host=a.host, port=a.port)
     except OSError as e:
-        print(f"Cannot bind 127.0.0.1:{a.port}: {e}", file=sys.stderr)
+        print(f"Cannot bind {a.host}:{a.port}: {e}", file=sys.stderr)
         return 1
-    print(f"QuantEdge dashboard: http://127.0.0.1:{a.port}  (read-only, localhost only). Ctrl+C to stop.", flush=True)
+    print(f"QuantEdge dashboard: http://{a.host}:{a.port}  (read-only, localhost only). Ctrl+C to stop.", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
