@@ -62,6 +62,9 @@ def _make_sig(stock, ask: float, stop_pct: float = 0.10):
         from quantedge.states import OptionQuality
         opt_quality = OptionQuality.ABOVE_VWAP
         signal_id = str(uuid.uuid4())
+        base_composite = 70.0
+        opportunity_type = None
+        source = None
 
         class ev:
             passes = True
@@ -81,11 +84,13 @@ def _trader(tmp, capital=200_000.0, **kwargs):
 class IndexSizingFormulaTests(unittest.TestCase):
 
     def test_example_a_ask100_lot75_budget20000(self):
-        """ask=100, lot=75, budget=20,000 → n_lots=2, qty=150, deployed<=20,000."""
+        """ask=100, lot=75, budget=20,000 → n_lots sized by both capital AND risk.
+        RC-4: stop_pct=0.06 → risk/lot=₹450, risk_cap_lots=floor(1000/450)=2.
+        capital_lots=floor(20000/7500)=2. n_lots=min(2,2)=2, qty=150, deployed≤20,000."""
         with tempfile.TemporaryDirectory() as d:
             stock = _index_stock("NIFTY", lot=75)
             t = _trader(Path(d))
-            sig = _make_sig(stock, ask=100.0, stop_pct=0.15)
+            sig = _make_sig(stock, ask=100.0, stop_pct=0.06)
             t._open(sig, NOW)
             self.assertEqual(len(t.positions), 1)
             pos = t.positions[0]
@@ -126,17 +131,19 @@ class IndexSizingFormulaTests(unittest.TestCase):
                 self.assertGreater(pos.n_lots, 0)
 
     def test_different_lot_sizes_handled_correctly(self):
-        """BANKNIFTY with lot=15 and ask=200: 200*15=3,000 → n_lots=6, qty=90."""
+        """BANKNIFTY lot=15, ask=200: capital_lots=6, risk_lots=floor(1000/300)=3.
+        RC-4: n_lots=min(6,3)=3 (risk budget constrains to 3 lots), qty=45."""
         with tempfile.TemporaryDirectory() as d:
             stock = _index_stock("BANKNIFTY", lot=15)
             t = _trader(Path(d))
-            sig = _make_sig(stock, ask=200.0, stop_pct=0.10)
+            sig = _make_sig(stock, ask=200.0, stop_pct=0.10)  # risk/lot=20×15=₹300
             t._open(sig, NOW)
             if t.positions:
                 pos = t.positions[0]
-                # floor(20000/3000) = 6
-                self.assertEqual(pos.n_lots, 6)
-                self.assertEqual(pos.lot_size, 90)   # 6 × 15
+                # capital_lots=floor(20000/3000)=6, risk_lots=floor(1000/300)=3
+                # n_lots=min(6,3)=3 (RC-4: risk budget takes priority)
+                self.assertEqual(pos.n_lots, 3)
+                self.assertEqual(pos.lot_size, 45)   # 3 × 15
                 self.assertLessEqual(pos.cost_rs, BUDGET)
 
     def test_stock_signal_always_1_lot(self):
@@ -271,13 +278,22 @@ class ConcurrentIndexPositionTests(unittest.TestCase):
                 self.assertLessEqual(pos.planned_risk_rs, 1001.0)
 
     def test_max_positions_still_enforced(self):
-        """max_positions=3 must be respected even for index trades."""
+        """max_positions=3 must be respected even for index trades via on_poll flow.
+        RC-4: Use make_fake_live_signal for a fully-spec'd signal through _try_open_positions."""
+        from mocks.dhan import make_fake_live_signal
         with tempfile.TemporaryDirectory() as d:
             t = _trader(Path(d), capital=500_000.0, max_positions=3)
+            # Build an active-signal dict with 5 index signals
+            active = {}
             for i in range(5):
-                stock = _index_stock(f"IDX{i}", lot=75)
-                sig = _make_sig(stock, ask=50.0, stop_pct=0.15)
-                t._open(sig, NOW)
+                sig = make_fake_live_signal(
+                    symbol=f"IDX{i}", is_index=True, ask=50.0, lot=75,
+                    stop_pct=0.09, security_id=str(9000 + i),
+                )
+                t._option_ltp_time[str(9000 + i)] = NOW
+                active[(sig.side, sig.stock.symbol)] = sig
+            # _try_open_positions respects max_positions
+            t._try_open_positions(NOW, active)
             self.assertLessEqual(t._open_count, 3)
 
 

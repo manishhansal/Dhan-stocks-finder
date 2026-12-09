@@ -63,10 +63,16 @@ class UniverseTests(unittest.TestCase):
                              "volume": [0, 0, 0], "oi": [None] * 3}, index=idx)
         proxy = pd.DataFrame({"open": 9, "high": 9, "low": 9, "close": 9, "volume": [10, 20], "oi": [100, 110]}, index=idx[:2])
         m = merge_proxy(spot, proxy)
-        self.assertEqual(len(m), 2)
-        self.assertEqual(list(m.close), [2.0, 3.0])                              # price from the index
-        self.assertEqual(list(m.volume), [10.0, 20.0])                           # volume/OI from the proxy
-        self.assertTrue(merge_proxy(spot, None).empty)
+        # Left join: all 3 spot bars are retained; the bar without a proxy row gets volume=0, oi=0
+        self.assertEqual(len(m), 3)
+        self.assertEqual(list(m.close), [2.0, 3.0, 4.0])            # price from the index (all bars)
+        self.assertEqual(list(m.volume), [10.0, 20.0, 0.0])          # volume from proxy; 0 when proxy row missing
+        self.assertEqual(list(m.oi), [100.0, 110.0, 0.0])            # oi from proxy; 0 when proxy row missing
+        # When proxy is None: return spot with volume=0, oi=0 (SPOT_ONLY degraded mode)
+        m_no_proxy = merge_proxy(spot, None)
+        self.assertEqual(len(m_no_proxy), 3)                          # NOT empty — price analysis continues
+        self.assertTrue((m_no_proxy["volume"] == 0).all())
+        self.assertTrue((m_no_proxy["oi"] == 0).all())
 
 
 class FakeClient:
@@ -151,7 +157,8 @@ class LiveIndexTests(unittest.TestCase):
         self.assertEqual((sx.option["segment"], sx.option["instrument"]), ("BSE_FNO", "OPTIDX"))
         self.assertEqual(sx.option["lot"], 20)
         self.assertIn(("51", "IDX_I"), self.client.expiry_calls)
-        self.assertIn(("51", "IDX_I", "2025-12-09"), self.client.chain_calls)   # skips the 1-day expiry
+        # index_opt_min_dte=0: nearest available expiry is used (2025-12-02, 1 day away)
+        self.assertIn(("51", "IDX_I", "2025-12-02"), self.client.chain_calls)
         self.assertIn(("0", "NSE_EQ", "2025-12-30"), self.client.chain_calls)   # stocks keep their own expiry
         self.assertEqual(sum(1 for c in self.client.expiry_calls if c == ("51", "IDX_I")), 1)   # cached
         j = json.loads((Path(self.tmp.name) / "live_state.json").read_text())

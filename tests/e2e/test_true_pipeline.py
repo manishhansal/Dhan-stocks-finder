@@ -78,7 +78,7 @@ def _run_pipeline(
     direction: str,
     n_bars: int = 15,
     side: str = "LONG",
-    lot_size: int = 500,
+    lot_size: int = 100,            # RC-4: 100 gives natural risk ≈ ₹875 ≤ ₹1,000 paper budget
     base_price: float = 1000.0,
     tmp_path: Path | None = None,
     expiry: str = "2026-12-25",
@@ -357,16 +357,17 @@ class TestPipelineInvariants:
 class TestProfitablePipelineScenario:
     def test_complete_profitable_path_bullish(self, tmp_path):
         """Full pipeline: bullish candles → CE signal → entry → target → positive P&L."""
+        lot_size = 100   # RC-4: natural risk ≈ ₹875 ≤ ₹1,000 paper budget
         df = build_session_df(SESSION_DATE, 5, "up", 15)
-        stock = FnoStock("TEST", "1", date(2026, 12, 25), 500, "2")
+        stock = FnoStock("TEST", "1", date(2026, 12, 25), lot_size, "2")
         now = df.index[-1] + pd.Timedelta(minutes=5, seconds=10)
         cand = analyze(stock, df, CFG, now)
         
         if cand is None or cand.composite <= 0:
             pytest.skip("No bullish signal from raw candles")
         
-        chain = build_option_chain(cand.close, "2026-12-25", "LONG")
-        opt = pick_option(chain, "LONG", cand.plan["LONG"]["risk"], 500, "2026-12-25", CFG)
+        chain = build_option_chain(cand.close, "2026-12-25", "LONG", lot_size=lot_size)
+        opt = pick_option(chain, "LONG", cand.plan["LONG"]["risk"], lot_size, "2026-12-25", CFG)
         if opt is None:
             pytest.skip("No option available")
         
@@ -390,16 +391,17 @@ class TestProfitablePipelineScenario:
 
     def test_complete_profitable_path_bearish(self, tmp_path):
         """Full pipeline: bearish candles → PE signal → entry → target → positive P&L."""
+        lot_size = 100   # RC-4: natural risk ≈ ₹875 ≤ ₹1,000 paper budget
         df = build_session_df(SESSION_DATE, 5, "down", 15)
-        stock = FnoStock("TEST", "1", date(2026, 12, 25), 500, "2")
+        stock = FnoStock("TEST", "1", date(2026, 12, 25), lot_size, "2")
         now = df.index[-1] + pd.Timedelta(minutes=5, seconds=10)
         cand = analyze(stock, df, CFG, now)
         
         if cand is None or cand.composite >= 0:
             pytest.skip("No bearish signal from raw candles")
         
-        chain = build_option_chain(cand.close, "2026-12-25", "SHORT")
-        opt = pick_option(chain, "SHORT", cand.plan["SHORT"]["risk"], 500, "2026-12-25", CFG)
+        chain = build_option_chain(cand.close, "2026-12-25", "SHORT", lot_size=lot_size)
+        opt = pick_option(chain, "SHORT", cand.plan["SHORT"]["risk"], lot_size, "2026-12-25", CFG)
         if opt is None:
             pytest.skip("No option available")
         

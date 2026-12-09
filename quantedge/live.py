@@ -304,20 +304,29 @@ def evaluate(ctx: Ctx, snaps: deque, q: Quote, side: str, cfg: Config, now: pd.T
         f.append(f"3-min move {vel:+.2f} ATR < {min_vel}")
     if vel1 <= 0:
         f.append("stalled in the last minute")
-    if burst < min_burst:
-        f.append(f"volume burst {burst:.1f}x < {min_burst}")
+
+    # Spot-only index mode: volume=0 means no futures data, NOT "no trading"
+    # Skip all volume-dependent gates; price-based gates still apply.
+    spot_only_index = is_index and q.volume == 0
+
+    if not spot_only_index:
+        if burst < min_burst:
+            f.append(f"volume burst {burst:.1f}x < {min_burst}")
     if ext > max_ext:
         f.append(f"{ext:.2f} ATR off the day {'high' if s > 0 else 'low'}")
     if s * vwap_atr <= 0:
         f.append("wrong side of VWAP")
     if s * vwap_atr > cfg.max_vwap_dist_atr:
         f.append("extended from VWAP")
-    if rvol < min_rvol_live:
-        f.append(f"day RVOL {rvol:.2f}")
+    if not spot_only_index:
+        if rvol < min_rvol_live:
+            f.append(f"day RVOL {rvol:.2f}")
     if q.last_trade is None or (now - q.last_trade).total_seconds() > cfg.live_max_trade_age_s:
-        f.append("no recent trade")
-    if dvol * q.ltp < cfg.live_min_window_turnover:
-        f.append("thin: low rupee volume in the window")
+        if not spot_only_index:
+            f.append("no recent trade")
+    if not spot_only_index:
+        if dvol * q.ltp < cfg.live_min_window_turnover:
+            f.append("thin: low rupee volume in the window")
     if opening:
         ref = q.prev_close or ctx.prev_close
         if ref > 0 and s * (q.ltp / ref - 1) <= 0:
@@ -326,8 +335,9 @@ def evaluate(ctx: Ctx, snaps: deque, q: Quote, side: str, cfg: Config, now: pd.T
         b = ctx.base
         if s * b.composite < min_ctx:
             f.append(f"5m context {b.composite:+.0f} < {min_ctx:.0f}")
-        if s * b.scores.get("oi", 0.0) < -cfg.min_oi_score:
-            f.append(f"5m OI against ({b.oi_state})")
+        if not spot_only_index:
+            if s * b.scores.get("oi", 0.0) < -cfg.min_oi_score:
+                f.append(f"5m OI against ({b.oi_state})")
         # 15-minute trend alignment gate
         # Only applied when use_15m_filter is True AND the 15m trend is non-zero
         # (zero means insufficient 15m history — benefit of doubt given)
@@ -619,6 +629,11 @@ class LiveEngine:
         for u in self.universe:
             if u.spot_id:
                 req["IDX_I"].add(int(u.spot_id))
+                # Spot-priced index with no proxy: also request own futures for vol/OI
+                # This allows SENSEX (or similar) to get volume/OI from its own BSE futures
+                # independently, without requiring a proxy like NIFTY.
+                if not u.proxy_symbol and u.fut_security_id:
+                    req.setdefault(u.fut_segment, set()).add(int(u.fut_security_id))
             else:
                 req.setdefault(u.fut_segment, set()).add(int(u.fut_security_id))
         for sig in self._tracked():
@@ -685,16 +700,38 @@ class LiveEngine:
         if not u.spot_id:
             seg = data.get(u.fut_segment) or {}
             return parse_quote(seg.get(str(u.fut_security_id)) or {})
+        # Spot-priced index: price always from IDX_I spot feed
         iq = self.idx_q.get(str(u.spot_id))
-        proxy = self.by_sym.get(u.proxy_symbol or "")
-        pq = self._quote_for(proxy, data) if proxy is not None else None
-        if iq is None or pq is None:
-            return None
+        if iq is None:
+            return None   # spot price must be available; can't do anything without it
         ctx = self.ctx.get(u.symbol)
         vwap = ctx.vwap_proxy if ctx and ctx.vwap_proxy > 0 else 0.0
-        # price, range and prev close from the index; volume, OI and book from the proxy future
-        return Quote(ltp=iq.ltp, volume=pq.volume, oi=pq.oi, vwap=vwap, day_high=iq.day_high, day_low=iq.day_low,
-                     prev_close=iq.prev_close, buy_qty=pq.buy_qty, sell_qty=pq.sell_qty, last_trade=iq.last_trade)
+
+        # Try to obtain volume/OI from: (1) named proxy, (2) own futures, (3) degrade to 0
+        pq: Quote | None = None
+        if u.proxy_symbol:
+            # SPOT_PROXY mode (e.g. old SENSEX → NIFTY): use named proxy's already-loaded quote
+            proxy = self.by_sym.get(u.proxy_symbol)
+            if proxy is not None:
+                pq = self._quote_for(proxy, data)
+        elif u.fut_security_id:
+            # SPOT_FUTURES mode (e.g. SENSEX with its own BSE futures): use own futures for vol/OI
+            fut_seg_data = data.get(u.fut_segment) or {}
+            pq = parse_quote(fut_seg_data.get(str(u.fut_security_id)) or {})
+
+        if pq is not None:
+            # Full or proxy mode: price from spot, volume/OI/book from the vol source
+            return Quote(ltp=iq.ltp, volume=pq.volume, oi=pq.oi, vwap=vwap,
+                         day_high=iq.day_high, day_low=iq.day_low,
+                         prev_close=iq.prev_close, buy_qty=pq.buy_qty, sell_qty=pq.sell_qty,
+                         last_trade=iq.last_trade)
+
+        # SPOT_ONLY degraded mode: volume/OI unavailable
+        # Analysis continues with price-only data; volume/OI gates are bypassed in evaluate().
+        return Quote(ltp=iq.ltp, volume=0.0, oi=0.0, vwap=vwap,
+                     day_high=iq.day_high, day_low=iq.day_low,
+                     prev_close=iq.prev_close, buy_qty=0.0, sell_qty=0.0,
+                     last_trade=iq.last_trade)
 
     def _tracked(self) -> list[LiveSignal]:
         return list(self.active.values()) + [s for s in self.recent if s.status in (
@@ -743,6 +780,17 @@ class LiveEngine:
         for u in self.universe:
             ctx, q = self.ctx.get(u.symbol), self.quotes.get(u.symbol)
             if ctx is None or q is None:
+                if u.is_index:
+                    # Track why this index has no signal — explicit status for dashboard
+                    reason = "WARMING_UP" if ctx is None else "DATA_UNAVAILABLE"
+                    if u.symbol not in self.index_watch:
+                        self.index_watch[u.symbol] = {}
+                    self.index_watch[u.symbol].update({
+                        "_t": now, "symbol": u.symbol, "status": reason,
+                        "data_mode": u.data_mode,
+                        "ltp": None, "day_pct": None, "activity": 0,
+                        "passes": False, "fails": [reason],
+                    })
                 continue
             for side in ("LONG", "SHORT"):
                 key = (side, u.symbol)
@@ -761,14 +809,18 @@ class LiveEngine:
                         sig.ev, sig.mood_adj, sig.rel_strength = ev, adj, rs
                     if u.is_index:
                         w = self.index_watch.get(u.symbol)
-                        if w is None or w.get("_t") != now or ev.activity > w["activity"]:
+                        if w is None or w.get("_t") != now or ev.activity > w.get("activity", 0):
                             pc = q.prev_close or ctx.prev_close
                             self.index_watch[u.symbol] = {
                                 "_t": now, "symbol": u.symbol, "ltp": q.ltp,
+                                "data_mode": u.data_mode,
                                 "day_pct": round((q.ltp / pc - 1) * 100, 2) if pc > 0 else None,
                                 "side": side, "activity": round(ev.activity, 1), "vel_atr": round(ev.vel, 2),
                                 "burst": round(ev.burst, 1), "oi_state": ev.oi_state, "passes": ev.passes,
-                                "fails": ev.fails[:3], "proxy": u.proxy_symbol}
+                                "fails": ev.fails[:3], "proxy": u.proxy_symbol,
+                                "spot_only": q.volume == 0,
+                                "status": "SIGNAL_ACTIVE" if ok else ("NO_VALID_MOMENTUM" if not ev.fails else "FILTER_REJECTED"),
+                            }
                 if ok:
                     self.streak[key] = self.streak.get(key, 0) + 1
                     self.miss[key] = 0
@@ -832,16 +884,23 @@ class LiveEngine:
         for key, sig in list(self.active.items()):
             if self._confirmation_state(key) == SignalConfirmationState.DROPPED:
                 del self.active[key]
-                # L-2: unsubscribe the option from the WS feed when the signal fades
+                # RC-2 FIX (subscription lifecycle): Only unsubscribe the option when
+                # NO open paper or live position still needs it.  Previously, unsubscribing
+                # on signal fade stopped LTP updates for open positions whose signal had faded.
+                # Now we check paper_option_ids (populated by the main loop from open positions)
+                # before releasing the subscription.
                 if sig.option and self._feed is not None:
-                    old_sub = (sig.option.get("segment", "NSE_FNO"),
-                               str(sig.option.get("security_id", "")))
+                    old_sid = str(sig.option.get("security_id", ""))
+                    old_sub = (sig.option.get("segment", "NSE_FNO"), old_sid)
                     if old_sub in self._subscribed_opts:
-                        self._subscribed_opts.discard(old_sub)
-                        try:
-                            self._feed.remove_subscriptions({old_sub})
-                        except Exception:
-                            pass   # best-effort; Dhan WS may not support unsubscribe
+                        # Only remove if no open paper position owns this security_id
+                        if old_sid not in self.paper_option_ids:
+                            self._subscribed_opts.discard(old_sub)
+                            try:
+                                self._feed.remove_subscriptions({old_sub})
+                            except Exception:
+                                pass   # best-effort; Dhan WS may not support unsubscribe
+                        # else: open position retains the subscription — do not remove
                 if sig.option:                                   # only shown signals go to "recent"
                     sig.ended = now
                     if sig.status == LivePositionStatus.ACTIVE:
@@ -852,20 +911,47 @@ class LiveEngine:
         self.recent = [s for s in self.recent if now - s.detected <= pd.Timedelta(minutes=cfg.live_recent_min)][:30]
 
     def attach_options(self, now: pd.Timestamp, max_calls: int) -> None:
-        """Option chain (1 call / 3 s) for the best new signals; others wait for the next cycle."""
+        """Option chain (1 call / 3 s) for the best new signals; others wait for the next cycle.
+
+        Scheduling policy:
+        • Index signals are reserved a minimum of cfg.index_chain_reserved calls per cycle.
+          This prevents a large stock universe from indefinitely starving index qualification.
+        • Remaining calls are allocated to stock signals ranked by activity score.
+        • If index demand is below the reservation, unused slots roll over to stocks.
+        • After reserved index calls are satisfied, any remaining budget can be used for
+          additional index signals (beyond the reservation).
+        """
         need = sorted((s for s in self.active.values() if s.option is None and s.stock.symbol not in self.dropped
                        and (self.cfg.stock_signals or s.stock.is_index)),
                       key=lambda s: s.rank, reverse=True)
-        top_need = [s for s in need if s.stock.is_index][: self.cfg.index_top]
+        index_need = [s for s in need if s.stock.is_index][: self.cfg.index_top]
+        stock_need = []
         for side in ("LONG", "SHORT"):
-            top_need += [s for s in need if s.side == side and not s.stock.is_index][: self.cfg.top_n + 1]
-        for sig in sorted(top_need, key=lambda s: s.rank, reverse=True)[:max_calls]:
+            stock_need += [s for s in need if s.side == side and not s.stock.is_index][: self.cfg.top_n + 1]
+
+        # Guarantee minimum index chain call budget to prevent starvation
+        reserved = getattr(self.cfg, "index_chain_reserved", 2)
+        index_budget = min(len(index_need), min(reserved, max_calls))
+        stock_budget = max_calls - index_budget
+
+        # Build the final list: reserved index slots first, then stocks by rank
+        to_process = sorted(index_need, key=lambda s: s.rank, reverse=True)[:index_budget]
+        to_process += sorted(stock_need, key=lambda s: s.rank, reverse=True)[:stock_budget]
+        # If there is remaining budget after stocks (e.g. few stocks needing chain), give to indices
+        if len(to_process) < max_calls and len(index_need) > index_budget:
+            extra_idx = [s for s in index_need if s not in to_process]
+            to_process += sorted(extra_idx, key=lambda s: s.rank, reverse=True)[:max_calls - len(to_process)]
+
+        for sig in to_process:
             st = sig.stock
             ukey = (st.eq_security_id, st.under_seg)
+            # Use index-specific min_dte for index options (allow nearest weekly expiry)
+            # Stock options keep the standard opt_min_dte to avoid expiry-week gamma risk
+            min_dte = getattr(self.cfg, "index_opt_min_dte", 0) if st.is_index else self.cfg.opt_min_dte
             try:
                 if ukey not in self.expiries:
                     self.expiries[ukey] = pick_expiry(self.client.expiry_list(st.eq_security_id, st.under_seg),
-                                                      now.date(), self.cfg.opt_min_dte)
+                                                      now.date(), min_dte)
                 expiry = self.expiries[ukey]
                 if expiry is None:
                     raise DhanError("no suitable option expiry")
@@ -1095,8 +1181,8 @@ def run_live(client: DhanClient, universe: list[FnoStock], cfg: Config, out_dir:
             for sid in (cfg.nifty_id, cfg.banknifty_id, cfg.vix_id):
                 initial_subs.add(("IDX_I", str(sid)))
             feed = DhanFeed(
-                client_id=client.s.headers["client-id"],
-                access_token=client.s.headers["access-token"],
+                client_id=client.client_id,
+                access_token=client.access_token,
                 log=print,
             )
             feed.start(initial_subs)
@@ -1291,79 +1377,91 @@ def run_live(client: DhanClient, universe: list[FnoStock], cfg: Config, out_dir:
         if now.hour * 60 + now.minute < sess_min_live:
             time.sleep(min(30.0, (now.normalize() + pd.Timedelta(minutes=sess_min_live) - now).total_seconds() + 1))
             continue
-        if eng.poll(now):
+        # RC-6 FIX: Always update open paper-position IDs and subscriptions so position
+        # monitoring is independent of whether the market-data poll succeeds.
+        # This decouples: "can we scan for signals?" from "can we manage open positions?"
+        new_paper_ids = {
+            str(pos.security_id): getattr(pos, "opt_segment", "NSE_FNO")
+            for pos in paper.positions
+            if pos.is_open and pos.security_id
+        }
+        eng.paper_option_ids = new_paper_ids
+        # Subscribe paper position options to the WebSocket feed immediately.
+        # Done outside the poll-success block so subscriptions are maintained even
+        # when REST quota is exhausted or the feed is briefly unavailable.
+        if feed is not None and new_paper_ids:
+            new_subs = {(seg, sid) for sid, seg in new_paper_ids.items()}
+            already = eng._subscribed_opts
+            to_sub = new_subs - already
+            if to_sub:
+                feed.add_subscriptions(to_sub)
+                eng._subscribed_opts.update(to_sub)
+
+        poll_ok = eng.poll(now)
+        if poll_ok:
             passing = eng.evaluate_all(now)
             eng.attach_options(now, cfg.live_chain_per_cycle)
 
-            # ── paper trading: check exits, open new positions ────────────────────
-            # Before calling on_poll, inject open paper-position option IDs into
-            # eng.paper_option_ids so the NEXT REST poll (or WS feed) always fetches their LTPs.
-            new_paper_ids = {
-                str(pos.security_id): getattr(pos, "opt_segment", "NSE_FNO")
-                for pos in paper.positions
-                if pos.is_open and pos.security_id
-            }
-            eng.paper_option_ids = new_paper_ids
-            # Subscribe paper position options to the WebSocket feed immediately
-            if feed is not None and new_paper_ids:
-                new_subs = {(seg, sid) for sid, seg in new_paper_ids.items()}
-                already = eng._subscribed_opts
-                to_sub = new_subs - already
-                if to_sub:
-                    feed.add_subscriptions(to_sub)
-                    eng._subscribed_opts.update(to_sub)
-            paper.on_poll(now, eng.active, eng.recent, eng.paper_ltp,
-                         mood_score=(eng.mood.score if eng.mood else 0.0))
-            paper.write(now, eng.active, eng.recent)
-            # ─────────────────────────────────────────────────────────────────────
+        # ── paper trading: check exits, open new positions ──────────────────────
+        # RC-6 FIX: on_poll runs UNCONDITIONALLY — both on successful poll and on
+        # poll failure.  On failure, eng.paper_ltp contains last-known prices from
+        # the previous successful cycle, allowing stop-loss and trailing evaluation
+        # to continue using the most recent valid data.
+        # New signal entries are blocked when poll failed (no fresh signal data),
+        # but existing open-position management always proceeds.
+        paper.on_poll(now, eng.active, eng.recent, eng.paper_ltp,
+                     mood_score=(eng.mood.score if eng.mood else 0.0))
+        paper.write(now, eng.active, eng.recent)
+        # ─────────────────────────────────────────────────────────────────────
 
-            # ── live trader: command queue + poll cycle ───────────────────────────
-            if live_trader is not None:
-                try:
-                    # 1. Process any dashboard commands (enable/disable/emergency-stop)
-                    live_trader.process_commands(now)
-                    # 2. Update live LTP cache with the latest eng.paper_ltp
-                    live_trader.on_poll(now, eng.paper_ltp)
-                    # 3. Periodic account snapshot (every ~60s = 12 polls at 5s)
-                    _live_snapshot_tick += 1
-                    if _live_snapshot_tick >= 12:
-                        _live_snapshot_tick = 0
-                        live_trader.write_account_snapshot(now)
-                        live_trader.write_positions_snapshot(now)
-                    # 4. Periodic broker reconciliation (uses reconciliation_interval_s from LiveConfig)
-                    if _live_recon is not None:
-                        _recon_interval = pd.Timedelta(
-                            seconds=live_trader._cfg.reconciliation_interval_s
-                        )
-                        if (_live_recon_last_at is None
-                                or (now - _live_recon_last_at) >= _recon_interval):
-                            _live_recon_last_at = now
-                            try:
-                                _recon_result = _live_recon.reconcile(live_trader, now)
-                                block, reason = _live_recon.should_block_new_entries()
-                                if block != live_trader._reconciliation_blocked:
-                                    live_trader._reconciliation_blocked = block
-                                    live_trader._persist_state()
-                                    if block:
-                                        print(
-                                            f"  ⚠  PERIODIC RECON: blocking entries — {reason}",
-                                            flush=True
-                                        )
-                                    else:
-                                        print(
-                                            "  ✅ PERIODIC RECON: reconciliation clear",
-                                            flush=True
-                                        )
-                            except Exception as _recon_err:
-                                print(
-                                    f"  ! Periodic reconciliation error (non-fatal): {_recon_err}",
-                                    file=sys.stderr, flush=True,
-                                )
-                except Exception as _lt_poll_err:
-                    print(f"  ! live trader poll error (non-fatal): {_lt_poll_err}",
-                          file=sys.stderr, flush=True)
-            # ─────────────────────────────────────────────────────────────────────
+        # ── live trader: command queue + poll cycle ───────────────────────────
+        if live_trader is not None:
+            try:
+                # 1. Process any dashboard commands (enable/disable/emergency-stop)
+                live_trader.process_commands(now)
+                # 2. Update live LTP cache with the latest eng.paper_ltp
+                live_trader.on_poll(now, eng.paper_ltp)
+                # 3. Periodic account snapshot (every ~60s = 12 polls at 5s)
+                _live_snapshot_tick += 1
+                if _live_snapshot_tick >= 12:
+                    _live_snapshot_tick = 0
+                    live_trader.write_account_snapshot(now)
+                    live_trader.write_positions_snapshot(now)
+                # 4. Periodic broker reconciliation (uses reconciliation_interval_s from LiveConfig)
+                if _live_recon is not None:
+                    _recon_interval = pd.Timedelta(
+                        seconds=live_trader._cfg.reconciliation_interval_s
+                    )
+                    if (_live_recon_last_at is None
+                            or (now - _live_recon_last_at) >= _recon_interval):
+                        _live_recon_last_at = now
+                        try:
+                            _recon_result = _live_recon.reconcile(live_trader, now)
+                            block, reason = _live_recon.should_block_new_entries()
+                            if block != live_trader._reconciliation_blocked:
+                                live_trader._reconciliation_blocked = block
+                                live_trader._persist_state()
+                                if block:
+                                    print(
+                                        f"  ⚠  PERIODIC RECON: blocking entries — {reason}",
+                                        flush=True
+                                    )
+                                else:
+                                    print(
+                                        "  ✅ PERIODIC RECON: reconciliation clear",
+                                        flush=True
+                                    )
+                        except Exception as _recon_err:
+                            print(
+                                f"  ! Periodic reconciliation error (non-fatal): {_recon_err}",
+                                file=sys.stderr, flush=True,
+                            )
+            except Exception as _lt_poll_err:
+                print(f"  ! live trader poll error (non-fatal): {_lt_poll_err}",
+                      file=sys.stderr, flush=True)
+        # ─────────────────────────────────────────────────────────────────────
 
+        if poll_ok:
             top = eng.top()
             if eng.write(now, top):
                 print(eng.render(now, top), flush=True)
@@ -1371,6 +1469,10 @@ def run_live(client: DhanClient, universe: list[FnoStock], cfg: Config, out_dir:
                 print(eng.heartbeat(now, len(passing)), flush=True)
                 print(paper.render_heartbeat(now, eng.active, eng.recent), flush=True)
                 last_hb = now
+        elif last_hb is None or now - last_hb >= pd.Timedelta(minutes=1):
+            # On poll failure, still emit heartbeat so operator knows the loop is running
+            print(paper.render_heartbeat(now, eng.active, eng.recent), flush=True)
+            last_hb = now
         left = cfg.live_poll_s - (time.monotonic() - t0)
         if left > 0.5:
             eng.background_refresh(pd.Timestamp.now(tz=IST), left - 0.3)
