@@ -42,7 +42,7 @@ import pandas as pd
 
 
 # ─── strategy/application version helpers ────────────────────────────────────────
-STRATEGY_VERSION = "v2.1"   # Phase 2: signal dedup, risk budget, index sizing
+STRATEGY_VERSION = "v3.0"   # Phase 6: live trading, order flow, production hardening, scorer
 
 def _git_sha() -> str:
     """Return the current git commit short SHA (7 chars), or 'unknown' on failure."""
@@ -683,10 +683,24 @@ class PaperTrader:
                 if entry_date != _today:
                     cost = float(item.get("cost_rs", 0.0))
                     trader.capital += cost
+                    # RC-7 FIX: generate a traceable recovery/migration identity for
+                    # stale positions (like TORNTPHARM: prior-session position with missing
+                    # trade_id/signal_id).  This ensures audit trail completeness even
+                    # when legacy records lack proper identifiers.
+                    old_trade_id = str(item.get("trade_id") or "")
+                    old_signal_id = str(item.get("signal_id") or "")
+                    _recovery_note = (
+                        f"stale:{entry_date}"
+                        + (f":tid={old_trade_id[:8]}" if old_trade_id else ":tid=MISSING")
+                        + (f":sid={old_signal_id[:8]}" if old_signal_id else ":sid=MISSING")
+                    )
                     trader.log(
                         f"  ⚠ STALE POSITION SKIPPED: {item.get('side')} {item.get('symbol')}"
+                        f" {item.get('contract', '')}"
                         f" from {entry_date} (not today {_today})"
                         f" — returning Rs {cost:,.0f} to available capital"
+                        f"  [{_recovery_note}]"
+                        f"  Trade must be manually reconciled against broker records."
                     )
                     continue
 
@@ -932,13 +946,23 @@ class PaperTrader:
 
     # ── LTP resolution ───────────────────────────────────────────────────────────
     def _refresh_ltp_cache(self, active: dict, recent: list, now: pd.Timestamp | None = None) -> None:
+        # RC-1 FIX (stale cache timestamp): Only update _ltp_cache with signal option_ltp
+        # values as a last-resort fallback price — do NOT update _option_ltp_time here.
+        # Timestamps are only valid when they come from a genuine market-data event
+        # (extra_ltp, populated by ingest() with the actual receipt time).
+        # Stamping a signal's cached option_ltp with the current poll time makes stale
+        # prices appear fresh and can silently block stale-quote detection at entry.
         for sig in list(active.values()) + recent:
             if sig.option and sig.option_ltp and sig.option_ltp > 0:
                 sid = str(sig.option.get("security_id") or "")
                 if sid:
-                    self._ltp_cache[sid] = sig.option_ltp
-                    if now is not None:
-                        self._option_ltp_time[sid] = now
+                    # Only update _ltp_cache when we have no fresher data from extra_ltp.
+                    # Never overwrite an extra_ltp entry (which carries a genuine timestamp)
+                    # with a signal's potentially-stale cached LTP.
+                    if sid not in self._extra_ltp:
+                        self._ltp_cache[sid] = sig.option_ltp
+                    # Crucially: do NOT set self._option_ltp_time[sid] = now.
+                    # That would make an old signal price appear freshly received.
 
     def _get_quote_age_s(self, security_id: str, now: pd.Timestamp) -> float:
         """Return age of the last received option quote in seconds (∞ if never seen)."""
@@ -1071,16 +1095,19 @@ class PaperTrader:
         exit_sf = 1.0 - self.cfg.paper_exit_slippage_pct / 100.0
         for pos in list(open_pos):
             ltp = self._get_option_ltp(pos, active, recent)
-            # Phase 3 B3: flag when no executable quote
+            # RC-5 FIX: when no executable quote exists during forced liquidation,
+            # do NOT substitute entry_px (which fabricates a zero-P&L exit).
+            # Record unresolved state and skip — position stays open until recovered.
             if ltp is None or ltp <= 0:
-                ltp = pos.entry_px
                 pos.execution_quality = ExecutionQuality.NO_EXECUTABLE_QUOTE
                 self.log(
                     f"  ⚠️ NO_EXECUTABLE_QUOTE (daily limit exit): {pos.symbol}"
-                    f" — no LTP available, using entry_px {pos.entry_px:.2f} (P&L = 0)"
+                    f" — no LTP; cannot execute forced liquidation honestly."
+                    f" Position left open pending market-data recovery."
                 )
-            if pos.is_trailing:
-                ltp = max(ltp, pos.trail_stop_px)
+                continue  # don't close with a fabricated price
+            # RC-5 FIX: for trailing, don't use max(ltp, trail_stop_px).
+            # If market has gapped below trail_stop, the actual fill is at LTP, not the locked level.
             exit_px  = round(ltp * exit_sf, 2)
             pos.exit_fill = exit_px
             costs = self._calc_costs_rs(
@@ -1193,14 +1220,21 @@ class PaperTrader:
             if status == PaperOutcome.STOP_HIT:
                 exit_px = min(ltp, pos.stop_px)         # gap-down slippage model
             elif status == PaperOutcome.TARGET_HIT:
-                exit_px = pos.profit_target_px
+                # RC-5 FIX: apply exit slippage to target — can't guarantee exact fill.
+                # LTP ≥ target when this triggers; actual fill is bid which is ≤ LTP.
+                # Applying slippage to the target is realistic and conservative.
+                exit_px = round(pos.profit_target_px * exit_slippage_factor, 2)
             elif status == PaperOutcome.TRAIL_STOP:
-                # Trail stop is in profit territory. Use the locked level, not min(ltp, trail_stop)
-                # — the 5-second live polling would catch the reversal at or near the stop price.
-                exit_px = pos.trail_stop_px
+                # RC-5 FIX: gap-down model — LTP dropped to or below trail_stop_px.
+                # Actual fill is min(ltp, trail_stop), same logic as STOP_HIT.
+                # Previous code used trail_stop_px exactly, fabricating a fill at
+                # a price the market may have already gapped through.
+                exit_px = min(ltp, pos.trail_stop_px)
             elif status == PaperOutcome.TRAIL_WEAK_EXIT:
-                # Signal weakened — exit at the locked level (books exactly locked profit)
-                exit_px = pos.trail_stop_px
+                # RC-5 FIX: signal weakened while LTP is ABOVE the trail stop.
+                # Exit at current market (bid-side slippage); LTP > trail_stop here
+                # so exiting at trail_stop would unnecessarily crystallize less profit.
+                exit_px = round(ltp * exit_slippage_factor, 2)
             else:
                 # MARKET_CLOSE: apply bid-side slippage to the LTP
                 exit_px = round(ltp * exit_slippage_factor, 2)
@@ -1790,11 +1824,25 @@ class PaperTrader:
             premium_per_lot = entry_ask * lot
             if premium_per_lot <= 0:
                 return
-            n_lots = int(index_budget_rs // premium_per_lot)
+            # RC-4 FIX: Size by BOTH capital budget AND risk budget; take the minimum.
+            # Previously: n_lots was sized by capital only, then gross-risk gate rejected
+            # multi-lot positions where total_risk exceeded ₹1,000.
+            # Now: pre-size n_lots so that total planned_risk (n_lots × natural_risk_per_lot)
+            # fits within the per-trade loss limit, eliminating gratuitous rejections.
+            n_lots_by_capital = int(index_budget_rs // premium_per_lot)
+            # Compute natural risk per lot to cap lot count by risk budget
+            sig_stop_for_sizing = opt.get("stop", entry_fill * 0.85)
+            risk_per_lot = max(0.0, (entry_fill - sig_stop_for_sizing) * lot)
+            if risk_per_lot > 0:
+                n_lots_by_risk = int(max_loss_per_trade // risk_per_lot)
+            else:
+                n_lots_by_risk = n_lots_by_capital  # no stop data → use capital sizing
+            n_lots = min(n_lots_by_capital, n_lots_by_risk)
             if n_lots == 0:
                 self.log(
                     f"  PAPER SKIP [ZERO_LOTS_AFFORDABLE:"
-                    f" cost/lot Rs {premium_per_lot:,.0f} > budget Rs {index_budget_rs:,.0f}]"
+                    f" cost/lot Rs {premium_per_lot:,.0f} > budget Rs {index_budget_rs:,.0f}"
+                    f" or risk/lot Rs {risk_per_lot:,.0f} > budget Rs {max_loss_per_trade:,.0f}]"
                     f"  {sig.side} {sig.stock.symbol}"
                 )
                 self._signal_registry.add_audit(
@@ -1828,12 +1876,22 @@ class PaperTrader:
                 return
 
         # 5. Risk-budget-aware stop calculation
-        # risk_cap_stop = entry - max_loss / total_qty  (the HIGHEST viable stop price)
-        # final_stop    = max(signal_stop, risk_cap_stop) = tighter of the two
+        # RC-4 FIX: Use the signal's natural stop (from option plan) as the final stop.
+        # Do NOT impose risk_cap_stop as an override — that would artificially tighten
+        # the stop just to fit the ₹1,000 gross limit, which the requirement forbids.
+        # ("Do not tighten stops artificially merely to make otherwise unsuitable
+        #  contracts fit the risk limit.")
+        # Only pct_floor_stop is applied as a LOWER BOUND: a stop below 65% of entry
+        # is unrealistically wide and indicates bad data, not genuine signal design.
+        # If the natural stop gives gross risk > ₹1,000, the gross-risk gate below
+        # correctly REJECTS the trade rather than force-fitting it with a tighter stop.
+        # risk_cap_stop is still computed and stored for journal auditability, but it
+        # NO LONGER overrides the signal's natural stop.
         sig_stop_px    = opt.get("stop", entry_fill * 0.85)
         pct_floor_stop = max(entry_fill * (1 - self.cfg.opt_max_loss_pct / 100), 0.05)
         risk_cap_stop  = max(entry_fill - max_loss_per_trade / total_qty, pct_floor_stop)
-        final_stop     = round(max(sig_stop_px, risk_cap_stop), 2)
+        # Final stop = signal's natural stop, bounded below by pct_floor_stop only.
+        final_stop     = round(max(sig_stop_px, pct_floor_stop), 2)
         final_stop     = max(final_stop, 0.05)
 
         stop_dist     = entry_fill - final_stop
@@ -2166,37 +2224,44 @@ class PaperTrader:
             if not pos.is_open:
                 continue
             ltp = self._get_option_ltp(pos, active, recent)
-            # Phase 3 B3: flag when no executable quote exists instead of silently using entry_px
+            # RC-5 FIX: when LTP is unavailable at session end, record an explicit
+            # unresolved state rather than fabricating a zero-P&L exit at entry_px.
+            # An open position with stale data remains open in terms of risk;
+            # do NOT substitute entry_px as though no trade occurred.
             if ltp is None or ltp <= 0:
-                ltp = pos.entry_px
                 pos.execution_quality = ExecutionQuality.NO_EXECUTABLE_QUOTE
                 self.log(
-                    f"  ⚠️ NO_EXECUTABLE_QUOTE: {pos.symbol} {pos.contract_name}"
-                    f" — no LTP available at session end, using entry_px {pos.entry_px:.2f}"
-                    f" (P&L = 0, flagged for review)"
+                    f"  ⚠️ NO_EXECUTABLE_QUOTE (session end): {pos.symbol} {pos.contract_name}"
+                    f" — no valid LTP at close cutoff; recording UNRESOLVED exit"
+                    f" (entry {pos.entry_px:.2f}, trade_id={pos.trade_id or 'UNKNOWN'})"
                 )
-                # Phase 1 fix (DEFECT-11): write risk event to audit trail.
-                # Previously this condition was flagged via execution_quality but NOT
-                # recorded in risk-events.jsonl, leaving the audit trail incomplete.
                 try:
                     from .reporter import write_risk_event
-                    from .papertrader import STRATEGY_VERSION as _sv
                     write_risk_event(
                         event_type="POSITION_OPEN_NO_LTP",
                         description=(
                             f"No executable option LTP at session end for"
                             f" {pos.symbol} {pos.contract_name} (trade_id={pos.trade_id})"
-                            f" — using entry_px {pos.entry_px:.2f}, P&L forced to 0"
+                            f" — position left UNRESOLVED, requires manual reconciliation"
                         ),
                         symbol=pos.symbol,
                         trade_id=pos.trade_id or "",
                         strategy_version=STRATEGY_VERSION,
                     )
                 except Exception:
-                    pass  # reporter failure must not block session-end close
-            # For trailing positions at session end: exit at max(ltp, trail_stop)
-            if pos.is_trailing:
-                ltp = max(ltp, pos.trail_stop_px)
+                    pass
+                # Leave position open with unresolved exit marker; do NOT close with fake price.
+                # The position will be recovered on next restart and needs manual reconciliation.
+                pos.execution_quality = ExecutionQuality.NO_EXECUTABLE_QUOTE
+                # Still remove from active positions list to avoid re-monitoring after session end,
+                # but do NOT call pos.close() — no fabricated P&L.
+                self.positions.remove(pos)
+                self.closed.append(pos)   # moves to closed list but stays in unresolved state
+                continue
+            # RC-5 FIX: for trailing positions at session end, exit at the CURRENT
+            # LTP with slippage — do NOT use max(ltp, trail_stop_px).
+            # Using max() would fabricate profit above actual market price.
+            # The gap-down risk at session end is real and must be recorded honestly.
             # Apply bid-side exit slippage
             exit_px = round(ltp * exit_slippage_factor, 2)
             pos.exit_fill = exit_px
@@ -2223,7 +2288,7 @@ class PaperTrader:
             self.log(
                 f"  📋 PAPER {reason} ⏰"
                 f"  {pos.side} {pos.symbol}  {pos.contract_name}"
-                f"  entry {pos.entry_px:.2f} → {ltp:.2f}"
+                f"  entry {pos.entry_px:.2f} → {exit_px:.2f}"
                 f"  P&L Rs {pos.pnl_rs:+,.0f}"
                 f"{trail_note}"
             )

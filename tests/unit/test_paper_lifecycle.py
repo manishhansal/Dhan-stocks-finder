@@ -570,3 +570,41 @@ class TestRecovery:
         assert abs(today_pnl) < 100.0, (
             f"Today's P&L should be ~0 after prior-session reload, got {today_pnl:.2f}"
         )
+
+
+class TestScorerInfQuoteAgeRegressionIntegration:
+    """Regression: scorer float('inf') quote age must not block paper entries.
+
+    Before the fix scorer.py had an unreachable elif — float("inf") > 30.0 is True,
+    so the stale-quote branch fired first, marking every signal without a fresh LTP
+    timestamp as DATA_DEGRADED and dropping it in _rank_signals. The paper trader
+    was permanently idle even with qualifying signals in the live engine output.
+    """
+
+    def test_inf_quote_age_does_not_block_paper_entry_via_on_poll(self, tmp_path):
+        """on_poll with no extra_ltp (quote_age_s = inf) must open a position."""
+        t = _make_trader(tmp_path)
+        sig = make_fake_live_signal(side="LONG", rank=85.0, rvol=2.0,
+                                    opt_quality_above_vwap=True)
+        active = {("LONG", "TEST"): sig}
+        # extra_ltp empty => _option_ltp_time empty => quote_age_s = float("inf")
+        t.on_poll(NOW, active, [], extra_ltp={}, mood_score=0.0)
+        assert len(t.positions) == 1, (
+            "Paper trader must open a position when a qualifying signal is present and "
+            "quote_age_s=inf (no LTP timestamp yet). "
+            "0 positions means the scorer float('inf') > 30 bug has regressed."
+        )
+        assert t.positions[0].side == "LONG"
+
+    def test_truly_stale_quote_still_blocks_entry(self, tmp_path):
+        """quote_age_s > paper_max_quote_age_s (genuinely stale) must still block."""
+        t = _make_trader(tmp_path)
+        sig = make_fake_live_signal(side="LONG", rank=85.0, security_id="STALE99")
+        # Seed a stale timestamp for this security_id: 60s ago
+        stale_ts = NOW - pd.Timedelta(seconds=60)
+        t._option_ltp_time["STALE99"] = stale_ts
+        active = {("LONG", "TEST"): sig}
+        t.on_poll(NOW, active, [], extra_ltp={}, mood_score=0.0)
+        assert len(t.positions) == 0, (
+            "Genuinely stale option quote (60s old, limit 30s) must still block entry."
+        )
