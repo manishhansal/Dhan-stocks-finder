@@ -639,7 +639,11 @@ class DhanTradingClient:
         """GET /orders/{order-id} — single order status."""
         try:
             resp = self._get(f"/orders/{order_id}", bucket="order")
-            data = resp if isinstance(resp, dict) and "orderId" in resp else resp.get("data")
+            # Dhan returns a list when the order-id is not found (all-orders fallback
+            # response).  Treat any non-dict response as "not found".
+            if not isinstance(resp, dict):
+                return None
+            data = resp if "orderId" in resp else resp.get("data")
             if data and isinstance(data, dict):
                 return OrderStatus.from_dhan(data)
             return None
@@ -654,7 +658,9 @@ class DhanTradingClient:
         """
         try:
             resp = self._get(f"/orders/external/{correlation_id}", bucket="order")
-            data = resp if isinstance(resp, dict) and "orderId" in resp else resp.get("data")
+            if not isinstance(resp, dict):
+                return None
+            data = resp if "orderId" in resp else resp.get("data")
             if data and isinstance(data, dict):
                 return OrderStatus.from_dhan(data)
             return None

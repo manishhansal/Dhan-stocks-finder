@@ -39,7 +39,7 @@ import pandas as pd
 
 from .dhan_client import IST, DhanAuthError, DhanError
 from .dhan_trading_client import DhanTradingClient, BrokerPosition, OrderStatus
-from .states import ReconciliationState, LiveTradeState
+from .states import ReconciliationState, ReconciliationRunState, LiveTradeState
 
 if TYPE_CHECKING:
     from .live_trader import LiveTrader, LiveTrade
@@ -87,6 +87,10 @@ class LiveReconciliation:
         self._reports_dir = reports_dir
         self._log = log
         self._last_result: ReconciliationResult | None = None
+        # Explicit run-state: prevents None-check business logic in should_block_new_entries.
+        # NEVER_RUN means reconcile() has not been called yet this session; the startup
+        # policy is to allow entries (startup reconciliation is a separate step).
+        self._run_state: ReconciliationRunState = ReconciliationRunState.NEVER_RUN
 
     # ── Main reconciliation entry point ─────────────────────────────────────────
 
@@ -272,6 +276,10 @@ class LiveReconciliation:
 
         self._write_result(result, now)
         self._last_result = result
+        self._run_state = (
+            ReconciliationRunState.PASSED if result.ok
+            else ReconciliationRunState.FAILED
+        )
 
         self._log(
             f"  🔍 RECONCILIATION: ok={result.ok} issues={len(result.issues)} "
@@ -282,18 +290,22 @@ class LiveReconciliation:
 
     def should_block_new_entries(self) -> tuple[bool, str]:
         """Return (should_block, reason) based on last reconciliation result."""
-        if self._last_result is None:
-            return False, ""  # No reconciliation run yet — allow (startup case)
-        if not self._last_result.ok and self._last_result.issues:
+        if self._run_state == ReconciliationRunState.NEVER_RUN:
+            # Startup policy: allow entries before the first reconciliation cycle runs.
+            # Startup-time reconciliation is a separate explicit step.
+            return False, ""
+        if self._run_state == ReconciliationRunState.FAILED:
             return True, f"Reconciliation has {len(self._last_result.issues)} unresolved issues"
         return False, ""
 
     def last_result_summary(self) -> dict:
         """Return the last reconciliation result for the dashboard."""
-        if self._last_result is None:
-            return {"ok": None, "run_at": None, "issues": [], "warnings": []}
+        if self._run_state == ReconciliationRunState.NEVER_RUN:
+            return {"ok": None, "run_at": None, "issues": [], "warnings": [],
+                    "run_state": str(self._run_state)}
         return {
             "ok"                     : self._last_result.ok,
+            "run_state"              : str(self._run_state),
             "run_id"                 : self._last_result.run_id,
             "run_at"                 : self._last_result.timestamp,
             "issues"                 : self._last_result.issues,

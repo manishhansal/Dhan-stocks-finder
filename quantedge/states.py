@@ -827,6 +827,45 @@ class ReconciliationState(StrEnum):
     RESOLVED                = "RESOLVED"
 
 
+class ReconciliationGateState(Enum):
+    """Auto-resolving entry gate driven by periodic reconciliation in LiveTrader.
+
+    Distinct from ReconciliationState (per-trade verification) and from
+    LiveTradingStatus.RECONCILIATION_REQUIRED (a persistent manual-intervention status).
+    This gate is an overlay that blocks new entries while keeping the primary status
+    unchanged.  It clears automatically when the next reconciliation cycle passes.
+
+    Stored as LiveTrader._recon_gate; replaces the implicit ``_reconciliation_blocked: bool``.
+
+    Transition:
+        CLEAR   ──► BLOCKED  (periodic reconciliation finds unresolved mismatches)
+        BLOCKED ──► CLEAR    (later reconciliation cycle passes; gate auto-clears)
+    """
+
+    CLEAR   = auto()   # no unresolved issues; new live entries are allowed
+    BLOCKED = auto()   # active mismatch; new entries blocked pending resolution
+
+
+class ReconciliationRunState(Enum):
+    """Run history of LiveReconciliation — prevents None-check business logic.
+
+    LiveReconciliation._run_state starts as NEVER_RUN and is updated after each
+    reconcile() call.  should_block_new_entries() uses this state instead of
+    checking ``_last_result is None`` directly, making the startup-allow policy
+    explicit.
+
+    Transition:
+        NEVER_RUN ──► PASSED  (first reconcile() call completes with result.ok == True)
+        NEVER_RUN ──► FAILED  (first reconcile() call finds mismatches)
+        PASSED    ──► FAILED  (later run finds mismatches)
+        FAILED    ──► PASSED  (later run clears all issues)
+    """
+
+    NEVER_RUN = auto()   # reconcile() has never been called this session
+    PASSED    = auto()   # last run completed with result.ok == True
+    FAILED    = auto()   # last run found unresolved issues (result.ok == False)
+
+
 class LiveTradingStatus(StrEnum):
     """Master status of the live trading subsystem.
 

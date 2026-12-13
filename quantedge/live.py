@@ -35,7 +35,7 @@ from .frames import fetch_frame
 from .optionchain import chain_view, pick_expiry
 from .signals import Candidate, _sign, analyze, clip
 from .states import BarAlignmentState, OIState, LivePositionStatus, OptionOIState, OptionQuality, PollMode, SignalConfirmationState, T1Latch
-from .states import DetailedRegimeState, OpportunityType, QuoteFreshnessState, SignalSourceType
+from .states import DetailedRegimeState, OpportunityType, QuoteFreshnessState, ReconciliationGateState, SessionPhase, SignalSourceType
 from .universe import FnoStock
 
 SESSION_MIN, LAST_BAR_MIN = 9 * 60 + 15, 15 * 60 + 25
@@ -235,8 +235,7 @@ class Eval:
     ext_atr: float       # distance from the day extreme in the signal's direction, ATR
     vwap_atr: float      # signed distance from VWAP, ATR
     imbalance: float
-    opening: bool        # no completed candle yet today
-    # ── Phase 2: OI multi-timeframe additions ──────────────────────────────
+    session_phase: SessionPhase   # EARLY when no closed candle yet today; NORMAL otherwise
     oi_1m_chg_pct: float = 0.0   # OI change over last 1 minute (% of prior OI)
     oi_5m_chg_pct: float = 0.0   # OI change over last 5 minutes (% of prior OI)
     oi_acc: float = 0.0           # OI acceleration: 3m rate - 1m rate (positive = accelerating)
@@ -366,7 +365,7 @@ def evaluate(ctx: Ctx, snaps: deque, q: Quote, side: str, cfg: Config, now: pd.T
         oi_acc = oi_1m_rate - oi_3m_rate
 
     return Eval(side, not f, f, activity, comps, vel, vel1, burst, rvol, oi_chg * 100, oi_state,
-                ext, vwap_atr, imb, opening,
+                ext, vwap_atr, imb, SessionPhase.EARLY if opening else SessionPhase.NORMAL,
                 oi_1m_chg_pct=round(oi_1m_chg_pct, 4),
                 oi_5m_chg_pct=round(oi_5m_chg_pct, 4),
                 oi_acc=round(oi_acc, 4))
@@ -967,7 +966,7 @@ class LiveEngine:
                 print(f"  ! chain {sig.stock.symbol}: unexpected {type(e).__name__}: {e}", file=sys.stderr)
                 _tb.print_exc(file=sys.stderr)
                 continue
-            opt = pick_option(data, sig.side, sig.plan["risk"], st.lot_size, expiry, self.cfg, early=sig.ev.opening)
+            opt = pick_option(data, sig.side, sig.plan["risk"], st.lot_size, expiry, self.cfg, early=sig.ev.session_phase == SessionPhase.EARLY)
             if opt is not None:
                 opt["segment"], opt["instrument"] = st.opt_segment, st.opt_instrument
                 opt["plan_time"] = now.isoformat()   # IST-aware ISO timestamp for stale-ask detection
@@ -1024,7 +1023,7 @@ class LiveEngine:
                     "oi_day_pct": round(self.ctx[sig.stock.symbol].base.oi_day_pct, 2) if self.ctx.get(sig.stock.symbol) and self.ctx[sig.stock.symbol].base else None,
                     "rvol": round(ev.rvol, 2), "scores": {k: round(v, 1) for k, v in ev.comps.items()},
                     "activity": round(ev.activity, 1), "vel_atr": round(ev.vel, 2), "burst": round(ev.burst, 1),
-                    "early": ev.opening, "rel_strength": round(sig.rel_strength, 2), "mood_adj": round(sig.mood_adj, 2),
+                    "early": ev.session_phase == SessionPhase.EARLY, "rel_strength": round(sig.rel_strength, 2), "mood_adj": round(sig.mood_adj, 2),
                     "context_composite": round(sig.base_composite, 1), "status": sig.status,
                     "option_ltp": sig.option_ltp, "option_vwap": sig.option_vwap,
                     "opt_quality": sig.opt_quality, "live": True,
@@ -1120,7 +1119,7 @@ class LiveEngine:
                 out.append(
                     f"{i}. {s.stock.symbol:<12} activity {ev.activity:4.0f}  rank {s.rank:5.1f}  detected {s.detected:%H:%M:%S}  "
                     f"px {s.entry_px:.2f}  3m move {ev.vel:+.2f}ATR  vol {ev.burst:.1f}x  OI {ev.oi_state} {ev.oi_chg_pct:+.2f}%"
-                    + ("  [OPENING]" if ev.opening else "") + "\n"
+                    + ("  [OPENING]" if ev.session_phase == SessionPhase.EARLY else "") + "\n"
                     f"   >>> BUY {s.stock.symbol} {o['name']}  lot {o['lot']}  ENTRY {o['entry']:.2f}  SL {o['stop']:.2f}  "
                     f"T1 {o['t1']:.2f}  T2 {o['t2']:.2f}  (cost/lot Rs {o['cost_per_lot']:,.0f}, max loss/lot Rs {o['max_loss_per_lot']:,.0f})"
                     f"  live {s.option_ltp if s.option_ltp is not None else '-'}  {s.status}"
@@ -1263,7 +1262,7 @@ def run_live(client: DhanClient, universe: list[FnoStock], cfg: Config, out_dir:
                 _live_recon = _LR(_trading_client, live_trader._get_reports_dir(), log=print)
                 _safe, _msg = _live_recon.startup_reconciliation(live_trader, now)
                 if not _safe:
-                    live_trader._reconciliation_blocked = True
+                    live_trader._recon_gate = ReconciliationGateState.BLOCKED
                     live_trader._persist_state()
                     print(f"  ⚠  Live startup reconciliation issue: {_msg}", flush=True)
             except Exception as _recon_err:
@@ -1438,8 +1437,10 @@ def run_live(client: DhanClient, universe: list[FnoStock], cfg: Config, out_dir:
                         try:
                             _recon_result = _live_recon.reconcile(live_trader, now)
                             block, reason = _live_recon.should_block_new_entries()
-                            if block != live_trader._reconciliation_blocked:
-                                live_trader._reconciliation_blocked = block
+                            new_gate = (ReconciliationGateState.BLOCKED if block
+                                        else ReconciliationGateState.CLEAR)
+                            if new_gate != live_trader._recon_gate:
+                                live_trader._recon_gate = new_gate
                                 live_trader._persist_state()
                                 if block:
                                     print(

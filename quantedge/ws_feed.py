@@ -154,6 +154,10 @@ class DhanFeed:
         self._last_recv_mono: float = 0.0
         self._running = False
         self._thread: threading.Thread | None = None
+        # Stored connection state — updated on start/stop/connect/disconnect transitions.
+        # Does not reflect staleness (which is time-dependent and checked via feed_state()).
+        # Use this for quick "is the feed socket connected?" checks without a parameter.
+        self._connection_state: FeedState = FeedState.NOT_STARTED
         # Current reconnect backoff (seconds); _WS_BACKOFF_INITIAL_S initially, doubles on each
         # failure, capped at _WS_BACKOFF_MAX_S.
         self._backoff_s: float = _WS_BACKOFF_INITIAL_S
@@ -184,25 +188,33 @@ class DhanFeed:
         return BackoffState.BACKING_OFF
 
     def start(self, instruments: Iterable[tuple[str, str]]) -> None:
-        """Start the feed. instruments = iterable of (segment_str, security_id_str).
-
-        Example:
-            feed.start({("NSE_FNO", "12345"), ("IDX_I", "13")})
-        """
+        """Start the feed. instruments = iterable of (segment_str, security_id_str)."""
         with self._sub_lock:
             self._subscriptions = set(instruments)
         self._running = True
+        self._connection_state = FeedState.CONNECTING
         self._thread = threading.Thread(target=self._run, daemon=True, name="DhanFeed")
         self._thread.start()
 
     def stop(self) -> None:
         self._running = False
+        self._connection_state = FeedState.STOPPED
 
     def is_alive(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
     def is_connected(self) -> bool:
         return self._connected
+
+    @property
+    def connection_state(self) -> FeedState:
+        """Observable connection state updated on transitions (not staleness-aware).
+
+        Unlike feed_state(stale_s), this does not need a stale_s parameter.
+        It reflects whether the socket is connected; callers that need to know
+        about staleness should use feed_state(stale_s) or is_usable(stale_s).
+        """
+        return self._connection_state
 
     def age_s(self) -> float:
         """Seconds since the last received binary packet (inf if never received)."""
@@ -281,6 +293,7 @@ class DhanFeed:
                 self.stats["backoff_s"] = self._backoff_s
             except Exception as e:
                 self._connected = False
+                self._connection_state = FeedState.CONNECTING
                 self.stats["errors"] += 1
                 self._log(f"  ! DhanFeed: {type(e).__name__}: {e}. Reconnecting in {self._backoff_s:.0f}s…")
                 await asyncio.sleep(min(self._backoff_s, _WS_BACKOFF_MAX_S))
@@ -299,6 +312,7 @@ class DhanFeed:
             ssl=_SSL_CTX,
         ) as ws:
             self._connected = True
+            self._connection_state = FeedState.LIVE
             with self._sub_lock:
                 subs = set(self._subscriptions)
             await self._subscribe_batch(ws, subs, subscribe=True)
@@ -456,4 +470,5 @@ class DhanFeed:
         msg = _DISC_CODES.get(code, f"server disconnect {code}")
         self._log(f"  ! DhanFeed server disconnect: {msg}")
         self._connected = False
+        self._connection_state = FeedState.CONNECTING
         raise ConnectionError(msg)

@@ -23,6 +23,7 @@ from .live_risk import LiveRiskManager, RiskCheckResult
 from .states import (
     LiveOrderState, LiveTradeState, ReconciliationState,
     LiveTradingStatus, LiveRejectionReason,
+    ReconciliationGateState,
 )
 
 if TYPE_CHECKING:
@@ -214,8 +215,10 @@ class LiveTrader:
 
         # Trading status
         self._status: LiveTradingStatus = LiveTradingStatus.DISABLED
-        self._emergency_stop_active: bool = False
-        self._reconciliation_blocked: bool = False
+        # Reconciliation entry gate: auto-resolving overlay that blocks new entries
+        # when periodic reconciliation finds unresolved mismatches.  Stored as a
+        # typed enum instead of a plain bool so the state machine is self-documenting.
+        self._recon_gate: ReconciliationGateState = ReconciliationGateState.CLEAR
         self._session_date: str = ""
 
         # Order update WebSocket feed (optional — REST polling is the fallback)
@@ -392,8 +395,7 @@ class LiveTrader:
             )
 
         self._status = LiveTradingStatus.ENABLED
-        self._emergency_stop_active = False
-        self._reconciliation_blocked = False
+        self._recon_gate = ReconciliationGateState.CLEAR
         self._persist_state()
         self._risk.log_risk_event("LIVE_TRADING_ENABLED", {
             "available_balance": balance,
@@ -428,7 +430,6 @@ class LiveTrader:
 
         Returns a summary of actions taken.
         """
-        self._emergency_stop_active = True
         self._status = LiveTradingStatus.EMERGENCY_STOP
         self._persist_state()
         self._risk.log_risk_event("EMERGENCY_STOP_ACTIVATED", {
@@ -476,7 +477,6 @@ class LiveTrader:
 
     def reset_emergency_stop(self, now: pd.Timestamp) -> None:
         """Reset emergency stop. Must re-enable live trading explicitly after this."""
-        self._emergency_stop_active = False
         self._status = LiveTradingStatus.DISABLED
         self._persist_state()
         self._risk.log_risk_event("EMERGENCY_STOP_RESET", {}, now)
@@ -628,8 +628,8 @@ class LiveTrader:
             total_open_risk_rs      = total_open_risk,
             live_capital_deployed   = live_capital_deployed,
             live_trading_enabled    = self._status == LiveTradingStatus.ENABLED,
-            is_emergency_stop       = self._emergency_stop_active,
-            is_reconciliation_blocked = self._reconciliation_blocked,
+            is_emergency_stop       = self._status == LiveTradingStatus.EMERGENCY_STOP,
+            is_reconciliation_blocked = self._recon_gate == ReconciliationGateState.BLOCKED,
             now                     = now,
         )
 
@@ -1161,8 +1161,8 @@ class LiveTrader:
             total_risk    = sum(lt.planned_risk_rs for lt in open_trades)
             state = {
                 "status"                 : str(self._status),
-                "emergency_stop"         : self._emergency_stop_active,
-                "reconciliation_blocked" : self._reconciliation_blocked,
+                "emergency_stop"         : self._status == LiveTradingStatus.EMERGENCY_STOP,
+                "reconciliation_blocked" : self._recon_gate == ReconciliationGateState.BLOCKED,
                 "session_date"           : self._session_date,
                 "live_trades"            : {
                     k: v.to_dict() for k, v in self._live_trades.items()
@@ -1200,8 +1200,11 @@ class LiveTrader:
             # SAFETY: live trading is ALWAYS disabled after restart.
             # The user must explicitly re-enable it after broker reconciliation.
             self._status = LiveTradingStatus.DISABLED
-            self._emergency_stop_active = bool(state.get("emergency_stop", False))
-            self._reconciliation_blocked = bool(state.get("reconciliation_blocked", False))
+            self._recon_gate = (
+                ReconciliationGateState.BLOCKED
+                if state.get("reconciliation_blocked")
+                else ReconciliationGateState.CLEAR
+            )
 
             # Restore live trades from prior session for monitoring
             today = pd.Timestamp.now(tz=IST).strftime("%Y-%m-%d")
@@ -1669,8 +1672,8 @@ class LiveTrader:
 
         return {
             "status"                    : str(self._status),
-            "emergency_stop_active"     : self._emergency_stop_active,
-            "reconciliation_blocked"    : self._reconciliation_blocked,
+            "emergency_stop_active"     : self._status == LiveTradingStatus.EMERGENCY_STOP,
+            "reconciliation_blocked"    : self._recon_gate == ReconciliationGateState.BLOCKED,
             "session_date"              : self._session_date,
             "open_positions_count"      : len(open_trades),
             "closed_positions_count"    : len(closed_trades),
