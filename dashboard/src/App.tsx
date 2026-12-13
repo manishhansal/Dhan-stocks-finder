@@ -2,6 +2,7 @@ import React, { useState } from 'react'
 import { StatusBar } from './components/StatusBar'
 import { NavBar, type Page } from './components/NavBar'
 import { OverviewPage } from './pages/Overview'
+import { MostActiveOptionsPage } from './pages/MostActiveOptions'
 import { SignalsPage } from './pages/Signals'
 import { PaperTradingPage } from './pages/PaperTrading'
 import { RiskPage } from './pages/Risk'
@@ -17,6 +18,7 @@ export default function App() {
   const renderPage = () => {
     switch (page) {
       case 'overview':  return <OverviewPage />
+      case 'options':   return <MostActiveOptionsPage />
       case 'signals':   return <SignalsPage />
       case 'paper':     return <PaperTradingPage />
       case 'live':      return <LiveTradingPage />

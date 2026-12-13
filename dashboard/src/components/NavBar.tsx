@@ -2,6 +2,7 @@ import React from 'react'
 
 export type Page =
   | 'overview'
+  | 'options'
   | 'signals'
   | 'paper'
   | 'live'
@@ -13,6 +14,7 @@ export type Page =
 
 const NAV_ITEMS: { id: Page; label: string; icon: string; live?: boolean }[] = [
   { id: 'overview',  label: 'Overview',      icon: '📊' },
+  { id: 'options',   label: 'Active Options', icon: '⚡' },
   { id: 'signals',   label: 'Signals',       icon: '🔍' },
   { id: 'paper',     label: 'Paper Trade',   icon: '📋' },
   { id: 'live',      label: 'Live Trading',  icon: '⚡', live: true },
