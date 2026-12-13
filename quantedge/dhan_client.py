@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 import time
-from datetime import datetime
-from typing import Any
+from datetime import date, datetime
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -155,4 +155,188 @@ class DhanClient:
     def option_chain(self, underlying_id: str, underlying_seg: str, expiry: str) -> dict:
         body = self._post("/optionchain", {"UnderlyingScrip": int(underlying_id),
                                            "UnderlyingSeg": underlying_seg, "Expiry": expiry}, "chain")
+        return body.get("data") or {}
+
+    # ---- derived / analytics ----
+
+    def most_active_options(
+        self,
+        underlyings: list[dict],
+        top_n: int = 20,
+        sort_by: Literal["oi", "volume", "oi_change", "iv"] = "oi",
+        expiry: str | None = None,
+        min_dte: int = 0,
+    ) -> pd.DataFrame:
+        """Return the most active option contracts across one or more underlyings.
+
+        Builds on the existing option_chain() and expiry_list() calls — no
+        additional plan tier needed beyond the standard Data APIs subscription.
+
+        Parameters
+        ----------
+        underlyings:
+            List of dicts, each with keys:
+              - ``id``   (str)  security ID of the underlying, e.g. ``"13"``
+              - ``seg``  (str)  exchange segment, e.g. ``"IDX_I"`` or ``"NSE_FNO"``
+              - ``name`` (str)  display label used in the returned DataFrame
+        top_n:
+            How many rows to return (after sorting). Default 20.
+        sort_by:
+            Ranking metric:
+            - ``"oi"``        – absolute open interest (most held contracts)
+            - ``"volume"``    – day's traded volume (most traded)
+            - ``"oi_change"`` – OI change vs previous session (buildup / unwinding)
+            - ``"iv"``        – implied volatility (highest IV strikes)
+        expiry:
+            If supplied, all underlyings use this exact expiry date (YYYY-MM-DD).
+            If ``None`` the nearest available expiry at least ``min_dte`` days
+            away is auto-selected per underlying.
+        min_dte:
+            Minimum days-to-expiry when auto-selecting. Default 0 (nearest).
+
+        Returns
+        -------
+        pd.DataFrame
+            Columns: underlying, expiry, strike, option_type, security_id,
+            ltp, oi, oi_change, oi_change_pct, volume, iv, delta,
+            bid, ask, spread_pct.
+            Sorted descending by ``sort_by``; ties broken by ``oi``.
+        """
+        if not underlyings:
+            return pd.DataFrame()
+
+        rows: list[dict] = []
+        today = date.today()
+
+        for ul in underlyings:
+            uid, useg, uname = str(ul["id"]), str(ul["seg"]), str(ul["name"])
+
+            # --- pick expiry ---
+            # A per-underlying "expiry" key skips the expiry_list() API call.
+            # Useful for F&O stocks whose expiry is already known from the universe.
+            if ul_expiry := ul.get("expiry"):
+                chosen_expiry = ul_expiry
+            elif expiry:
+                chosen_expiry = expiry
+            else:
+                try:
+                    expiries = self.expiry_list(uid, useg)
+                except DhanError:
+                    continue
+                valid = sorted(
+                    e for e in expiries
+                    if e and (date.fromisoformat(e[:10]) - today).days >= min_dte
+                )
+                if not valid:
+                    continue
+                chosen_expiry = valid[0]
+
+            # --- fetch chain ---
+            try:
+                data = self.option_chain(uid, useg, chosen_expiry)
+            except DhanError:
+                continue
+
+            spot = float(data.get("last_price") or 0)
+            oc = data.get("oc") or {}
+
+            for strike_str, legs in oc.items():
+                try:
+                    strike = float(strike_str)
+                except ValueError:
+                    continue
+                for opt_type, leg in (("CE", legs.get("ce")), ("PE", legs.get("pe"))):
+                    if not leg:
+                        continue
+                    oi = float(leg.get("oi") or 0)
+                    prev_oi = float(leg.get("previous_oi") or 0)
+                    vol = float(leg.get("volume") or 0)
+                    iv = float(leg.get("implied_volatility") or 0)
+                    ltp = float(leg.get("last_price") or 0)
+                    delta = float((leg.get("greeks") or {}).get("delta") or 0)
+                    bid = float(leg.get("top_bid_price") or 0)
+                    ask = float(leg.get("top_ask_price") or 0)
+                    oi_change = oi - prev_oi
+                    oi_change_pct = (oi_change / prev_oi * 100) if prev_oi > 0 else 0.0
+                    spread_pct = (
+                        (ask - bid) / ((ask + bid) / 2) * 100
+                        if bid > 0 and ask > 0 else None
+                    )
+                    rows.append({
+                        "underlying": uname,
+                        "expiry": chosen_expiry,
+                        "strike": strike,
+                        "option_type": opt_type,
+                        "security_id": int(leg.get("security_id") or 0),
+                        "spot": spot,
+                        "ltp": ltp,
+                        "oi": oi,
+                        "oi_change": oi_change,
+                        "oi_change_pct": round(oi_change_pct, 2),
+                        "volume": vol,
+                        "iv": round(iv, 4),
+                        "delta": round(delta, 5),
+                        "bid": bid,
+                        "ask": ask,
+                        "spread_pct": round(spread_pct, 2) if spread_pct is not None else None,
+                    })
+
+        if not rows:
+            return pd.DataFrame()
+
+        df = pd.DataFrame(rows)
+        # Drop deep OTM / zero-volume noise: require at least some OI or volume
+        df = df[(df["oi"] > 0) | (df["volume"] > 0)].copy()
+
+        sort_col = {
+            "oi": "oi",
+            "volume": "volume",
+            "oi_change": "oi_change",
+            "iv": "iv",
+        }.get(sort_by, "oi")
+
+        df = (
+            df.sort_values([sort_col, "oi"], ascending=False)
+              .head(top_n)
+              .reset_index(drop=True)
+        )
+        return df
+
+    def company_info(
+        self,
+        security_id: str,
+        exchange_segment: str = "NSE_EQ",
+        metrics: list[str] | None = None,
+    ) -> dict:
+        """POST /data/companyinfo — fundamental snapshot for an equity.
+
+        Available on the standard Data APIs Plan (no Pro tier needed).
+
+        Parameters
+        ----------
+        security_id:
+            Dhan security ID, e.g. ``"2885"`` for RELIANCE.
+        exchange_segment:
+            ``"NSE_EQ"`` (default) or ``"BSE_EQ"``.
+        metrics:
+            Subset of ``["CO", "RATIOS", "SHP"]`` to fetch.
+            - ``CO``     – market cap, sector, EPS, EBITDA, book value, 52-week range
+            - ``RATIOS`` – PE, PB, ROE, ROCE, debt-to-equity, industry benchmarks
+            - ``SHP``    – promoter %, FII %, DII %, public %
+            Defaults to all three sections.
+
+        Returns
+        -------
+        dict
+            ``{"CO": {...}, "RATIOS": {...}, "SHP": {...}}`` — only the requested
+            sections are present.  Returns ``{}`` on error.
+        """
+        if metrics is None:
+            metrics = ["CO", "RATIOS", "SHP"]
+        body = self._post("/data/companyinfo", {
+            "securityId": str(security_id),
+            "exchangeSegment": exchange_segment,
+            "instrument": "EQUITY",
+            "metrics": metrics,
+        })
         return body.get("data") or {}
