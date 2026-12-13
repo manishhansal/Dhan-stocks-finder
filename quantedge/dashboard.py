@@ -45,6 +45,14 @@ _BUILD_STATE_CACHE: dict = {}   # "state" -> (result, monotonic_ts, (pt_mtime, l
 _BUILD_STATE_LOCK = threading.Lock()
 _STATE_TTL_S: float = 2.0      # Always rebuild after 2 s even if files haven't changed
 
+# ---------------------------------------------------------------------------
+# most_active_options() cache — option chains take ~7-14 s to fetch.
+# A background thread refreshes the data; the GET endpoint always returns instantly.
+# ---------------------------------------------------------------------------
+_MOST_ACTIVE_CACHE: dict = {}     # keys: "data" (payload dict), "ts" (monotonic float), "refreshing", "error"
+_MOST_ACTIVE_LOCK  = threading.Lock()
+_MOST_ACTIVE_TTL_S: float = 180.0  # seconds between background refreshes
+
 
 def _read_json(p: Path) -> dict | None:
     try:
@@ -425,6 +433,217 @@ def _to_csv(rows: list[dict]) -> str:
     w.writeheader()
     w.writerows(rows)
     return buf.getvalue()
+
+
+def _buy_score(row: dict) -> int:
+    """Score an option row (from most_active_options DataFrame) for buy potential.
+
+    Criteria (total 100 pts):
+      spread_sc  (0-30): tight bid-ask spread → cheap to enter/exit
+      oi_sc      (0-25): OI building → conviction by market participants
+      delta_sc   (0-20): |delta − 0.5| small → near-ATM, best leverage balance
+      iv_sc      (0-15): moderate IV 8-22% → not overpaying for premium
+      vol_sc     (0-10): high volume → liquid enough to exit quickly
+    """
+    # 1. Spread quality
+    sp = row.get("spread_pct")
+    if sp is None:
+        spread_sc = 10  # no bid/ask data: neutral
+    elif sp <= 0.5:
+        spread_sc = 30
+    elif sp <= 1.0:
+        spread_sc = 24
+    elif sp <= 1.5:
+        spread_sc = 18
+    elif sp <= 2.5:
+        spread_sc = 10
+    else:
+        spread_sc = 0
+
+    # 2. OI buildup
+    oi_pct = float(row.get("oi_change_pct") or 0)
+    if oi_pct > 50:
+        oi_sc = 25
+    elif oi_pct > 20:
+        oi_sc = 18
+    elif oi_pct > 5:
+        oi_sc = 12
+    elif oi_pct > 0:
+        oi_sc = 8
+    else:
+        oi_sc = 0
+
+    # 3. Delta near ATM (absolute delta; both CE and PE delta magnitudes work here)
+    d = abs(float(row.get("delta") or 0))
+    gap = abs(d - 0.5)
+    if gap < 0.10:
+        delta_sc = 20
+    elif gap < 0.20:
+        delta_sc = 15
+    elif gap < 0.30:
+        delta_sc = 8
+    else:
+        delta_sc = 0
+
+    # 4. IV — 8-22% is the sweet spot for buying NSE index options
+    iv = float(row.get("iv") or 0)
+    if 8 <= iv <= 22:
+        iv_sc = 15
+    elif 22 < iv <= 30:
+        iv_sc = 8
+    elif 30 < iv <= 40:
+        iv_sc = 4
+    else:
+        iv_sc = 0
+
+    # 5. Volume (raw option lots — NSE options trade in very large numbers)
+    vol = float(row.get("volume") or 0)
+    if vol >= 500_000:
+        vol_sc = 10
+    elif vol >= 50_000:
+        vol_sc = 7
+    elif vol >= 10_000:
+        vol_sc = 3
+    else:
+        vol_sc = 0
+
+    return spread_sc + oi_sc + delta_sc + iv_sc + vol_sc
+
+
+def _refresh_most_active_bg() -> None:
+    """Background thread: fetch NIFTY + BANKNIFTY option chains, score rows, update cache."""
+    client_id    = os.getenv("DHAN_CLIENT_ID", "")
+    access_token = os.getenv("DHAN_ACCESS_TOKEN", "")
+    if not client_id or not access_token:
+        with _MOST_ACTIVE_LOCK:
+            _MOST_ACTIVE_CACHE["refreshing"] = False
+            _MOST_ACTIVE_CACHE["error"] = "credentials not configured"
+        return
+    try:
+        from .dhan_client import DhanClient  # lazy import — keep module level import-free
+        client = DhanClient(client_id, access_token)
+        # ── Indices: always fetch (expiry_list selects nearest weekly) ─────
+        index_underlyings: list[dict] = [
+            {"id": "13",  "seg": "IDX_I", "name": "NIFTY"},
+            {"id": "25",  "seg": "IDX_I", "name": "BANKNIFTY"},
+            {"id": "27",  "seg": "IDX_I", "name": "FINNIFTY"},
+        ]
+        # ── F&O stocks: rank ALL ~218 universe stocks by futures volume,
+        # then take the top 35. This ensures newer stocks like SWIGGY, ZOMATO,
+        # PAYTM etc. appear whenever they are being actively traded — no
+        # hardcoded symbol list needed.
+        stock_underlyings: list[dict] = []
+        try:
+            from .universe import stock_entries, load_master
+            from datetime import date as _date
+            _all_stocks = stock_entries(load_master(_date.today()), _date.today())
+            # One batch quote call ranks all futures by today's volume (< 1 s)
+            _fut_ids = [int(_s.fut_security_id) for _s in _all_stocks if _s.fut_security_id]
+            _fut_vol: dict[str, float] = {}
+            try:
+                _fno_data = (client.quote({"NSE_FNO": _fut_ids}).get("NSE_FNO") or {})
+                for _s in _all_stocks:
+                    _fut_vol[_s.symbol] = float(
+                        (_fno_data.get(str(_s.fut_security_id)) or {}).get("volume") or 0
+                    )
+            except Exception:
+                pass  # zero-volume ordering → alphabetical fallback
+            _top_stocks = sorted(
+                _all_stocks, key=lambda _s: _fut_vol.get(_s.symbol, 0), reverse=True
+            )[:35]
+            stock_underlyings = [
+                {
+                    "id":     _s.eq_security_id,
+                    "seg":    _s.under_seg,              # "NSE_EQ"
+                    "name":   _s.symbol,
+                    "expiry": _s.fut_expiry.isoformat(),  # pre-computed — skips expiry_list()
+                }
+                for _s in _top_stocks
+            ]
+        except Exception:
+            pass  # fall back to indices-only if universe load fails
+        underlyings = index_underlyings + stock_underlyings
+        df = client.most_active_options(underlyings, top_n=150, sort_by="oi")
+        rows: list[dict] = []
+        if not df.empty:
+            rows = df.to_dict(orient="records")
+            for row in rows:
+                row["buy_score"] = _buy_score(row)
+                # Serialise float NaN safely for JSON
+                for k, v in list(row.items()):
+                    try:
+                        if v != v:  # NaN check
+                            row[k] = None
+                    except TypeError:
+                        pass
+            rows.sort(key=lambda r: (r["buy_score"], r.get("oi") or 0), reverse=True)
+            rows = rows[:10]
+            # ── TITAN Order Flow Momentum signals for each option ─────────
+            from .titan import titan_signal as _titan_signal  # lazy import
+            now_ist    = datetime.now(IST)
+            sess_start = now_ist.replace(hour=9, minute=15, second=0, microsecond=0)
+            # Only fetch intraday data during active market session (Mon-Fri 09:15-15:30 IST)
+            _mmin        = now_ist.hour * 60 + now_ist.minute
+            market_open  = now_ist.weekday() < 5 and (9 * 60 + 15) <= _mmin <= (15 * 60 + 30)
+            for row in rows:
+                sec_id = row.get("security_id")
+                undly  = row.get("underlying", "")
+                # NIFTY / BANKNIFTY / FINNIFTY / MIDCPNIFTY are index options
+                instr  = "OPTIDX" if undly in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY") else "OPTSTK"
+                tr: dict = {
+                    "signal": "MARKET_CLOSED" if not market_open else "NO_DATA",
+                    "bull_score": 0, "bear_score": 0,
+                    "buy_signal": False, "strong_buy": False, "early_buy": False,
+                    "details": {},
+                }
+                if market_open and sec_id and int(sec_id) > 0:
+                    try:
+                        df_opt = client.intraday(
+                            security_id=str(sec_id),
+                            segment="NSE_FNO",
+                            instrument=instr,
+                            interval_min=5,
+                            start=sess_start,
+                            end=now_ist,
+                            oi=False,
+                        )
+                        if not df_opt.empty and len(df_opt) >= 15:
+                            tr = _titan_signal(df_opt)
+                    except Exception as _exc:
+                        tr["signal"] = f"ERR:{str(_exc)[:35]}"
+                row["titan_signal"]     = tr["signal"]
+                row["titan_bull_score"] = tr["bull_score"]
+                row["titan_bear_score"] = tr["bear_score"]
+                row["titan_strong_buy"] = tr.get("strong_buy", False)
+                row["titan_early_buy"]  = tr.get("early_buy", False)
+                # Drop any NaN from details before JSON serialisation
+                row["titan_details"]    = {
+                    k: v for k, v in tr.get("details", {}).items()
+                    if not (isinstance(v, float) and v != v)
+                }
+            # Re-sort: strongest TITAN signal first, then by buy_score
+            _sig_rank = {
+                "STRONG_BUY": 5, "BUY": 4, "EARLY_BUY": 3,
+                "NEUTRAL": 2, "SELL": 1,
+            }
+            rows.sort(
+                key=lambda r: (_sig_rank.get(r["titan_signal"], 0), r["buy_score"]),
+                reverse=True,
+            )
+        result: dict = {
+            "rows":    rows,
+            "asof":    datetime.now(IST).strftime("%H:%M:%S"),
+            "loading": False,
+        }
+        with _MOST_ACTIVE_LOCK:
+            _MOST_ACTIVE_CACHE["data"]       = result
+            _MOST_ACTIVE_CACHE["ts"]         = time.monotonic()
+            _MOST_ACTIVE_CACHE["refreshing"] = False
+            _MOST_ACTIVE_CACHE.pop("error", None)
+    except Exception as exc:
+        with _MOST_ACTIVE_LOCK:
+            _MOST_ACTIVE_CACHE["refreshing"] = False
+            _MOST_ACTIVE_CACHE["error"]      = str(exc)
 
 
 _FALLBACK_HTML = b"""<!doctype html>
@@ -925,6 +1144,10 @@ class Handler(BaseHTTPRequestHandler):
                 "history_length" : len(state.get("history", [])),
             })
 
+        # ── Most active options (live option chain call, background-cached) ──────
+        elif endpoint == "options/most-active":
+            self._handle_most_active_options()
+
         # ── Live trading API ──────────────────────────────────────────────────
         elif endpoint.startswith("live-trading/"):
             self._handle_live_trading(endpoint[len("live-trading/"):], params, out)
@@ -934,6 +1157,37 @@ class Handler(BaseHTTPRequestHandler):
             self._send_error(404, f"Unknown API endpoint: /api/v1/{endpoint}")
     def log_message(self, *args) -> None:  # keep the terminal quiet
         pass
+
+    def _handle_most_active_options(self) -> None:
+        """GET /api/v1/options/most-active — always returns immediately from cache.
+
+        On first call (or after TTL) a background thread refreshes the data by
+        fetching NIFTY + BANKNIFTY option chains via DhanClient.most_active_options()
+        and scoring each row with _buy_score().  The HTTP handler never blocks.
+        """
+        with _MOST_ACTIVE_LOCK:
+            cached_data   = _MOST_ACTIVE_CACHE.get("data")
+            cached_ts     = _MOST_ACTIVE_CACHE.get("ts", 0.0)
+            is_refreshing = _MOST_ACTIVE_CACHE.get("refreshing", False)
+            cached_error  = _MOST_ACTIVE_CACHE.get("error")
+            is_stale      = time.monotonic() - cached_ts > _MOST_ACTIVE_TTL_S
+
+        # Kick off a background refresh when stale and no refresh already running
+        if is_stale and not is_refreshing:
+            with _MOST_ACTIVE_LOCK:
+                _MOST_ACTIVE_CACHE["refreshing"] = True
+            t = threading.Thread(
+                target=_refresh_most_active_bg, daemon=True, name="most-active-refresh"
+            )
+            t.start()
+
+        if cached_data is not None:
+            self._send_json(200, cached_data)
+        elif cached_error:
+            self._send_json(200, {"rows": [], "loading": False, "error": cached_error, "asof": None})
+        else:
+            # First call — no data yet, still loading
+            self._send_json(200, {"rows": [], "loading": True, "asof": None})
 
     # ── Live trading API (read-only state file based) ────────────────────────
 

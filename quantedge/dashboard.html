@@ -88,6 +88,13 @@
     <div id="INDEX"></div></section>
   <div id="dropped" class="mut" style="margin:-4px 0 16px"></div>
 
+  <!-- ── Most Active Options — Buy Candidates ───────────────────────────── -->
+  <section class="card" id="mostactivecard">
+    <h2>⚡ Most Active Options · Top 10 Buy Candidates</h2>
+    <div id="mostactivecontent"><span class="mut">Fetching option chains…</span></div>
+  </section>
+  <!-- ──────────────────────────────────────────────────────────────────── -->
+
   <!-- System health panel (Phase E/G) — rendered by renderHealth() -->
   <section class="card" id="healthcard" style="display:none">
     <h2>🩺 System Health</h2>
@@ -561,6 +568,129 @@ async function tick() {
     const fr = $("fresh"); fr.textContent = "dashboard server unreachable"; fr.className = "pill bad";
   }
 }
+function renderMostActive(d) {
+  const box = $("mostactivecontent");
+  if (!box) return;
+  box.replaceChildren();
+  if (d.loading) { box.append(h("div", "mut", "Fetching option chains… (NIFTY + BANKNIFTY, ~15 s)")); return; }
+  if (d.error)   { box.append(h("div", "mut", "⚠ " + d.error)); return; }
+  const rows = d.rows || [];
+  if (!rows.length) { box.append(h("div", "mut empty", "No data yet.")); return; }
+
+  const meta = h("div", "kv");
+  meta.append(h("span", "mut", "as of " + (d.asof || "–") + " IST  ·  refreshes every 90 s"));
+  meta.append(h("span", "mut", "Scoring: spread 30 · OI buildup 25 · delta near ATM 20 · moderate IV 15 · volume 10"));
+  box.append(meta);
+
+  const tbl = h("table"), hdr = h("tr");
+  ["#", "Index", "Strike", "Type", "LTP", "OI Chg%", "Volume", "Spread%", "Delta", "IV%", "Buy Score", "TITAN Signal", "TITAN Bull"].forEach((x, i) => {
+    hdr.append(h("th", i >= 4 ? "n" : "", x));
+  });
+  tbl.append(hdr);
+
+  rows.forEach((row, i) => {
+    const tr = h("tr");
+    const sc   = row.buy_score || 0;
+    const tSig = row.titan_signal || "NO_DATA";
+    const tBull = row.titan_bull_score || 0;
+    if (tSig === "STRONG_BUY") tr.style.background = "rgba(46,160,67,0.11)";
+    else if (tSig === "BUY")   tr.style.background = "rgba(46,160,67,0.05)";
+
+    tr.append(h("td", "mut", String(i + 1)));
+    tr.append(h("td", "", row.underlying || "–"));
+
+    // Strike · expiry suffix (e.g. "25600  12-15")
+    const sTd = h("td");
+    sTd.append(document.createTextNode(f(row.strike, 0)));
+    sTd.append(h("span", "mut", "  " + (row.expiry || "").slice(5)));
+    tr.append(sTd);
+
+    tr.append(h("td", row.option_type === "CE" ? "g" : "r", row.option_type || "–"));
+    tr.append(h("td", "n", f(row.ltp)));
+
+    // OI change %
+    const oip = row.oi_change_pct;
+    tr.append(h("td", "n " + cls(oip), sg(oip, 1) + "%"));
+
+    // Volume — compact format
+    const vol = row.volume || 0;
+    const vs = vol >= 1e6 ? f(vol / 1e6, 1) + "M" : vol >= 1e3 ? Math.round(vol / 1e3) + "K" : String(vol);
+    tr.append(h("td", "n", vs));
+
+    // Spread — green ≤1%, yellow ≤2.5%, red >2.5%
+    const sp = row.spread_pct;
+    const spCls = (sp === null || sp === undefined) ? "mut" : sp <= 1.0 ? "g" : sp <= 2.5 ? "y" : "r";
+    tr.append(h("td", "n " + spCls, sp != null ? f(sp, 1) + "%" : "–"));
+
+    tr.append(h("td", "n", f(row.delta, 2)));
+    tr.append(h("td", "n", f(row.iv, 1) + "%"));
+
+    // Buy score — pill badge coloured by quality
+    const badgeCls = "pill " + (sc >= 70 ? "ok" : sc >= 50 ? "warn" : "bad");
+    const scoreTd = h("td", "n"); scoreTd.append(h("span", badgeCls, String(sc)));
+    tr.append(scoreTd);
+
+    // TITAN Signal badge
+    const sigMap = {
+      "STRONG_BUY":        ["pill ok",   "\u2b50 STRONG BUY"],
+      "BUY":               ["pill ok",   "BUY"],
+      "EARLY_BUY":         ["pill warn", "EARLY BUY"],
+      "NEUTRAL":           ["pill",      "NEUTRAL"],
+      "SELL":              ["pill bad",  "SELL"],
+      "MARKET_CLOSED":     ["pill",      "MKT CLOSED"],
+      "INSUFFICIENT_DATA": ["pill",      "<15 bars"],
+      "OUT_OF_SESSION":    ["pill",      "CLOSED"],
+      "NO_DATA":           ["pill",      "\u2013"],
+    };
+    const [sigCls, sigLabel] = sigMap[tSig] || ["pill", tSig.slice(0, 14)];
+    const sigTd = h("td", "n"); sigTd.append(h("span", sigCls, sigLabel));
+    tr.append(sigTd);
+
+    // TITAN Bull Score
+    const tbCls = tBull >= 75 ? "g" : tBull >= 55 ? "y" : "mut";
+    tr.append(h("td", "n " + tbCls, tBull > 0 ? String(tBull) : "\u2013"));
+
+    tbl.append(tr);
+  });
+  box.append(tbl);
+
+  // Expandable TITAN per-condition breakdown table
+  const leg = h("details");
+  leg.style.marginTop = "10px";
+  leg.append(h("summary", "mut", "TITAN component breakdown (last bar)"));
+  const dtbl = h("table"), dhr = h("tr");
+  ["Contract","Signal","EarlyTrend","AbvVWAP","BullPres","CVD Bull","RVOL","RSI","Bull Score"].forEach(x => dhr.append(h("th","",x)));
+  dtbl.append(dhr);
+  rows.forEach(row => {
+    const det = row.titan_details;
+    if (!det || !Object.keys(det).length) return;
+    const tr = h("tr");
+    tr.append(h("td","", (row.underlying||"") + " " + f(row.strike,0) + " " + (row.option_type||"")));
+    const sigStyle = (row.titan_signal==="STRONG_BUY"||row.titan_signal==="BUY") ? "g" : "mut";
+    tr.append(h("td", sigStyle, row.titan_signal||"\u2013"));
+    const bool2 = v => { const td=h("td"); td.append(h("span",v?"g":"mut",v?"\u2713":"\u2013")); return td; };
+    tr.append(bool2(det.early_bull_trend));
+    tr.append(bool2(det.above_vwap));
+    tr.append(bool2(det.bull_pressure));
+    tr.append(bool2(det.cvd_bull));
+    tr.append(h("td", det.rvol>=1.2?"g":"mut", f(det.rvol,1)+"x"));
+    tr.append(h("td", det.rsi>52?"g":det.rsi<48?"r":"mut", f(det.rsi,0)));
+    tr.append(h("td", (row.titan_bull_score||0)>=75?"g":"mut", String(row.titan_bull_score||0)));
+    dtbl.append(tr);
+  });
+  leg.append(dtbl);
+  box.append(leg);
+}
+
+async function fetchMostActive() {
+  try {
+    const r = await fetch("/api/v1/options/most-active", { cache: "no-store" });
+    renderMostActive(await r.json());
+  } catch (_) {}
+}
+fetchMostActive();
+setInterval(fetchMostActive, 90000);
+
 tick(); setInterval(tick, 5000);
 </script>
 </body>
