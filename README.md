@@ -41,15 +41,17 @@ python3 -m quantedge --auto
 | **Signal engine** | 7 engines, regime-adaptive, confirmed on 2 consecutive polls |
 | **Regime classifier** | 4-state (backtest) + 10-state DetailedRegimeState (live) |
 | **Order Flow gate** | 3-component pre-entry confirmation: book imbalance + volume delta + OI alignment |
-| **State machines** | 40 named enums in `states.py` (all implicit machines formalised) |
+| **State machines** | 43 named enums in `states.py` (all implicit machines formalised) |
 | **Opportunity types** | 10 classified setups per direction (sweep, VWAP reclaim, etc.) |
 | **CE/PE logic** | Independent directional factors per OI state (not symmetric) |
 | **Paper trader** | Scorer-ranked entry, portfolio-aware, restart-safe, full field recovery |
 | **Paper capital** | ₹75,000 starting, ₹1,000 risk/trade, ₹5,000 daily loss limit |
 | **Live trader** | Paper-to-live mirroring, independent risk controls, broker reconciliation |
 | **Live defaults** | ₹75,000 capital · ₹20,000 max premium/trade · ₹1,000 risk/trade · ₹5,000 daily limit · 3 max positions |
-| **Dashboard** | React/TypeScript trading terminal at `127.0.0.1:8080` |
-| **Tests** | **1,894 backend + 58 frontend** pass (zero regressions) |
+| **Most Active Options** | Live-ranked top 10 from NIFTY + BANKNIFTY + FINNIFTY + top 35 F&O stocks by futures volume |
+| **TITAN indicator** | TITAN Order Flow Momentum Pro — 18-component bull/bear score (EMA/ZLEMA/VWAP/CVD/RVOL) |
+| **Dashboard** | React/TypeScript trading terminal at `127.0.0.1:8080` — 9 pages |
+| **Tests** | **1,924 backend + 58 frontend** pass (zero regressions) |
 | **Mode** | Paper trading ON by default · Live trading requires explicit enable |
 
 ---
@@ -119,6 +121,7 @@ Market Data (Dhan WS/REST)        Order Updates (Dhan Order Update WS)
 │   ├── orderflow.py            ★ Order Flow engine: book pressure + delta + OI alignment
 │   ├── reporter.py             Central reporting (atomic JSONL, idempotent)
 │   ├── dashboard.py            HTTP server: 21+ endpoints + SSE, glob-safe, cache-keyed
+│   ├── titan.py                TITAN Order Flow Momentum Pro — pandas port of the full indicator
 │   ├── backtest.py             Walk-forward backtester + 15m trend filter + correct win rate
 │   ├── option_plan.py          Option contract selection + quality filters (IST plan_time)
 │   ├── states.py               All state machines (40 enums, all transitions documented)
@@ -146,8 +149,9 @@ Market Data (Dhan WS/REST)        Order Updates (Dhan Order Update WS)
 │   ├── src/
 │   │   ├── pages/LiveTrading.tsx     Live Trading page (7 tabs, all real data)
 │   │   ├── pages/PaperTrading.tsx    Paper Trading page
+│   │   ├── pages/MostActiveOptions.tsx  ★ Active Options page (TITAN signals, buy score)
 │   │   ├── components/StatusBar.tsx  Status bar (⚙ Engine offline when stale)
-│   │   ├── components/NavBar.tsx     Navigation (8 pages)
+│   │   ├── components/NavBar.tsx     Navigation (9 pages)
 │   │   ├── test/LiveTrading.test.tsx 58 component tests
 │   │   └── ...
 │   └── dist/                         production build
@@ -162,6 +166,103 @@ Market Data (Dhan WS/REST)        Order Updates (Dhan Order Update WS)
 ---
 
 ## 🆕 Changelog
+
+### Dec 12 2026 — Session 4: Most Active Options + TITAN Indicator + State Machine Hardening
+
+#### ★ DhanHQ API v2 Investigation — Market Analytics endpoints
+
+Investigated the full DhanHQ v2 API surface against live credentials. Key findings:
+
+| Endpoint | Plan required | Status |
+|---|---|---|
+| `POST /data/marketmovers` | Pro Traders | ❌ blocked on current plan |
+| `POST /data/technical` | Pro Traders | ❌ blocked |
+| `POST /data/newsheadline` | Pro Traders | ❌ blocked |
+| `POST /data/companyinfo` | Data APIs (Basic) | ✅ works |
+| `POST /optionchain` | Data APIs (Basic) | ✅ works |
+| `POST /marketfeed/quote` | Data APIs (Basic) | ✅ works |
+
+The Market Movers API (the native "most active" endpoint) is behind the Pro plan. We replicated its core behaviour using the existing option chain and quote APIs.
+
+#### ★ `DhanClient` — two new analytics methods (`dhan_client.py`)
+
+**`most_active_options(underlyings, top_n, sort_by, expiry, min_dte)`**
+
+Fetches option chains for any list of underlyings, flattens all CE/PE strikes, and returns a ranked `DataFrame` with OI, OI-change %, volume, IV, delta, spread %, and security IDs. Sort keys: `oi`, `volume`, `oi_change`, `iv`.
+
+Accepts an optional per-underlying `expiry` key in each dict to skip the `expiry_list()` API call for stocks whose expiry is already known from the universe — halves the API calls for the stock universe.
+
+**`company_info(security_id, exchange_segment, metrics)`**
+
+Wraps `POST /data/companyinfo`. Returns CO (market cap, sector, EPS, EBITDA, 52-week range), RATIOS (PE, PB, ROE, ROCE, D/E with industry benchmarks), and SHP (promoter %, FII %, DII %, public %) sections.
+
+#### ★ TITAN Order Flow Momentum Pro indicator (`quantedge/titan.py`)
+
+Full pandas port of the TITAN Pine Script indicator, evaluated on 5-min NSE intraday candles.
+
+**18 scoring components (bull score 0–100):**
+
+| Component | Weight | Description |
+|---|---|---|
+| Early bull trend | 20 | close > fastEMA AND close > ZLEMA AND ZLEMA rising |
+| ZL slope up | 10 | Zero-lag EMA pointing upward |
+| Above VWAP | 10 | Close above session VWAP |
+| Bull pressure | 15 | Order flow proxy ≥ 0.20 and delta EMA > 0 |
+| CVD bull | 10 | Cumulative delta above its 5-EMA |
+| Volume expansion | 15 | RVOL ≥ 1.2 vs prior 20-bar average |
+| Bull momentum | 10 | RSI > 52 and velocity positive |
+| Bull acceleration | 5 | Velocity and acceleration both positive |
+| Bull trigger | 5 | Breakout / ORB / pullback / sweep reversal |
+
+**Signal levels:** `STRONG_BUY` (all gates + bull_score ≥ 90), `BUY` (bull_score ≥ 75), `EARLY_BUY` (developing setup), `NEUTRAL`, `SELL`. Outside market session returns `OUT_OF_SESSION`; market closed returns `MARKET_CLOSED` without making API calls.
+
+#### ★ Dashboard — `GET /api/v1/options/most-active` (`dashboard.py`)
+
+New background-cached endpoint. Response is always instant (never blocks the HTTP handler). A daemon thread refreshes data every 180 s.
+
+**Selection logic (3 steps):**
+1. **Indices** — NIFTY, BANKNIFTY, FINNIFTY (auto-select nearest weekly expiry via `expiry_list()`)
+2. **Stock ranking** — one batch `quote()` call for all 218 F&O stock futures → rank by live futures volume → take top 35. Covers all stocks including recent additions (SWIGGY ranked #3 on Dec 11, ETERNAL/Zomato #13). No hardcoded symbol list — adapts automatically to what traders are actually active in.
+3. **Scoring** — each option contract is scored 0–100 by: spread quality (30 pts), OI buildup (25 pts), delta proximity to ATM (20 pts), moderate IV (15 pts), volume (10 pts). Top 10 by score are returned.
+4. **TITAN signals** — during market hours (Mon–Fri 09:15–15:30 IST), fetches 5-min intraday chart for each of the top 10 options and runs `titan_signal()`. Results are re-sorted: STRONG BUY first, then BUY, EARLY BUY, NEUTRAL.
+
+**Buy score criteria:**
+
+| Criterion | Max | Thresholds |
+|---|---|---|
+| Spread | 30 | ≤ 0.5 % → 30, ≤ 1.0 % → 24, ≤ 1.5 % → 18, ≤ 2.5 % → 10 |
+| OI buildup | 25 | > 50 % → 25, > 20 % → 18, > 5 % → 12, > 0 % → 8 |
+| Delta near ATM | 20 | \|delta − 0.5\| < 0.1 → 20, < 0.2 → 15, < 0.3 → 8 |
+| Moderate IV | 15 | 8–22 % → 15, 22–30 % → 8, 30–40 % → 4 |
+| Volume | 10 | ≥ 500 K → 10, ≥ 50 K → 7, ≥ 10 K → 3 |
+
+#### ★ React dashboard — `⚡ Active Options` page (`dashboard/src/pages/MostActiveOptions.tsx`)
+
+New second NavBar tab. 13-column table: index · strike · type (CE/PE) · LTP · OI Chg % · volume · spread % · delta · IV % · buy score (pill badge) · TITAN signal (pill badge) · TITAN bull score. Rows with ⭐ STRONG BUY are highlighted green. An expandable **TITAN component breakdown** shows per-contract condition flags (EarlyTrend, AbvVWAP, BullPressure, CVD, RVOL, RSI). Polls every 180 s to match the backend TTL.
+
+#### Refactor — typed state enums for session and reconciliation (`states.py`)
+
+Three new enums replace implicit booleans in the live trading subsystem:
+
+| Enum | Replaces | Purpose |
+|---|---|---|
+| `SessionPhase` (EARLY / NORMAL) | `Eval.opening: bool` | Named session phase on `Eval` dataclass; makes EARLY-session logic self-documenting |
+| `ReconciliationGateState` (CLEAR / BLOCKED) | `LiveTrader._reconciliation_blocked: bool` | Typed reconciliation entry gate; overlay that blocks new entries while keeping primary status unchanged |
+| `ReconciliationRunState` (NEVER_RUN / PASSED / FAILED) | `_last_result is None` check | Explicit startup-allow policy in `LiveReconciliation.should_block_new_entries()`; opaque None-check business logic replaced by named transitions |
+
+#### Bug fixes — live trading
+
+| File | Fix |
+|---|---|
+| `dhan_trading_client.py` | `get_order_status()` and `get_order_by_correlation_id()` now guard against list responses (Dhan returns a list when order-id not found as a fallback); previous `isinstance(resp, dict)` check was not performed before `.get("data")`, causing `AttributeError` on list responses |
+| `ws_feed.py` | Added `_connection_state: FeedState` field initialised to `NOT_STARTED`; updated on `start()` → `CONNECTING` and `stop()` → `STOPPED`. Provides a synchronous "is the socket connected?" check without time-dependent staleness math |
+| `live_trader.py` | Removed redundant `_emergency_stop_active: bool` field — emergency stop is already expressed via `_status == LiveTradingStatus.EMERGENCY_STOP`; derived properties now check status directly |
+
+#### Test suite — 1,924 passing (up from 1,894)
+
+New tests: `test_dhan_rest_live.py` (live Dhan API contract tests — expected to skip/fail outside market hours).
+
+---
 
 ### Dec 9 2026 — Session 3: Index Architecture Hardening + Code Quality Fixes
 
