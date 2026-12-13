@@ -14,6 +14,7 @@ from quantedge.live import (Ctx, LiveEngine, Quote, evaluate, expected_volume, m
                             underlying_plan)
 from quantedge.mood import Mood
 from quantedge.signals import analyze
+from quantedge.states import SessionPhase
 from quantedge.universe import FnoStock
 
 from test_quantedge import OPT_CHAIN, STOCK, make_df, now_for
@@ -102,7 +103,7 @@ class EvaluateTests(unittest.TestCase):
         c = ctx()
         c.base = None
         ev = evaluate(c, ramp(), quote(1007.0, 2_000_000, 1_005_000), "LONG", self.cfg, NOW)
-        self.assertTrue(ev.opening)
+        self.assertTrue(ev.session_phase == SessionPhase.EARLY)
         self.assertTrue(any("3-min move" in f for f in ev.fails))          # 0.7 ATR < 0.8 opening minimum
         ev2 = evaluate(c, ramp(p1=1009.0, dvol=300_000), quote(1009.0, 2_000_000, 1_005_000), "LONG", self.cfg, NOW)
         self.assertTrue(ev2.passes, ev2.fails)

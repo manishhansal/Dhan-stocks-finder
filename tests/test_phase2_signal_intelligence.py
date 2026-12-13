@@ -543,7 +543,7 @@ class TestEvalOIMultiTimeframe:
             side="LONG", passes=True, fails=[], activity=70.0, comps={},
             vel=0.6, vel1=0.3, burst=2.5, rvol=1.5,
             oi_chg_pct=0.5, oi_state="LONG BUILDUP",
-            ext_atr=0.1, vwap_atr=0.5, imbalance=0.2, opening=False,
+            ext_atr=0.1, vwap_atr=0.5, imbalance=0.2, session_phase=SessionPhase.NORMAL,
         )
         assert hasattr(ev, "oi_1m_chg_pct"), "Eval missing oi_1m_chg_pct"
         assert hasattr(ev, "oi_5m_chg_pct"), "Eval missing oi_5m_chg_pct"
@@ -582,7 +582,7 @@ class TestEvalOIMultiTimeframe:
             side="LONG", passes=True, fails=[], activity=70.0, comps={},
             vel=0.6, vel1=0.3, burst=2.5, rvol=1.5,
             oi_chg_pct=0.5, oi_state="LONG BUILDUP",
-            ext_atr=0.1, vwap_atr=0.5, imbalance=0.2, opening=False,
+            ext_atr=0.1, vwap_atr=0.5, imbalance=0.2, session_phase=SessionPhase.NORMAL,
         )
         assert ev.oi_1m_chg_pct == 0.0
         assert ev.oi_5m_chg_pct == 0.0
@@ -596,7 +596,7 @@ class TestEvalOIMultiTimeframe:
             vel=0.6, vel1=0.3, burst=2.5, rvol=1.5,
             oi_chg_pct=0.3,  # 0.3% over 3 min = 0.1%/min
             oi_state="LONG BUILDUP",
-            ext_atr=0.1, vwap_atr=0.5, imbalance=0.2, opening=False,
+            ext_atr=0.1, vwap_atr=0.5, imbalance=0.2, session_phase=SessionPhase.NORMAL,
             oi_1m_chg_pct=0.5,   # 0.5%/min — faster than 3-min rate
             oi_5m_chg_pct=0.6,
             oi_acc=0.4,           # explicitly positive
@@ -629,7 +629,7 @@ class TestSignalSourceType:
         ev = Eval(side="LONG", passes=True, fails=[], activity=70.0, comps={},
                   vel=0.6, vel1=0.3, burst=2.5, rvol=1.5, oi_chg_pct=0.0,
                   oi_state="NEUTRAL", ext_atr=0.2, vwap_atr=0.5, imbalance=0.0,
-                  opening=False)
+                  session_phase=SessionPhase.NORMAL)
         sig = LiveSignal(
             side="LONG", stock=STOCK, detected=NOW, entry_px=2000.0,
             plan={}, ev=ev, signal_id=str(uuid.uuid4()),

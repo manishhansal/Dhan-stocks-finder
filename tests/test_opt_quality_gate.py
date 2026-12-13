@@ -29,7 +29,7 @@ from quantedge.dhan_client import IST
 from quantedge.papertrader import (
     PaperTrader, STARTING_CAPITAL, LOSS_LIMIT_RS, PROFIT_TARGET_RS,
 )
-from quantedge.states import EntryRejectionReason, OptionQuality
+from quantedge.states import EntryRejectionReason, OptionQuality, SessionPhase
 
 NOW = pd.Timestamp("2026-04-01 11:00:00", tz=IST)
 
@@ -55,7 +55,7 @@ def _make_signal(
     )
     ev = SimpleNamespace(
         passes=True, rvol=1.5, side=side, fails=[], activity=75.0,
-        opening=False,
+        session_phase=SessionPhase.NORMAL,
     )
     opt = {
         "name": f"{symbol} 100 {'CE' if side=='LONG' else 'PE'}",
@@ -273,7 +273,7 @@ class TestDec04Replay:
             kind="STOCK", proxy_symbol=None,
         )
         ev = SimpleNamespace(
-            passes=True, rvol=1.3, side=side, fails=[], activity=76.0, opening=False,
+            passes=True, rvol=1.3, side=side, fails=[], activity=76.0, session_phase=SessionPhase.NORMAL,
         )
         lot = 50 if symbol == "MARUTI" else 300
         entry = 364.5 if symbol == "MARUTI" else 54.9
@@ -331,7 +331,7 @@ class TestDec04Replay:
             kind="STOCK", proxy_symbol=None,
         )
         ev = SimpleNamespace(
-            passes=True, rvol=1.21, side="LONG", fails=[], activity=91.8, opening=False,
+            passes=True, rvol=1.21, side="LONG", fails=[], activity=91.8, session_phase=SessionPhase.NORMAL,
         )
         opt = {
             "name": "29 Dec 2026 940 CE", "type": "CE", "strike": 940.0,
@@ -370,7 +370,7 @@ class TestDec04Replay:
             stock = SimpleNamespace(symbol=symbol, is_index=False, lot_size=lot,
                                     kind="STOCK", proxy_symbol=None)
             ev = SimpleNamespace(passes=True, rvol=1.3, side="LONG",
-                                 fails=[], activity=76.0, opening=False)
+                                 fails=[], activity=76.0, session_phase=SessionPhase.NORMAL)
             opt = {
                 "name": f"29 Dec 2026 CE", "type": "CE",
                 "strike": 13600.0, "expiry": "2026-12-29",

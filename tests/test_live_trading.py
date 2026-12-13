@@ -990,11 +990,13 @@ class TestLiveReconciliation(unittest.TestCase):
             recon, _ = self._make_reconciliation(d)
             # Inject a failed reconciliation result
             from quantedge.live_reconciliation import ReconciliationResult
+            from quantedge.states import ReconciliationRunState
             recon._last_result = ReconciliationResult(
                 run_id="test", timestamp="2026-12-06T10:00:00",
                 session_date="2026-12-06", ok=False,
                 issues=["QTY_MISMATCH: RELIANCE internal=50 broker=0"],
             )
+            recon._run_state = ReconciliationRunState.FAILED
             should_block, reason = recon.should_block_new_entries()
             self.assertTrue(should_block)
             self.assertIn("1", reason)  # "1 unresolved issues"

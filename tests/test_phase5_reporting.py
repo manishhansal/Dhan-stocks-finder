@@ -36,6 +36,7 @@ from quantedge.states import (
     OptionQuality,
     PaperOutcome,
     PaperPhase,
+    SessionPhase,
 )
 
 NOW = pd.Timestamp("2026-12-06 11:00:00", tz=IST)
@@ -388,7 +389,7 @@ class TestDashboardApiFields:
         ev = Eval(side="LONG", passes=True, fails=[], activity=75.0, comps={},
                   vel=0.8, vel1=0.4, burst=2.5, rvol=1.5, oi_chg_pct=0.3,
                   oi_state="LONG BUILDUP", ext_atr=0.2, vwap_atr=0.5, imbalance=0.1,
-                  opening=False)
+                  session_phase=SessionPhase.NORMAL)
         sig = LiveSignal(
             side="LONG", stock=stock, detected=NOW, entry_px=24000.0,
             plan={}, ev=ev, signal_id=str(uuid.uuid4()),
@@ -407,7 +408,7 @@ class TestDashboardApiFields:
         ev = Eval(side="LONG", passes=True, fails=[], activity=75.0, comps={},
                   vel=0.8, vel1=0.4, burst=2.5, rvol=1.5, oi_chg_pct=0.3,
                   oi_state="LONG BUILDUP", ext_atr=0.2, vwap_atr=0.5, imbalance=0.1,
-                  opening=False, oi_1m_chg_pct=0.05, oi_5m_chg_pct=0.12, oi_acc=0.03)
+                  session_phase=SessionPhase.NORMAL, oi_1m_chg_pct=0.05, oi_5m_chg_pct=0.12, oi_acc=0.03)
         assert ev.oi_1m_chg_pct == pytest.approx(0.05)
         assert ev.oi_5m_chg_pct == pytest.approx(0.12)
         assert ev.oi_acc        == pytest.approx(0.03)

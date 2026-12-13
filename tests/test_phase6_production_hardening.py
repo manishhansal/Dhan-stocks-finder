@@ -44,6 +44,7 @@ from quantedge.states import (
     OptionQuality,
     PaperOutcome,
     PaperPhase,
+    SessionPhase,
 )
 
 NOW = pd.Timestamp("2026-12-06 11:00:00", tz=IST)
@@ -436,7 +437,7 @@ class TestStockDisabledMode:
             ev = Eval(side="LONG", passes=True, fails=[], activity=80.0, comps={},
                       vel=0.8, vel1=0.4, burst=2.5, rvol=1.5, oi_chg_pct=0.3,
                       oi_state="LONG BUILDUP", ext_atr=0.2, vwap_atr=0.5,
-                      imbalance=0.1, opening=False)
+                      imbalance=0.1, session_phase=SessionPhase.NORMAL)
             sig = LiveSignal(side="LONG", stock=stock, detected=NOW, entry_px=2000.0,
                              plan={}, ev=ev, signal_id=str(uuid.uuid4()))
             eng.active[("LONG", "RELIANCE")] = sig
@@ -474,7 +475,7 @@ class TestStockDisabledMode:
             ev = Eval(side="LONG", passes=True, fails=[], activity=80.0, comps={},
                       vel=0.8, vel1=0.4, burst=2.5, rvol=1.5, oi_chg_pct=0.3,
                       oi_state="LONG BUILDUP", ext_atr=0.2, vwap_atr=0.5,
-                      imbalance=0.1, opening=False)
+                      imbalance=0.1, session_phase=SessionPhase.NORMAL)
             sig = LiveSignal(side="LONG", stock=stock, detected=NOW, entry_px=2000.0,
                              plan={}, ev=ev, signal_id=str(uuid.uuid4()),
                              option={"name": "TEST CE", "strike": 2000.0})
