@@ -247,6 +247,84 @@ export interface SignalsResponse {
   recent?: LiveSignal[]
 }
 
+// ── TITAN 5m Scanner Types ────────────────────────────────────────────────────
+
+/** Stage semantics (-1 to 6) for TITAN follow-up quality gates. */
+export type TitanStage = -1 | 0 | 1 | 2 | 3 | 4 | 5 | 6
+
+export interface TitanFollowUp {
+  lag: 1 | 2
+  ct: string            // bar close time "HH:MM"
+  px: number            // follow-up bar close price
+  raw: boolean          // raw break achieved
+  buffered: boolean
+  stage: TitanStage
+  strict: boolean
+  stateFail: string[]
+  followFail: string[]
+  roomFail: string[]
+  riskFail: string[]
+  atr?: number
+  adx?: number
+  direction?: number
+  rvol?: number
+  distance?: number
+  location?: number
+  stop?: number
+  rr?: number
+  loss?: number
+}
+
+export interface TitanSetupRow {
+  setup_id: string
+  session_date: string    // "YYYY-MM-DD"
+  symbol: string
+  side: 'BUY' | 'SELL'
+  t: string               // label bar open time "HH:MM"
+  ct: string              // label bar close time "HH:MM"
+  score: number
+  level: number
+  atr: number
+  rvol: number
+  distance: number        // vwapDistance at signal bar
+  pressure: number
+  signalFail: string[]
+  target: number
+  stage: TitanStage
+  break: string | null    // first break close time
+  pass: string | null     // first strict pass close time
+  t1?: TitanFollowUp | null
+  t2?: TitanFollowUp | null
+  // Additional engine fields
+  label_bar_open_ms?: number
+  signal_high?: number
+  signal_low?: number
+  signal_close?: number
+  initial_target?: number
+  vwap_distance_atr?: number
+  strategy_version?: string
+  execution_scope?: string
+}
+
+export interface TitanSummary {
+  total_labels: number
+  breaks: number
+  unique_break_stocks?: number
+  stage_counts: Partial<Record<string, number>>
+  execution_scope: string
+  asof?: string
+  session?: string
+  note?: string
+}
+
+export interface TitanStateResponse {
+  mode: 'off' | 'review' | 'paper' | 'unknown'
+  setups: TitanSetupRow[]
+  summary: TitanSummary
+  as_of: string | null
+  execution_scope?: string
+}
+
 export interface BacktestRun {
   run_id: string
   variant_name: string

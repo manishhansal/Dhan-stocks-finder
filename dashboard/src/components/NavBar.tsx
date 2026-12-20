@@ -4,6 +4,7 @@ export type Page =
   | 'overview'
   | 'options'
   | 'signals'
+  | 'titan'
   | 'paper'
   | 'live'
   | 'risk'
@@ -16,6 +17,7 @@ const NAV_ITEMS: { id: Page; label: string; icon: string; live?: boolean }[] = [
   { id: 'overview',  label: 'Overview',      icon: '📊' },
   { id: 'options',   label: 'Active Options', icon: '⚡' },
   { id: 'signals',   label: 'Signals',       icon: '🔍' },
+  { id: 'titan',     label: 'TITAN 5m',      icon: '🎯' },
   { id: 'paper',     label: 'Paper Trade',   icon: '📋' },
   { id: 'live',      label: 'Live Trading',  icon: '⚡', live: true },
   { id: 'risk',      label: 'Risk',          icon: '🛡️' },

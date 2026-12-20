@@ -4,6 +4,7 @@ import { NavBar, type Page } from './components/NavBar'
 import { OverviewPage } from './pages/Overview'
 import { MostActiveOptionsPage } from './pages/MostActiveOptions'
 import { SignalsPage } from './pages/Signals'
+import { TitanPage } from './pages/Titan'
 import { PaperTradingPage } from './pages/PaperTrading'
 import { RiskPage } from './pages/Risk'
 import { FeedHealthPage } from './pages/FeedHealth'
@@ -20,6 +21,7 @@ export default function App() {
       case 'overview':  return <OverviewPage />
       case 'options':   return <MostActiveOptionsPage />
       case 'signals':   return <SignalsPage />
+      case 'titan':     return <TitanPage />
       case 'paper':     return <PaperTradingPage />
       case 'live':      return <LiveTradingPage />
       case 'risk':      return <RiskPage />
