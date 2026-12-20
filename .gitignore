@@ -13,6 +13,7 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.hypothesis/
 
 # macOS
 .DS_Store
@@ -26,3 +27,7 @@ dashboard/node_modules
 coverage.json
 coverage.xml
 htmlcov/
+
+# TITAN repair/reference kits — uncommitted fixture bundles (not for version control)
+TITAN_Kiro_Paper_Kit/
+TITAN_Kiro_Repair_Kit2/
