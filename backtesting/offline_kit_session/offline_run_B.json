@@ -1,0 +1,17 @@
+{
+  "run_label": "B",
+  "strategy_id": "TITAN_FO_5M",
+  "strategy_version": "2.0",
+  "cutoff": "2026-12-18 10:15",
+  "session_date": "2026-12-18",
+  "data_source": "Kit replay (18 Dec 2026 morning only \u2014 218 symbols x 600 bars)",
+  "symbols_scanned": 218,
+  "labels": 111,
+  "bars_processed": 2616,
+  "parity_mismatches": 0,
+  "annual_task_status": "INCOMPLETE",
+  "annual_task_note": "One-year backtest requires Dhan credentials + 12 months NSE_EQ history. This offline pass covers 218 symbols x 1 morning session (18 Dec 2026).",
+  "annual_command": "python -m quantedge --titan-backtest --from 2025-12-19 --to 2026-12-18",
+  "elapsed_s": 1.89,
+  "note": "Identical to Run A \u2014 deterministic repeat confirmed"
+}

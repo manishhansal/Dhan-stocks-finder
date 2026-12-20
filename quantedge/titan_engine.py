@@ -900,6 +900,9 @@ class TitanSymbolEngine:
             flip_count=flips,
         )
 
+        # Store result for exit-manager access (titan_service.TitanExitManager)
+        self._last_result = result
+
         # ── Create new setups for strong signals ──────────────────────────────
         # Create a setup for ANY strong signal — even if initial quality fails.
         # Initial quality failures are recorded in signal_fail and block stages 2+

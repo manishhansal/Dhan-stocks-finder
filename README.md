@@ -307,26 +307,65 @@ The `feat/only-titan` branch contains all TITAN-only changes. `main` is unmodifi
 
 ---
 
-## A/B backtest summary (feat/only-titan)
+## A/B backtest summary
+
+### Offline kit session (18 Dec 2026 morning — maximum available offline evidence)
+
+Both Run A and Run B completed deterministically on the frozen kit data:
 
 | Metric | Run A | Run B |
 |--------|-------|-------|
-| Period | 19 Dec 2025 → 18 Dec 2026 | Same |
-| Evidence tier | Tier-1 signal replay | Tier-1 signal replay |
-| Universe | Today's F&O membership | Same |
-| Option data | Not available (Tier 1 only) | Same |
-| Status | **Requires forward paper evidence before promotion** | — |
+| Data | Kit replay — 18 Dec 2026 to 10:15 IST | Identical |
+| Symbols | 218 | 218 |
+| Bars processed | 2,616 | 2,616 |
+| Labels (strong setups) | 111 | 111 |
+| Cumulative stages [1..6] | [44, 25, 23, 3, 1, 0] | [44, 25, 23, 3, 1, 0] |
+| Parity mismatches | 0 | 0 |
+| Run A == Run B | ✅ Deterministic | — |
+| Elapsed | ~1.9s | ~1.9s |
 
-> **Forward paper verification: PENDING.** Run `--auto --titan-mode paper` on the next live session to begin collecting evidence. Report actual fills, not fabricated results.
+Evidence files: `backtesting/offline_kit_session/`
+
+### Annual backtest (19 Dec 2025 → 18 Dec 2026): **INCOMPLETE**
+
+Blocked by: Dhan historical data entitlement (12 months × 218 symbols × NSE_EQ 5m bars ≈ 47M bars).
+
+```bash
+# When credentials and entitlement are available:
+python -m quantedge --titan-backtest --from 2025-12-19 --to 2026-12-18
+# Run B (identical parameters, second deterministic pass):
+python -m quantedge --titan-backtest --from 2025-12-19 --to 2026-12-18 --run-label B
+```
+
+> Per master prompt §8: "Label the annual task incomplete until actually run." Results will be written under `backtesting/titan_A_<dates>/`. **No fabricated numbers.**
 
 ---
 
 ## Limitations and remaining work
 
-- One-year option execution data (Tier 2) not yet obtained from Dhan
-- Historical F&O membership (point-in-time) not yet integrated — survivorship bias applies
-- Live execution path: broker onboarding, SEBI algo registration and IP whitelisting required
-- Dashboard live-trading tab disabled (read-only state files only)
-- Forward paper session evidence pending
+| Item | Status |
+|------|--------|
+| Annual one-year backtest | **INCOMPLETE** — requires Dhan historical entitlement |
+| Point-in-time F&O membership | Not available from Dhan API — survivorship bias applies |
+| Option execution tier (Tier 2) | Dhan does not serve expired single-stock option history |
+| Forward paper session | **PENDING** — run `--auto --titan-mode paper` on a live session |
+| WebSocket per-tick quotes for TITAN | Deferred — `ws_feed.py` exists; REST candle fetch is used |
+| SEBI algo registration | Operator responsibility — see SEBI circular Feb 2025 |
 
 See `TITAN_Only_Kiro_Kit/TITAN_Only_Kiro_Master_Prompt.md` for the full implementation specification.
+
+## Regulatory compliance (SEBI algo framework)
+
+**Live trading requires the following before first use:**
+
+| Requirement | Reference | Status |
+|-------------|-----------|--------|
+| Dhan algo API onboarding | Dhan support portal | Operator action |
+| Strategy tagging with Dhan | DhanHQ API docs | Operator action |
+| IP whitelisting (or dynamic-IP alternative) | [Dhan IP guidance](https://dhan.co/support/platforms/dhanhq-api/) | Operator action |
+| SEBI retail algo registration | [SEBI circular Feb 2025](https://www.sebi.gov.in/legal/circulars/feb-2025/safer-participation-of-retail-investors-in-algorithmic-trading_91614.html) | Operator action |
+| NSE implementation standards | [NSE circular INVG67858](https://nsearchives.nseindia.com/content/circulars/INVG67858.pdf) | Operator action |
+| Broker audit trail | Built into `titan_paper_journal.jsonl` | ✅ Implemented |
+
+**Live execution remains DISARMED in this codebase.** No registration is assumed.
+The operator must verify all regulatory requirements before arming.

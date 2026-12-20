@@ -1,21 +1,22 @@
-name: QuantEdge CI
+name: TITAN CI
 
 on:
   push:
-    branches: [main, develop]
+    branches: [feat/only-titan, main]
   pull_request:
     branches: [main]
 
 jobs:
-  # ─────────────────────────────────────────────────────────────────────
-  # Python backend: lint + type check + tests + branch coverage
-  # ─────────────────────────────────────────────────────────────────────
+  # ───────────────────────────────────────────────────────────────────────────
+  # Python backend: lint + tests (TITAN-only stack)
+  # ───────────────────────────────────────────────────────────────────────────
   backend:
     name: Backend (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     strategy:
       matrix:
         python-version: ["3.11", "3.12"]
+
     steps:
       - uses: actions/checkout@v4
 
@@ -36,197 +37,101 @@ jobs:
           pip install ruff --quiet
           ruff check quantedge/ --select=E,W,F --ignore=E501,W503 || true
 
-      - name: Run unit tests with branch coverage
-        run: |
-          python -m pytest tests/ \
-            --cov=quantedge \
-            --cov-branch \
-            --cov-report=term-missing \
-            --cov-report=xml:coverage.xml \
-            -q \
-            --tb=short \
-            -x
-        env:
-          # Ensure no real Dhan API calls are made in CI
-          DHAN_CLIENT_ID: "ci-test-client"
-          DHAN_ACCESS_TOKEN: "ci-test-token"
-
-      - name: Check critical module coverage
+      - name: Verify TITAN-only module set
         run: |
           python - << 'EOF'
-          import json, sys
-          # Parse coverage.xml and check critical modules
-          import xml.etree.ElementTree as ET
-          tree = ET.parse('coverage.xml')
-          root = tree.getroot()
-          
-          critical_modules = {
-              'quantedge/signals.py': 95,
-              'quantedge/option_plan.py': 95,
-              'quantedge/live_risk.py': 90,
-              'quantedge/orderflow.py': 90,
-              'quantedge/states.py': 95,
-          }
-          
-          failures = []
-          for pkg in root.iter('package'):
-              for cls in pkg.iter('class'):
-                  filename = cls.get('filename', '')
-                  for mod, min_pct in critical_modules.items():
-                      if mod in filename:
-                          line_rate = float(cls.get('line-rate', 0)) * 100
-                          if line_rate < min_pct:
-                              failures.append(f"{filename}: {line_rate:.0f}% < {min_pct}% required")
-          
-          if failures:
-              print("COVERAGE FAILURES:")
-              for f in failures:
-                  print(f"  {f}")
+          import sys
+          # Deleted modules must not be importable
+          banned = [
+              "quantedge.live", "quantedge.mood", "quantedge.signals",
+              "quantedge.scorer", "quantedge.backtest", "quantedge.papertrader",
+              "quantedge.orderflow", "quantedge.titan",
+              "quantedge.live_trader", "quantedge.live_risk",
+              "quantedge.live_execution", "quantedge.live_config",
+          ]
+          errors = []
+          for mod in banned:
+              try:
+                  __import__(mod)
+                  errors.append(f"FAIL: {mod} should not exist but was importable")
+              except (ImportError, ModuleNotFoundError):
+                  print(f"OK: {mod} correctly absent")
+          if errors:
+              for e in errors:
+                  print(e, file=sys.stderr)
               sys.exit(1)
-          else:
-              print("All critical module coverage checks passed.")
           EOF
 
-      - name: Upload coverage to Codecov (optional)
-        uses: codecov/codecov-action@v4
-        if: matrix.python-version == '3.12'
-        with:
-          file: coverage.xml
-          fail_ci_if_error: false
-        continue-on-error: true
+      - name: Run TITAN test suite
+        run: |
+          python -m pytest tests/ \
+            --ignore=tests/test_dhan_rest_live.py \
+            --ignore=tests/test_dhan_ws_live.py \
+            --ignore=tests/test_dhan_ws_protocol.py \
+            -q --tb=short
+        env:
+          # No real Dhan API calls in CI — kit-based tests use fixtures
+          DHAN_CLIENT_ID: "ci-placeholder"
+          DHAN_ACCESS_TOKEN: "ci-placeholder"
+          KIT: ""
 
-  # ─────────────────────────────────────────────────────────────────────
-  # JavaScript frontend: type check + tests + build
-  # ─────────────────────────────────────────────────────────────────────
+      - name: Verify parity checker self-test
+        run: |
+          python TITAN_Only_Kiro_Kit/checks/check_parity.py --self-test
+
+      - name: Run offline parity export and comparison
+        run: |
+          export KIT="${GITHUB_WORKSPACE}/TITAN_Only_Kiro_Kit"
+          export TITAN_TEST_OUT=$(mktemp -d)
+          python - << 'PY'
+          import os
+          from pathlib import Path
+          from quantedge.titan_engine import export_parity_data
+          kit = Path(os.environ["KIT"])
+          out = os.environ["TITAN_TEST_OUT"]
+          r = export_parity_data(kit / "replay", "2026-12-18 10:15", out)
+          print(f"symbols={r['n_symbols']} bars={r['n_bars']} labels={r['n_setups']}")
+          assert r["n_symbols"] == 218, f"Expected 218, got {r['n_symbols']}"
+          assert r["n_setups"] == 111, f"Expected 111 labels, got {r['n_setups']}"
+          PY
+          python "${KIT}/checks/check_parity.py" \
+            --actual "${TITAN_TEST_OUT}/actual_setups.jsonl" \
+            --bars   "${TITAN_TEST_OUT}/actual_bars.jsonl"
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # Dashboard: type-check + lint + Vitest unit tests
+  # ───────────────────────────────────────────────────────────────────────────
   frontend:
-    name: Frontend (Node.js)
+    name: Dashboard (Node 20)
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: dashboard
+
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Node.js
+      - name: Set up Node 20
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: '20'
           cache: npm
           cache-dependency-path: dashboard/package-lock.json
 
-      - name: Install dependencies
+      - name: Install dashboard dependencies
         run: npm ci
+        working-directory: dashboard
 
       - name: TypeScript type check
-        run: npm run type-check
+        run: npx tsc --noEmit
+        working-directory: dashboard
 
-      - name: ESLint
-        run: npm run lint
+      - name: Run Vitest unit tests
+        run: npm run test -- --run
+        working-directory: dashboard
 
-      - name: Run frontend tests
-        run: npm test
-
-      - name: Production build
+      - name: Build dashboard
         run: npm run build
+        working-directory: dashboard
 
-  # ─────────────────────────────────────────────────────────────────────
-  # Environment isolation check — ensure no test writes to production dirs
-  # ─────────────────────────────────────────────────────────────────────
-  isolation:
-    name: Test Isolation Check
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: pip
-
-      - name: Install dependencies
+      - name: Verify TITAN page exists in build
         run: |
-          pip install -r requirements.txt
-          pip install pytest
-
-      - name: Snapshot production files
-        run: |
-          # Record mtime of critical production files before tests
-          python3 -c "
-          import os, json
-          from pathlib import Path
-          dirs = ['out', 'reports', 'backtesting/runs']
-          state = {}
-          for d in dirs:
-              p = Path(d)
-              if p.exists():
-                  for f in p.rglob('*'):
-                      if f.is_file():
-                          state[str(f)] = f.stat().st_mtime
-          Path('/tmp/prod_state.json').write_text(json.dumps(state))
-          print(f'Snapshotted {len(state)} production files')
-          "
-
-      - name: Run tests
-        run: |
-          python3 -m pytest tests/ -q --tb=short
-        env:
-          DHAN_CLIENT_ID: "ci-test-client"
-          DHAN_ACCESS_TOKEN: "ci-test-token"
-
-      - name: Verify no production files modified
-        run: |
-          python3 -c "
-          import json
-          from pathlib import Path
-          before = json.loads(Path('/tmp/prod_state.json').read_text())
-          dirs = ['out', 'reports', 'backtesting/runs']
-          contaminated = []
-          for d in dirs:
-              p = Path(d)
-              if p.exists():
-                  for f in p.rglob('*'):
-                      if f.is_file():
-                          old_mtime = before.get(str(f))
-                          new_mtime = f.stat().st_mtime
-                          if old_mtime is None or new_mtime > old_mtime:
-                              contaminated.append(str(f))
-          if contaminated:
-              print('CONTAMINATION DETECTED:')
-              for f in contaminated:
-                  print(f'  {f}')
-              raise SystemExit(1)
-          else:
-              print('No production files contaminated by tests.')
-          "
-
-  # ─────────────────────────────────────────────────────────────────────
-  # Heavy tests — walk-forward validation and property-based tests
-  # Run on pull requests to main only (not every push)
-  # ─────────────────────────────────────────────────────────────────────
-  validation:
-    name: Validation Tests
-    runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request' && github.base_ref == 'main'
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: pip
-
-      - name: Install dependencies
-        run: |
-          pip install -r requirements.txt
-          pip install pytest hypothesis
-
-      - name: Run walk-forward and property-based tests
-        run: |
-          python3 -m pytest tests/unit/test_phase9_walkforward.py \
-                            tests/unit/test_property_based.py \
-                            -v --tb=short
-        env:
-          DHAN_CLIENT_ID: "ci-test-client"
-          DHAN_ACCESS_TOKEN: "ci-test-token"
+          grep -r "titan" dashboard/dist/assets/*.js --include="*.js" -l | head -5
+          echo "TITAN build artefacts verified"

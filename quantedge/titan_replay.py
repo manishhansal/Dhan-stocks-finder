@@ -510,3 +510,102 @@ def run_live_titan_scan(
         "stage_counts": stage_counts,
         "as_of": asof_str,
     }
+
+
+def run_live_titan_scan_with_registry(
+    client: Any,
+    universe: list[Any],
+    registry: Any,
+    cfg: Any,
+    out_dir: "str | Path",
+    mode: str = "paper",
+    cutoff_ms: int = 0,
+    now: "pd.Timestamp | None" = None,
+) -> dict:
+    """Registry-aware scan: feeds only new bars to each engine instead of rebuilding.
+
+    This satisfies the master-prompt requirement: "Warm once, cache by instrument
+    and interval, then stream updates."  The registry is owned by the caller
+    (titan_service.TitanEngineRegistry) and survives across scan cycles.
+
+    Returns the same dict as run_live_titan_scan plus 'new_stage6_setups' —
+    setups that crossed into stage 6 this cycle (eligible for paper entry).
+    """
+    from pathlib import Path as _P
+
+    out_dir = _P(out_dir)
+    if now is None:
+        now = pd.Timestamp.now(tz=IST)
+    if cutoff_ms == 0:
+        snap_min = (now.hour * 60 + now.minute // 5 * 5)
+        cutoff_ms = int(pd.Timestamp(
+            now.year, now.month, now.day,
+            snap_min // 60, snap_min % 60, tzinfo=IST,
+        ).timestamp() * 1000)
+
+    asof_str = pd.Timestamp(cutoff_ms, unit="ms", tz="UTC").tz_convert(IST).strftime("%Y-%m-%d %H:%M")
+    session_date = pd.Timestamp(cutoff_ms, unit="ms", tz="UTC").tz_convert(IST).date()
+
+    all_setups: list = []
+    setup_map: dict = {}
+    new_stage6: list = []
+
+    n_ok = n_missing = n_failed = 0
+
+    for stock in universe:
+        sym = stock.symbol
+        try:
+            eng = registry.feed(client, stock, cutoff_ms)
+            if eng is None:
+                n_missing += 1
+                continue
+            # Store the last bar result on the engine for exit-manager access
+            if eng._bar_index > 0 and hasattr(eng, "_last_result"):
+                pass  # already set by _process_bar
+            setups_now = [s for s in eng.setups if s.session_date == session_date]
+            prev_stage6 = {s.setup_id for s in setup_map.get(sym, []) if s.stage >= 6}
+            curr_stage6 = {s.setup_id for s in setups_now if s.stage >= 6}
+            new_this_cycle = curr_stage6 - prev_stage6
+            for s in setups_now:
+                if s.setup_id in new_this_cycle:
+                    new_stage6.append(s)
+            setup_map[sym] = setups_now
+            all_setups.extend(setups_now)
+            n_ok += 1
+        except Exception as e:
+            n_failed += 1
+            print(f"[TITAN Registry] {sym}: {type(e).__name__}: {e}", flush=True)
+            continue
+
+    # Stage counts
+    stage_counts: dict[int, int] = {}
+    break_count = 0
+    break_stocks: set = set()
+    for s in all_setups:
+        stage_counts[s.stage] = stage_counts.get(s.stage, 0) + 1
+        if s.first_break_time:
+            break_count += 1
+            break_stocks.add(s.symbol)
+
+    summary = {
+        "asof": asof_str,
+        "session": str(session_date),
+        "total_symbols": n_ok,
+        "total_labels": len(all_setups),
+        "breaks": break_count,
+        "unique_break_stocks": len(break_stocks),
+        "stage_counts": stage_counts,
+        "execution_scope": EXECUTION_SCOPE,
+        "registry_mode": True,
+    }
+    result = {"all_setups": all_setups, "setup_map": setup_map, "summary": summary}
+    write_titan_state(result, out_dir, mode=mode)
+
+    return {
+        "n_symbols": n_ok,
+        "total_labels": len(all_setups),
+        "breaks": break_count,
+        "stage_counts": stage_counts,
+        "as_of": asof_str,
+        "new_stage6_setups": new_stage6,
+    }
