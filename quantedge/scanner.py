@@ -520,7 +520,41 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--engine", choices=["live", "candle"], default="live",
                     help="engine used by --auto (default live; 'candle' = the 5-minute candle scan)")
     ap.add_argument("--probe", metavar="SYMBOL", help="fetch one stock's candles + chain and print raw shape (first-run check)")
+    ap.add_argument(
+        "--titan-mode", choices=["off", "review", "paper"], default="off",
+        help="TITAN 5m stock scanner mode: off (default, legacy unchanged) | "
+             "review (show setups, no paper trades) | paper (automatic CE/PE paper entries). "
+             "Use: python -m quantedge --auto --titan-mode paper",
+    )
+    ap.add_argument(
+        "--titan-replay", metavar="REPLAY_DIR",
+        help="offline replay from a local kit directory containing stock_bars.jsonl. "
+             "No API credentials or network required. "
+             "Use with --asof to set the cutoff time. "
+             "Example: python -m quantedge --titan-replay $TITAN_KIT/replay --asof '2026-12-18 10:15'",
+    )
     a = ap.parse_args(argv)
+
+    # ── TITAN offline replay — no credentials needed ──────────────────────────
+    if a.titan_replay:
+        asof_str = a.asof or pd.Timestamp.now(tz="Asia/Kolkata").strftime("%Y-%m-%d %H:%M")
+        from .titan_replay import run_stock_replay
+        try:
+            run_stock_replay(
+                replay_dir=a.titan_replay,
+                asof=asof_str,
+                verbose=a.explain,
+                out_dir=OUT_DIR if a.save else None,
+            )
+        except FileNotFoundError as e:
+            print(f"Replay error: {e}", file=sys.stderr)
+            return 2
+        except Exception as e:
+            import traceback
+            traceback.print_exc(file=sys.stderr)
+            print(f"Replay failed: {e}", file=sys.stderr)
+            return 1
+        return 0
 
     _load_dotenv(ENV_PATH)
     cid, tok = os.getenv("DHAN_CLIENT_ID"), os.getenv("DHAN_ACCESS_TOKEN")
@@ -765,6 +799,26 @@ def main(argv: list[str] | None = None) -> int:
         if a.save:
             OUT_DIR.mkdir(exist_ok=True)
             (OUT_DIR / f"signals_{now:%Y%m%d_%H%M}.json").write_text(json.dumps(_to_json(res), indent=2, default=str))
+
+        # ── TITAN 5m scan (runs alongside the candle scan when --titan-mode is set) ──
+        if hasattr(a, "titan_mode") and a.titan_mode != "off" and uni:
+            try:
+                from .titan_replay import run_live_titan_scan
+                from .states import TitanMode
+                run_live_titan_scan(
+                    client=client,
+                    universe=uni,
+                    cfg=cfg,
+                    out_dir=OUT_DIR,
+                    mode=a.titan_mode,
+                    cutoff=now,
+                )
+            except Exception as _te:
+                # TITAN scan errors must not affect the main candle scan
+                import traceback
+                traceback.print_exc(file=sys.stderr)
+                print(f"[TITAN] scan error (non-fatal): {_te}", file=sys.stderr, flush=True)
+
         if not a.watch or a.asof:
             return 0
         _sleep_until_next_bar(cfg)
