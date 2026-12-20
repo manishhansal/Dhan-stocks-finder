@@ -245,6 +245,13 @@ def main(argv: list[str] | None = None) -> int:
                     help="backtest start date YYYY-MM-DD (default: 1 year ago)")
     ap.add_argument("--to", dest="to_date", default=None,
                     help="backtest end date YYYY-MM-DD (default: latest completed session)")
+    ap.add_argument("--compliance-check", action="store_true",
+                    help="Run SEBI/Dhan pre-flight compliance checks and print a report")
+    ap.add_argument("--rehearsal", action="store_true",
+                    help="Offline paper rehearsal against kit replay data (no live feed needed)")
+    ap.add_argument("--kit", dest="kit_dir",
+                    default=os.environ.get("KIT", ""),
+                    help="Path to TITAN_Only_Kiro_Kit (used by --rehearsal)")
 
     a = ap.parse_args(argv)
 
@@ -285,6 +292,25 @@ def main(argv: list[str] | None = None) -> int:
         except DhanError as e:
             print(f"probe failed: {e}", file=sys.stderr)
             return 1
+
+    # ── Compliance pre-flight check ───────────────────────────────────────────
+    if a.compliance_check:
+        from .titan_compliance import run_compliance_checks, print_compliance_report
+        result = run_compliance_checks(client, cfg, OUT_DIR)
+        print_compliance_report(result)
+        return 0 if result.ready else 1
+
+    # ── Offline paper rehearsal ───────────────────────────────────────────────
+    if a.rehearsal:
+        kit_dir = a.kit_dir or os.environ.get("KIT", "")
+        if not kit_dir:
+            print("--kit or KIT env var required for --rehearsal", file=sys.stderr)
+            return 2
+        from .titan_rehearsal import run_rehearsal
+        import tempfile
+        out = OUT_DIR / "rehearsal" if a.save else Path(tempfile.mkdtemp(prefix="titan_rehearsal_"))
+        summary = run_rehearsal(kit_dir=kit_dir, out_dir=out, verbose=True)
+        return 0
 
     # ── One-year backtest ─────────────────────────────────────────────────────
     if a.titan_backtest:

@@ -342,10 +342,31 @@ def run_backtest(
     sessions = _session_calendar(from_date, to_date)
     print(f"[TITAN Backtest] Sessions: {len(sessions)} trading days (weekday filter only; holidays not excluded)", flush=True)
 
-    # Build universe for the most recent date (survivor bias caveat documented)
+    # Build universe — with NSE historical lot-size support
+    # Prefer point-in-time F&O membership if historical snapshots are available
     today = date.today()
+    from .nse_fno_universe import get_fo_universe_on_date, DEFAULT_CACHE as _NSE_CACHE
+    # Attempt to download current NSE lot-size list (best available)
+    _nse_lots: dict[str, int] = {}
+    try:
+        _nse_lots = get_fo_universe_on_date(to_date, cache_dir=_NSE_CACHE)
+        if _nse_lots:
+            print(
+                f"[TITAN Backtest] NSE F&O lot-size list: {len(_nse_lots)} symbols "
+                f"(current list — survivorship bias applies for historical dates)",
+                flush=True,
+            )
+    except Exception as e:
+        print(f"[TITAN Backtest] NSE lot-size download skipped: {e}", flush=True)
+
     uni = build_universe(today, cfg.roll_days)
     titan_uni = [u for u in uni if not u.is_index and u.eq_security_id]
+    # Apply NSE lot-sizes when available (overrides default from Dhan universe)
+    if _nse_lots:
+        for u in titan_uni:
+            if u.symbol in _nse_lots and _nse_lots[u.symbol] != u.lot_size:
+                # Update lot size from NSE's authoritative source
+                object.__setattr__(u, "lot_size", _nse_lots[u.symbol])
     print(f"[TITAN Backtest] Universe: {len(titan_uni)} NSE equity F&O stocks (today's members — survivorship bias applies)", flush=True)
 
     all_signals: list[dict] = []
@@ -371,6 +392,8 @@ def run_backtest(
             recs = _run_one_symbol(stock, df, sessions)
             for r in recs:
                 r["run_id"] = run_id
+                # Tier-3 modeled option P&L (clearly labelled)
+                _add_modeled_option_pnl(r)
             all_signals.extend(recs)
             n_ok += 1
         except DhanAuthError:
@@ -432,7 +455,31 @@ def run_backtest(
     return 0
 
 
-def _write_jsonl(path: Path, records: list[dict]) -> None:
+def _add_modeled_option_pnl(rec: dict) -> None:
+    """Augment a signal record with Tier-3 modeled option P&L (never presented as fills)."""
+    if rec.get("sim_outcome") not in ("STOP", "TARGET", "T1+STOP", "T2"):
+        return
+    try:
+        from .titan_option_model import estimate_option_pnl
+        d = 1 if rec["side"] == "BUY" else -1
+        result = estimate_option_pnl(
+            side=d,
+            underlying_entry=rec["signal_close"],
+            underlying_exit=rec["signal_close"] + d * (rec.get("sim_gross_r", 0) or 0) * rec["atr"] * 1.2,
+            atr=rec["atr"],
+            dte_entry=15,   # typical mid-month
+            lot_size=rec.get("lot", 100),
+        )
+        rec["tier3_option_pnl_rs"] = result.net_pnl_rs
+        rec["tier3_premium_entry"] = result.premium_entry_fill
+        rec["tier3_premium_exit"] = result.premium_exit_fill
+        rec["tier3_iv"] = result.sigma_entry
+        rec["evidence_tier"] = "TIER_3_MODELED"
+    except Exception:
+        pass   # option model failure must never abort the backtest
+
+
+
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as f:
         for r in records:

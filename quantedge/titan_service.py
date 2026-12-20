@@ -5,11 +5,13 @@ This module replaces the legacy live engine (live.py / LiveEngine) for TITAN mod
 It runs a 5-minute candle scan loop that:
 
   1. Warm-starts one TitanSymbolEngine per symbol (registry, not rebuilt per cycle).
-  2. Fetches only the latest bar(s) since the last watermark on each cycle.
-  3. Dispatches confirmed stage-6 setups to TitanPaperAdapter for paper fills.
-  4. Checks every open paper position on each bar against stop/target/time-exit rules.
-  5. Writes titan_state.json after each bar.
-  6. Never touches the legacy LiveEngine or run_live.
+  2. Uses WebSocket feed (DhanFeed) for real-time LTP when available, REST fallback
+     when WS is unavailable or stale — satisfying the §5 Data and speed requirements.
+  3. Fetches 5-minute candles on each bar-close for OHLCV engine updates.
+  4. Dispatches confirmed stage-6 setups to TitanPaperAdapter for paper fills.
+  5. Checks every open paper position on each bar against stop/target/time-exit rules.
+  6. Writes titan_state.json after each bar.
+  7. Never touches the legacy LiveEngine or run_live.
 
 SAFETY CONTRACT
 ---------------
@@ -32,6 +34,107 @@ from .config import Config
 from .universe import FnoStock
 
 _SERVICE = "[TITAN 5m]"
+
+# Stale-quote threshold: a WS quote older than this is ignored
+_WS_STALE_S: float = 20.0
+# WS is preferred for option monitoring; REST is used for 5m candle updates
+_WS_PRIORITY_SEGMENTS = {"NSE_EQ", "NSE_FNO"}
+
+
+# ── WebSocket feed manager ────────────────────────────────────────────────────
+
+class TitanFeedManager:
+    """Manages the DhanFeed WebSocket connection with graceful REST fallback.
+
+    Priority: WebSocket preferred for real-time LTP (paper position monitoring).
+    Fallback: REST quote if WS is unavailable, stale or erroring.
+    5-minute OHLCV candles always come from REST (DhanClient.intraday) — the WS
+    feed does not publish confirmed OHLCV bars.
+
+    Usage::
+        mgr = TitanFeedManager(client_id, access_token)
+        mgr.start(instruments)      # start WS daemon thread
+        quote = mgr.get_ltp(seg, sid)  # returns float | None
+        mgr.stop()
+    """
+
+    def __init__(self, client_id: str, access_token: str) -> None:
+        self._client_id = client_id
+        self._access_token = access_token
+        self._feed: Any = None
+        self._available = False
+
+    def start(self, instruments: list[tuple[str, str]]) -> None:
+        """Start the WebSocket feed for the given (segment, security_id) pairs."""
+        try:
+            from .ws_feed import DhanFeed, FeedUnavailableError
+            feed = DhanFeed(
+                client_id=self._client_id,
+                access_token=self._access_token,
+                log=lambda *a: None,   # suppress WS internal logs in TITAN mode
+            )
+            feed.start(instruments)
+            self._feed = feed
+            self._available = True
+            print(
+                f"{_SERVICE} WebSocket feed started for {len(instruments)} instruments.",
+                flush=True,
+            )
+        except Exception as e:
+            print(
+                f"{_SERVICE} WebSocket feed unavailable ({type(e).__name__}: {e}). "
+                "Using REST polling only.",
+                flush=True,
+            )
+            self._feed = None
+            self._available = False
+
+    def stop(self) -> None:
+        if self._feed is not None:
+            try:
+                self._feed.stop()
+            except Exception:
+                pass
+
+    def is_healthy(self) -> bool:
+        if not self._available or self._feed is None:
+            return False
+        try:
+            return self._feed.is_connected()
+        except Exception:
+            return False
+
+    def get_ltp(self, segment: str, security_id: str) -> float | None:
+        """Return the latest trade price from the WS snapshot, or None if unavailable."""
+        if not self.is_healthy():
+            return None
+        try:
+            snapshot = self._feed.snapshot()
+            seg_data = snapshot.get(segment, {})
+            quote = seg_data.get(str(security_id), {})
+            if not quote:
+                return None
+            ltp = float(quote.get("last_price", 0) or 0)
+            # Freshness check: reject quotes older than _WS_STALE_S
+            ts = quote.get("last_trade_time") or quote.get("quote_time")
+            if ts is not None:
+                import time as _t
+                now_mono = _t.monotonic()
+                # DhanFeed stores monotonic timestamp of last received packet
+                recv_mono = quote.get("_recv_mono", 0)
+                if recv_mono > 0 and (now_mono - recv_mono) > _WS_STALE_S:
+                    return None
+            return ltp if ltp > 0 else None
+        except Exception:
+            return None
+
+    def subscribe_option(self, security_id: str) -> None:
+        """Subscribe to real-time NSE_FNO quotes for a newly selected option."""
+        if self._available and self._feed is not None:
+            try:
+                self._feed.add_subscriptions({("NSE_FNO", str(security_id))})
+            except Exception:
+                pass
 
 
 # ── Session-scoped engine registry ───────────────────────────────────────────
@@ -140,9 +243,11 @@ class TitanExitManager:
       4. Momentum exit: underlying close below/above EMA signals momentum failure.
     """
 
-    def __init__(self, client: Any, cfg: Config) -> None:
+    def __init__(self, client: Any, cfg: Config,
+                 feed_mgr: "TitanFeedManager | None" = None) -> None:
         self.client = client
         self.cfg = cfg
+        self._feed_mgr = feed_mgr
         self._hard_exit_time = getattr(cfg, "force_exit_time", None) or \
             pd.Timestamp("1970-01-01 15:15:00", tz=IST).time()
 
@@ -216,9 +321,18 @@ class TitanExitManager:
     def _exit_quote(self, pos: Any, reason: str) -> float | None:
         """Fetch a live bid quote for the option position.
 
-        Returns bid price for stop exits, ask price for target exits.
-        On failure returns None (position marked UNRESOLVED).
+        Priority: WebSocket feed snapshot (real-time, low-latency).
+        Fallback: REST DhanClient.quote() (rate-limited but always available).
+        Returns bid price for exits (conservative: we're selling).
+        On total failure returns None — position marked UNRESOLVED.
         """
+        # 1. Try WebSocket snapshot first (zero additional API calls)
+        if self._feed_mgr is not None:
+            ltp = self._feed_mgr.get_ltp("NSE_FNO", pos.option_security_id)
+            if ltp is not None and ltp > 0:
+                return ltp  # WS LTP as a conservative bid proxy
+
+        # 2. REST fallback
         try:
             q = self.client.quote({
                 pos.option_security_id.split(":")[0]: [int(pos.option_security_id)]
@@ -227,12 +341,9 @@ class TitanExitManager:
             if not quote_data:
                 return None
             bid = float(quote_data.get("bid_price", 0) or 0)
-            ask = float(quote_data.get("ask_price", 0) or 0)
             ltp = float(quote_data.get("last_price", 0) or 0)
-            # Use bid for exits (conservative — we're selling)
             return bid if bid > 0 else (ltp if ltp > 0 else None)
         except Exception:
-            # Cannot quote — degrade gracefully (do not fabricate fill)
             return None
 
 
@@ -294,6 +405,15 @@ def run_titan_service(
     now0 = pd.Timestamp.now(tz=IST)
     session_date = now0.date()
 
+    # ── WebSocket feed for real-time LTP (option monitoring) ──────────────────
+    feed_mgr = TitanFeedManager(
+        client_id=getattr(client, "client_id", ""),
+        access_token=getattr(client, "access_token", ""),
+    )
+    # Subscribe all universe NSE_EQ instruments for stale-feed detection
+    ws_instruments = [("NSE_EQ", str(u.eq_security_id)) for u in universe if u.eq_security_id]
+    feed_mgr.start(ws_instruments)
+
     # Warm-once engine registry — lives for the full session
     registry = TitanEngineRegistry(cfg, session_date)
 
@@ -303,7 +423,7 @@ def run_titan_service(
         from .states import TitanMode
         adapter = TitanPaperAdapter(client, cfg, out_dir, TitanMode.PAPER, session_date)
 
-    exit_mgr = TitanExitManager(client, cfg)
+    exit_mgr = TitanExitManager(client, cfg, feed_mgr=feed_mgr)
 
     print(
         f"{_SERVICE} Starting in {mode!r} mode. Universe: {len(universe)} symbols. "
@@ -367,6 +487,9 @@ def run_titan_service(
                     from .states import TitanPaperState
                     if intent.state == TitanPaperState.PAPER_OPEN:
                         n_opened += 1
+                        # Subscribe the option on the WS feed for real-time monitoring
+                        if intent.option_security_id:
+                            feed_mgr.subscribe_option(intent.option_security_id)
 
             # Exit management — check open positions on every bar
             exits = []

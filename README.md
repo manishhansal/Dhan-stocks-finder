@@ -118,9 +118,12 @@ python -m quantedge.dashboard
 | `python -m quantedge --auto --titan-mode paper` | Automatic paper session |
 | `python -m quantedge --auto --titan-mode review` | Review mode (signals only) |
 | `python -m quantedge --titan-replay $KIT/replay --asof "2026-12-18 10:15"` | Frozen offline replay |
+| `python -m quantedge --rehearsal --kit $KIT` | Offline paper rehearsal (no live feed) |
+| `python -m quantedge --compliance-check` | SEBI/Dhan pre-flight compliance report |
 | `python -m quantedge --probe RELIANCE` | Verify feed for one symbol |
 | `python -m quantedge --titan-backtest --from 2025-12-19 --to 2026-12-18` | One-year backtest (needs credentials) |
 | `python -m quantedge.dashboard` | Start dashboard on port 8080 |
+| `python -m quantedge.titan_rehearsal --kit $KIT` | Standalone rehearsal script |
 
 ---
 
@@ -345,12 +348,12 @@ python -m quantedge --titan-backtest --from 2025-12-19 --to 2026-12-18 --run-lab
 
 | Item | Status |
 |------|--------|
-| Annual one-year backtest | **INCOMPLETE** — requires Dhan historical entitlement |
-| Point-in-time F&O membership | Not available from Dhan API — survivorship bias applies |
-| Option execution tier (Tier 2) | Dhan does not serve expired single-stock option history |
-| Forward paper session | **PENDING** — run `--auto --titan-mode paper` on a live session |
-| WebSocket per-tick quotes for TITAN | Deferred — `ws_feed.py` exists; REST candle fetch is used |
-| SEBI algo registration | Operator responsibility — see SEBI circular Feb 2025 |
+| Annual one-year backtest | **INCOMPLETE** — requires Dhan historical entitlement. Command ready: `python -m quantedge --titan-backtest --from 2025-12-19 --to 2026-12-18` |
+| Point-in-time F&O membership | `nse_fno_universe.py` downloads current NSE lot list; historical archives require user-supplied CSVs in `.cache/nse/YYYY-MM-DD.csv` format |
+| Option execution tier (Tier 2) | Dhan does not serve expired option history. Tier-3 modeled P&L available via `titan_option_model.py` (Black-Scholes + ATR proxy) — clearly labelled MODELED |
+| Forward paper session | **PENDING** — run `--auto --titan-mode paper` on a live session. Offline rehearsal available: `--rehearsal --kit $KIT` |
+| SEBI algo registration | Operator regulatory action — verify with `--compliance-check`. See README compliance table. |
+| WebSocket per-tick quotes | `TitanFeedManager` wired into service loop; uses REST fallback when WS unavailable. Live WS untested without real credentials. |
 
 See `TITAN_Only_Kiro_Kit/TITAN_Only_Kiro_Master_Prompt.md` for the full implementation specification.
 
