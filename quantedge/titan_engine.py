@@ -463,8 +463,8 @@ class TitanSymbolEngine:
         bar_span = max(h - l, tick)
         upper_wick = h - max(o, c)
         lower_wick = min(o, c) - l
-        upper_ratio = upper_wick / bar_span
-        lower_ratio = lower_wick / bar_span
+        upper_ratio = round(upper_wick / bar_span, 9)
+        lower_ratio = round(lower_wick / bar_span, 9)
         bull_candle = c > o
         bear_candle = c < o
 
@@ -1306,12 +1306,9 @@ class TitanSymbolEngine:
         # Compute VWAP distance for parity export
         fu_vwap_dist = abs(px - vwap) / atr_now if vwap is not None and atr_now > 0 else 0.0
 
-        # 'direction' in the parity export equals sideNow = direction[1 or 2] from Pine:
-        # When the original TITAN position is still open (stage >= 3, titan_state_ok = True),
-        # the signal bar's direction (= d, the setup side) is what Pine exports as sideNow.
-        # When the position has closed (stage <= 2), use the follow-up bar's own direction.
-        # Note: PineTS may re-evaluate signals after same-bar exits (not replicable here).
-        fu_direction = d if stage >= 3 else result.direction
+        # 'direction' in the parity export equals the completed 15-minute bias
+        # recorded at the follow-up bar (Pine V2 uses sideNow = bias15 at bar close).
+        fu_direction = result.bias15
 
         return TitanFollowUp(
             lag=lag, bar_time=result.bar_time, close=px, high=result.high, low=result.low,
@@ -1351,8 +1348,8 @@ class TitanSymbolEngine:
         prev_h = self._high_buf[-2] if len(self._high_buf) >= 2 else h
         prev_l = self._low_buf[-2] if len(self._low_buf) >= 2 else l
 
-        up_move = h - prev_h
-        dn_move = prev_l - l
+        up_move = round(h - prev_h, 9)
+        dn_move = round(prev_l - l, 9)
         plus_dm = up_move if (up_move > dn_move and up_move > 0) else 0.0
         minus_dm = dn_move if (dn_move > up_move and dn_move > 0) else 0.0
 

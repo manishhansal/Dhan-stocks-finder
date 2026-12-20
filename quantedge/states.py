@@ -1100,13 +1100,14 @@ class TitanPaperState(StrEnum):
     """Lifecycle state of a TITAN paper position.
 
     PENDING      — setup confirmed; waiting for option quote.
-    OPEN         — option position is open.
+    OPEN         — option position is open (paper fill executed).
     CLOSED       — position closed (target, stop, time, or forced).
     REJECTED     — setup passed V2 but option/risk gates blocked entry.
     SIGNAL_ONLY  — replay run without option data; signal-level result only.
     """
     PENDING     = "PENDING"
     OPEN        = "OPEN"
+    PAPER_OPEN  = "PAPER_OPEN"   # alias for clarity in TITAN paper adapter
     CLOSED      = "CLOSED"
     REJECTED    = "REJECTED"
     SIGNAL_ONLY = "SIGNAL_ONLY"
@@ -1137,3 +1138,6 @@ class TitanRejectionReason(StrEnum):
     TIME_GATE         = "TIME_GATE"
     COOLDOWN          = "COOLDOWN"
     WINDOW_EXPIRED    = "WINDOW_EXPIRED"     # T+2 also failed; window closed
+    SIGNAL_ALREADY_CONSUMED = "SIGNAL_ALREADY_CONSUMED"  # setup already traded
+    NO_OPTION_CHAIN   = "NO_OPTION_CHAIN"    # alias for NO_CHAIN (option chain unavailable)
+    PORTFOLIO_LIMIT   = "PORTFOLIO_LIMIT"    # aggregate risk or position count exceeded

@@ -1214,12 +1214,11 @@ class TestSyntheticPaperTrades:
         mock_client = MagicMock()
         mock_cfg = MagicMock()
         mock_cfg.last_entry = __import__("datetime").time(14, 0)
-        mock_paper_trader = MagicMock()
 
         adapter = TitanPaperAdapter(
             client=mock_client,
             cfg=mock_cfg,
-            paper_trader=mock_paper_trader,
+            # out_dir is optional; uses temp dir in test environment
             titan_mode=TitanMode.REVIEW,
         )
         now = pd.Timestamp("2026-12-03 09:55:00", tz=IST)

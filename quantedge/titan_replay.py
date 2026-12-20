@@ -414,40 +414,67 @@ def run_live_titan_scan(
     setup_map: dict = {}
     all_setups = []
 
+    from .frames import fetch_equity_frame
+
+    n_attempted = 0
+    n_fetched = 0
+    n_missing = 0
+    n_failed = 0
+    failed_symbols: list[str] = []
+
     for stock in universe:
         sym = stock.symbol
         eq_id = str(stock.eq_security_id)
+        n_attempted += 1
         try:
-            # Fetch 5m equity candles — EQUITY (cash), NSE_EQ
-            df = client.intraday(eq_id, "NSE_EQ", "EQUITY", interval=5)
+            # Use the tested cash-frame contract — NSE_EQ equity, NOT futures.
+            # fetch_equity_frame enforces interval_min, start and end via DhanClient.intraday.
+            df = fetch_equity_frame(client, eq_id, cfg, now)
             if df is None or df.empty:
+                n_missing += 1
+                print(f"[TITAN] {sym}: no bars returned", flush=True)
                 continue
-            tick = getattr(stock, "tick", 0.05) or 0.05
-            lot = getattr(stock, "lot", 1) or 1
+            n_fetched += 1
+            tick = max(getattr(stock, "tick_size", None) or getattr(stock, "tick", 0.05), 1e-5)
+            lot = int(stock.lot_size) if stock.lot_size else 1  # FnoStock.lot_size, not .lot
+            if lot <= 0:
+                n_missing += 1
+                print(f"[TITAN] {sym}: lot_size={lot!r} is invalid; skipping", flush=True)
+                continue
             engine = TitanSymbolEngine(eq_id, sym, tick)
             engine._fixture_lot = lot
-            # Feed all bars up to cutoff
+            n_bars_fed = 0
+            # Feed all bars up to (but not including) the snap cutoff
             for idx, row in df.iterrows():
-                if isinstance(idx, pd.Timestamp):
-                    bar_ms = int(idx.timestamp() * 1000)
-                else:
-                    bar_ms = int(idx)
+                bar_ms = int(idx.timestamp() * 1000) if isinstance(idx, pd.Timestamp) else int(idx)
                 if bar_ms >= snap_ms:
                     break
                 engine.update({
                     "open_epoch_ms": bar_ms,
-                    "open": float(row.get("open", row.iloc[0])),
-                    "high": float(row.get("high", row.iloc[1])),
-                    "low": float(row.get("low", row.iloc[2])),
-                    "close": float(row.get("close", row.iloc[3])),
-                    "volume": float(row.get("volume", row.iloc[4] if len(row) > 4 else 0)),
+                    "open": float(row["open"]),
+                    "high": float(row["high"]),
+                    "low": float(row["low"]),
+                    "close": float(row["close"]),
+                    "volume": float(row.get("volume", 0)),
                 })
+                n_bars_fed += 1
             setups = [s for s in engine.setups if s.session_date == session_date]
             setup_map[sym] = setups
             all_setups.extend(setups)
         except Exception as e:
-            print(f"[TITAN] {sym}: {e}", flush=True)
+            n_failed += 1
+            failed_symbols.append(sym)
+            print(f"[TITAN] {sym}: fetch/scan error — {type(e).__name__}: {e}", flush=True)
             continue
+
+    # A failed scan is never a healthy zero-match scan — report all counts separately.
+    print(
+        f"[TITAN Live Scan] attempted={n_attempted} fetched={n_fetched} "
+        f"missing={n_missing} failed={n_failed}",
+        flush=True,
+    )
+    if failed_symbols:
+        print(f"[TITAN Live Scan] failed: {', '.join(failed_symbols[:20])}", flush=True)
 
     # Stage counts
     stage_counts: dict[int, int] = {-1: 0, 0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0}

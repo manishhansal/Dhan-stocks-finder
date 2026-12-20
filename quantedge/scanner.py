@@ -749,12 +749,29 @@ def main(argv: list[str] | None = None) -> int:
                 phase = ScannerPhase.READY
                 continue
             if a.engine == "live" and phase == ScannerPhase.READY:
-                # Live engine: polls quotes from 09:15 to last_entry, then the loop goes to END_OF_DAY.
-                phase = ScannerPhase.SCANNING
-                rc = _run_live_engine(client, universe, cfg)
-                if rc:
-                    return rc
-                continue
+                # Route to TITAN service when titan_mode is active; skip the legacy live engine.
+                # When titan_mode is "off", the legacy live engine still runs (backward compat).
+                if a.titan_mode != "off":
+                    phase = ScannerPhase.SCANNING
+                    from .titan_service import run_titan_service
+                    rc = run_titan_service(
+                        client=client,
+                        universe=universe,
+                        cfg=cfg,
+                        out_dir=OUT_DIR,
+                        mode=a.titan_mode,
+                        notify=notify if a.notify else None,
+                    )
+                    if rc:
+                        return rc
+                    continue
+                else:
+                    # Legacy live engine: polls quotes every few seconds (non-TITAN mode).
+                    phase = ScannerPhase.SCANNING
+                    rc = _run_live_engine(client, universe, cfg)
+                    if rc:
+                        return rc
+                    continue
 
             if wait > 0:
                 print(f"{now:%H:%M} IST: waiting {wait / 60:.0f} min for first scannable bar "
@@ -800,11 +817,12 @@ def main(argv: list[str] | None = None) -> int:
             OUT_DIR.mkdir(exist_ok=True)
             (OUT_DIR / f"signals_{now:%Y%m%d_%H%M}.json").write_text(json.dumps(_to_json(res), indent=2, default=str))
 
-        # ── TITAN 5m scan (runs alongside the candle scan when --titan-mode is set) ──
-        if hasattr(a, "titan_mode") and a.titan_mode != "off" and uni:
+        # ── TITAN 5m scan: in legacy candle-scan mode (--engine candle), TITAN can run
+        # as a secondary add-on. When --engine live with --titan-mode set, TITAN is the
+        # primary loop (see _run_titan_service above) and this block is never reached.
+        if hasattr(a, "titan_mode") and a.titan_mode != "off" and uni and not a.auto:
             try:
                 from .titan_replay import run_live_titan_scan
-                from .states import TitanMode
                 run_live_titan_scan(
                     client=client,
                     universe=uni,

@@ -1,0 +1,660 @@
+//@version=5
+indicator("TITAN Order Flow Momentum Pro", overlay=true)
+
+// =====================================================
+// 1. USER SETTINGS
+// =====================================================
+
+signalMode = input.string("Balanced", "Signal Mode", options=["Aggressive", "Balanced", "Conservative"])
+
+fastLen = input.int(8, "Fast EMA", minval=2)
+slowLen = input.int(21, "Slow EMA", minval=3)
+zlLen = input.int(13, "Zero Lag Length", minval=3)
+
+atrLen = input.int(14, "ATR Length", minval=2)
+rsiLen = input.int(7, "Momentum RSI", minval=2)
+volLen = input.int(20, "Volume Average Length", minval=3)
+breakLen = input.int(3, "Micro Breakout Length", minval=2)
+
+minRVOL = input.float(1.2, "Minimum Relative Volume", minval=0.1)
+minPressure = input.float(0.20, "Minimum Volume Pressure", minval=0.05, maxval=1.0)
+
+slMult = input.float(1.2, "Initial SL ATR Multiplier", minval=0.2)
+maxRiskATR = input.float(2.5, "Maximum Stop Distance ATR", minval=0.5)
+targetRR = input.float(2.5, "Target Risk Reward", minval=1.0)
+trailStart = input.float(1.0, "Start Trailing At R", minval=0.5)
+trailATR = input.float(1.3, "Trailing ATR Multiplier", minval=0.2)
+
+maxExtension = input.float(3.5, "Maximum VWAP Extension ATR", minval=0.5)
+cooldownBars = input.int(2, "Cooldown Bars", minval=0)
+
+useVWAP = input.bool(true, "Use VWAP Filter")
+useORB = input.bool(true, "Use Opening Range")
+useVolume = input.bool(true, "Use Relative Volume Filter")
+useChopFilter = input.bool(true, "Use Anti-Chop Filter")
+
+showEarly = input.bool(true, "Show Early Warnings")
+showAbsorption = input.bool(false, "Show Absorption Candidates")
+showTrend = input.bool(true, "Show Trend Lines")
+showLevels = input.bool(true, "Show Entry SL Target")
+showORB = input.bool(false, "Show Opening Range")
+
+// =====================================================
+// 2. INDIAN MARKET SESSION
+// Designed for NSE intraday 1m and 5m charts
+// =====================================================
+
+marketMinute = hour * 60 + minute
+
+inSession = marketMinute >= 555 and marketMinute < 930
+
+entrySession = marketMinute >= 560 and marketMinute < 900
+
+forceExit = marketMinute >= 915 and marketMinute < 930
+
+newSession = inSession and (bar_index == 0 or not inSession[1] or dayofmonth != dayofmonth[1])
+
+confirmed = barstate.isconfirmed
+
+// =====================================================
+// 3. BASIC PRICE ENGINE
+// =====================================================
+
+emaFast = ta.ema(close, fastLen)
+emaSlow = ta.ema(close, slowLen)
+
+lagLength = int(math.floor((zlLen - 1) / 2))
+
+adjustedPrice = close + (close - close[lagLength])
+
+zlema = ta.ema(adjustedPrice, zlLen)
+
+atr = ta.atr(atrLen)
+rsi = ta.rsi(close, rsiLen)
+
+safeATR = math.max(nz(atr, 0), syminfo.mintick)
+
+barSpan = math.max(high - low, syminfo.mintick)
+
+candleBody = math.abs(close - open)
+bodyRatio = candleBody / barSpan
+
+upperWick = high - math.max(open, close)
+lowerWick = math.min(open, close) - low
+
+upperRatio = upperWick / barSpan
+lowerRatio = lowerWick / barSpan
+
+bullCandle = close > open
+bearCandle = close < open
+
+// =====================================================
+// 4. SESSION VWAP ENGINE
+// =====================================================
+
+safeVolume = nz(volume, 0)
+
+var float sessionPV = 0.0
+var float sessionVol = 0.0
+
+if newSession
+    sessionPV := 0.0
+    sessionVol := 0.0
+
+if inSession
+    sessionPV := sessionPV + hlc3 * safeVolume
+    sessionVol := sessionVol + safeVolume
+
+sessionVWAP = sessionVol > 0 ? sessionPV / sessionVol : na
+
+vwapBull = not na(sessionVWAP) and close > sessionVWAP
+vwapBear = not na(sessionVWAP) and close < sessionVWAP
+
+vwapSlope = not na(sessionVWAP[1]) ? sessionVWAP - sessionVWAP[1] : 0.0
+
+// =====================================================
+// 5. RELATIVE VOLUME ENGINE
+// Compare current volume against completed bars
+// =====================================================
+
+avgVolume = ta.sma(safeVolume, volLen)
+
+previousAvgVolume = nz(avgVolume[1], 0)
+
+relativeVolume = previousAvgVolume > 0 ? safeVolume / previousAvgVolume : 0.0
+
+volumeAvailable = safeVolume > 0 and previousAvgVolume > 0
+
+volumeExpansion = relativeVolume >= minRVOL
+
+strongVolume = relativeVolume >= 1.5
+
+// =====================================================
+// 6. ESTIMATED ORDER FLOW ENGINE
+// This is an OHLCV proxy, NOT actual bid/ask delta
+// =====================================================
+
+// Close location inside the candle: -1 to +1
+
+closePressure = ((close - low) - (high - close)) / barSpan
+
+// Directional candle body: -1 to +1
+
+bodyPressure = (close - open) / barSpan
+
+// Combined pressure estimate
+
+flowPressure = closePressure * 0.65 + bodyPressure * 0.35
+
+estimatedDelta = safeVolume * flowPressure
+
+deltaEMA = ta.ema(estimatedDelta, 3)
+
+bullPressure = flowPressure >= minPressure and deltaEMA > 0
+
+bearPressure = flowPressure <= -minPressure and deltaEMA < 0
+
+// =====================================================
+// 7. CUMULATIVE DELTA PROXY
+// =====================================================
+
+var float cumulativeDelta = 0.0
+
+if newSession
+    cumulativeDelta := 0.0
+
+if inSession
+    cumulativeDelta := cumulativeDelta + estimatedDelta
+
+cvdEMA = ta.ema(cumulativeDelta, 5)
+
+cvdBull = cumulativeDelta > cvdEMA and estimatedDelta > 0
+
+cvdBear = cumulativeDelta < cvdEMA and estimatedDelta < 0
+
+// =====================================================
+// 8. MOMENTUM ACCELERATION ENGINE
+// =====================================================
+
+velocity = (close - close[1]) / safeATR
+
+smoothVelocity = ta.ema(velocity, 3)
+
+acceleration = smoothVelocity - smoothVelocity[1]
+
+zlSlope = zlema - zlema[1]
+
+bullAcceleration = smoothVelocity > 0 and acceleration > 0
+
+bearAcceleration = smoothVelocity < 0 and acceleration < 0
+
+bullMomentum = rsi > 52 and smoothVelocity > 0
+
+bearMomentum = rsi < 48 and smoothVelocity < 0
+
+// =====================================================
+// 9. MARKET STRUCTURE ENGINE
+// Uses previous completed candles only
+// =====================================================
+
+priorHigh = ta.highest(high, breakLen)[1]
+
+priorLow = ta.lowest(low, breakLen)[1]
+
+bullBreakout = close > priorHigh and bullCandle
+
+bearBreakdown = close < priorLow and bearCandle
+
+nearBullBreak = close >= priorHigh - safeATR * 0.20
+
+nearBearBreak = close <= priorLow + safeATR * 0.20
+
+// =====================================================
+// 10. OPENING RANGE ENGINE
+// First five minutes: 09:15 - 09:20
+// =====================================================
+
+var float openingHigh = na
+var float openingLow = na
+
+if newSession
+    openingHigh := na
+    openingLow := na
+
+openingPeriod = marketMinute >= 555 and marketMinute < 560
+
+if openingPeriod
+    openingHigh := na(openingHigh) ? high : math.max(openingHigh, high)
+    openingLow := na(openingLow) ? low : math.min(openingLow, low)
+
+orbReady = marketMinute >= 560 and not na(openingHigh) and not na(openingLow)
+
+orbBull = useORB and orbReady and close > openingHigh and close[1] <= openingHigh
+
+orbBear = useORB and orbReady and close < openingLow and close[1] >= openingLow
+
+// =====================================================
+// 11. LIQUIDITY SWEEP ENGINE
+// =====================================================
+
+bullSweep = low < priorLow and close > priorLow and bullCandle and lowerRatio >= 0.30
+
+bearSweep = high > priorHigh and close < priorHigh and bearCandle and upperRatio >= 0.30
+
+// =====================================================
+// 12. POTENTIAL ABSORPTION ENGINE
+// Wick and volume based approximation
+// =====================================================
+
+bullAbsorption = volumeExpansion and lowerRatio >= 0.40 and closePressure > 0.15
+
+bearAbsorption = volumeExpansion and upperRatio >= 0.40 and closePressure < -0.15
+
+bullReversal = (bullSweep or bullAbsorption) and close > emaFast and bullPressure
+
+bearReversal = (bearSweep or bearAbsorption) and close < emaFast and bearPressure
+
+// =====================================================
+// 13. TREND ENGINE
+// =====================================================
+
+bullTrend = emaFast > emaSlow and close > zlema
+
+bearTrend = emaFast < emaSlow and close < zlema
+
+earlyBullTrend = close > emaFast and close > zlema and zlSlope > 0
+
+earlyBearTrend = close < emaFast and close < zlema and zlSlope < 0
+
+// =====================================================
+// 14. PULLBACK ENGINE
+// =====================================================
+
+bullPullback = bullTrend and low <= emaFast + safeATR * 0.15 and close > emaFast and close > high[1] and bullPressure
+
+bearPullback = bearTrend and high >= emaFast - safeATR * 0.15 and close < emaFast and close < low[1] and bearPressure
+
+// =====================================================
+// 15. ANTI-CHOP ENGINE
+// =====================================================
+
+emaSeparation = math.abs(emaFast - emaSlow) / safeATR
+
+priceMovement = math.abs(close - close[3]) / safeATR
+
+trendActive = emaSeparation >= 0.12 or priceMovement >= 0.8
+
+chopPass = not useChopFilter or trendActive
+
+// =====================================================
+// 16. ANTI-CHASE FILTER
+// Avoid entries too far from VWAP
+// =====================================================
+
+vwapDistance = not na(sessionVWAP) ? math.abs(close - sessionVWAP) / safeATR : 0.0
+
+extensionPass = not useVWAP or vwapDistance <= maxExtension
+
+// =====================================================
+// 17. ENTRY TRIGGER ENGINE
+// =====================================================
+
+bullTrigger = bullBreakout or orbBull or bullPullback or bullReversal
+
+bearTrigger = bearBreakdown or orbBear or bearPullback or bearReversal
+
+// =====================================================
+// 18. SIGNAL STRENGTH SCORING
+// Maximum score: 100
+// Not a probability of success
+// =====================================================
+
+bullScore = 0
+
+bullScore := bullScore + (earlyBullTrend ? 20 : 0)
+bullScore := bullScore + (zlSlope > 0 ? 10 : 0)
+bullScore := bullScore + (vwapBull ? 10 : 0)
+bullScore := bullScore + (bullPressure ? 15 : 0)
+bullScore := bullScore + (cvdBull ? 10 : 0)
+bullScore := bullScore + (volumeExpansion ? 15 : 0)
+bullScore := bullScore + (bullMomentum ? 10 : 0)
+bullScore := bullScore + (bullAcceleration ? 5 : 0)
+bullScore := bullScore + (bullTrigger ? 5 : 0)
+
+bearScore = 0
+
+bearScore := bearScore + (earlyBearTrend ? 20 : 0)
+bearScore := bearScore + (zlSlope < 0 ? 10 : 0)
+bearScore := bearScore + (vwapBear ? 10 : 0)
+bearScore := bearScore + (bearPressure ? 15 : 0)
+bearScore := bearScore + (cvdBear ? 10 : 0)
+bearScore := bearScore + (volumeExpansion ? 15 : 0)
+bearScore := bearScore + (bearMomentum ? 10 : 0)
+bearScore := bearScore + (bearAcceleration ? 5 : 0)
+bearScore := bearScore + (bearTrigger ? 5 : 0)
+
+// Mode based thresholds
+
+requiredScore = signalMode == "Aggressive" ? 65 : signalMode == "Balanced" ? 75 : 85
+
+earlyThreshold = signalMode == "Aggressive" ? 45 : signalMode == "Balanced" ? 55 : 65
+
+// =====================================================
+// 19. ENTRY FILTERS
+// =====================================================
+
+dataReady = not na(zlema) and not na(priorHigh) and not na(priorLow) and not na(atr) and volumeAvailable
+
+volumePass = not useVolume or volumeExpansion
+
+bullVWAPPass = not useVWAP or vwapBull
+
+bearVWAPPass = not useVWAP or vwapBear
+
+commonPass = dataReady and inSession and entrySession and chopPass and extensionPass
+
+// =====================================================
+// 20. INITIAL RISK CALCULATION
+// =====================================================
+
+bullInitialSL = math.min(close - safeATR * slMult, low - safeATR * 0.10)
+
+bearInitialSL = math.max(close + safeATR * slMult, high + safeATR * 0.10)
+
+bullRisk = close - bullInitialSL
+
+bearRisk = bearInitialSL - close
+
+bullRiskPass = bullRisk > 0 and bullRisk <= safeATR * maxRiskATR
+
+bearRiskPass = bearRisk > 0 and bearRisk <= safeATR * maxRiskATR
+
+// =====================================================
+// 21. TRADE STATE MANAGEMENT
+// 0 = Flat, 1 = Bullish, -1 = Bearish
+// =====================================================
+
+var int tradeSide = 0
+
+var float entryPrice = na
+var float stopPrice = na
+var float targetPrice = na
+var float initialRisk = na
+
+var float highWater = na
+var float lowWater = na
+
+var int entryBar = -1
+var int lastExitBar = -100000
+
+if newSession and confirmed
+    tradeSide := 0
+    entryPrice := na
+    stopPrice := na
+    targetPrice := na
+    initialRisk := na
+    highWater := na
+    lowWater := na
+    entryBar := -1
+    lastExitBar := -100000
+
+cooldownPass = bar_index - lastExitBar > cooldownBars
+
+flatPosition = tradeSide == 0
+
+// =====================================================
+// 22. EARLY SIGNAL ENGINE
+// Live warnings may disappear before candle close
+// =====================================================
+
+earlyBullRaw = commonPass and flatPosition and cooldownPass and earlyBullTrend and bullMomentum and bullScore >= earlyThreshold and bullVWAPPass and (nearBullBreak or bullReversal or bullPullback)
+
+earlyBearRaw = commonPass and flatPosition and cooldownPass and earlyBearTrend and bearMomentum and bearScore >= earlyThreshold and bearVWAPPass and (nearBearBreak or bearReversal or bearPullback)
+
+// =====================================================
+// 23. CONFIRMED ENTRY ENGINE
+// =====================================================
+
+buySignal = confirmed and commonPass and flatPosition and cooldownPass and bullScore >= requiredScore and bullScore > bearScore and earlyBullTrend and bullPressure and bullTrigger and volumePass and bullVWAPPass and bullRiskPass
+
+sellSignal = confirmed and commonPass and flatPosition and cooldownPass and bearScore >= requiredScore and bearScore > bullScore and earlyBearTrend and bearPressure and bearTrigger and volumePass and bearVWAPPass and bearRiskPass
+
+strongBuy = buySignal and bullScore >= 90
+
+strongSell = sellSignal and bearScore >= 90
+
+earlyBuy = earlyBullRaw and not buySignal and (not confirmed or not earlyBullRaw[1])
+
+earlySell = earlyBearRaw and not sellSignal and (not confirmed or not earlyBearRaw[1])
+
+// =====================================================
+// 24. EXIT ENGINE
+// Evaluates existing stop before updating the trail
+// =====================================================
+
+exitBuy = false
+exitSell = false
+
+exitBuySL = false
+exitSellSL = false
+
+exitBuyTarget = false
+exitSellTarget = false
+
+if confirmed and tradeSide == 1 and bar_index > entryBar
+
+    hitStop = low <= stopPrice
+    hitTarget = high >= targetPrice
+
+    momentumFailed = close < emaFast and close < zlema and bearPressure
+
+    if hitStop
+        exitBuy := true
+        exitBuySL := true
+
+    else if hitTarget
+        exitBuy := true
+        exitBuyTarget := true
+
+    else if momentumFailed or forceExit
+        exitBuy := true
+
+    else
+        highWater := math.max(highWater, high)
+
+        if highWater >= entryPrice + initialRisk * trailStart
+            candidateStop = highWater - safeATR * trailATR
+
+            candidateStop := math.max(candidateStop, entryPrice)
+
+            candidateStop := math.min(candidateStop, close - safeATR * 0.10)
+
+            stopPrice := math.max(stopPrice, candidateStop)
+
+if confirmed and tradeSide == -1 and bar_index > entryBar
+
+    hitStop = high >= stopPrice
+    hitTarget = low <= targetPrice
+
+    momentumFailed = close > emaFast and close > zlema and bullPressure
+
+    if hitStop
+        exitSell := true
+        exitSellSL := true
+
+    else if hitTarget
+        exitSell := true
+        exitSellTarget := true
+
+    else if momentumFailed or forceExit
+        exitSell := true
+
+    else
+        lowWater := math.min(lowWater, low)
+
+        if lowWater <= entryPrice - initialRisk * trailStart
+            candidateStop = lowWater + safeATR * trailATR
+
+            candidateStop := math.min(candidateStop, entryPrice)
+
+            candidateStop := math.max(candidateStop, close + safeATR * 0.10)
+
+            stopPrice := math.min(stopPrice, candidateStop)
+
+// =====================================================
+// 25. CLEAR CLOSED POSITIONS
+// =====================================================
+
+if exitBuy or exitSell
+    tradeSide := 0
+
+    entryPrice := na
+    stopPrice := na
+    targetPrice := na
+    initialRisk := na
+
+    highWater := na
+    lowWater := na
+
+    lastExitBar := bar_index
+    entryBar := -1
+
+// =====================================================
+// 26. OPEN BULLISH POSITION
+// =====================================================
+
+if buySignal
+    tradeSide := 1
+
+    entryPrice := close
+
+    stopPrice := bullInitialSL
+
+    initialRisk := entryPrice - stopPrice
+
+    targetPrice := entryPrice + initialRisk * targetRR
+
+    highWater := entryPrice
+    lowWater := entryPrice
+
+    entryBar := bar_index
+
+// =====================================================
+// 27. OPEN BEARISH POSITION
+// =====================================================
+
+if sellSignal
+    tradeSide := -1
+
+    entryPrice := close
+
+    stopPrice := bearInitialSL
+
+    initialRisk := stopPrice - entryPrice
+
+    targetPrice := entryPrice - initialRisk * targetRR
+
+    highWater := entryPrice
+    lowWater := entryPrice
+
+    entryBar := bar_index
+
+// =====================================================
+// 28. TREND LINE VISUALIZATION
+// =====================================================
+
+trendColor = earlyBullTrend ? color.lime : earlyBearTrend ? color.red : color.gray
+
+plot(showTrend ? zlema : na, title="Titan Zero Lag", color=trendColor, linewidth=2)
+
+plot(showTrend ? emaFast : na, title="Fast EMA", color=color.aqua, linewidth=1)
+
+plot(showTrend ? emaSlow : na, title="Slow EMA", color=color.orange, linewidth=1)
+
+plot(showTrend and inSession ? sessionVWAP : na, title="Session VWAP", color=color.blue, linewidth=2)
+
+// =====================================================
+// 29. OPENING RANGE VISUALIZATION
+// =====================================================
+
+plot(showORB and inSession ? openingHigh : na, title="Opening Range High", color=color.green, linewidth=1, style=plot.style_linebr)
+
+plot(showORB and inSession ? openingLow : na, title="Opening Range Low", color=color.red, linewidth=1, style=plot.style_linebr)
+
+// =====================================================
+// 30. EARLY SIGNAL VISUALIZATION
+// =====================================================
+
+plotshape(showEarly and earlyBuy, title="Early Buy Warning", style=shape.circle, location=location.belowbar, color=color.yellow, size=size.tiny, text="E")
+
+plotshape(showEarly and earlySell, title="Early Sell Warning", style=shape.circle, location=location.abovebar, color=color.orange, size=size.tiny, text="E")
+
+// =====================================================
+// 31. NORMAL BUY AND SELL SIGNALS
+// =====================================================
+
+plotshape(buySignal and not strongBuy, title="Buy Signal", style=shape.labelup, location=location.belowbar, color=color.green, textcolor=color.white, size=size.small, text="BUY")
+
+plotshape(sellSignal and not strongSell, title="Sell Signal", style=shape.labeldown, location=location.abovebar, color=color.red, textcolor=color.white, size=size.small, text="SELL")
+
+// =====================================================
+// 32. STRONG SIGNALS
+// =====================================================
+
+plotshape(strongBuy, title="Strong Buy", style=shape.labelup, location=location.belowbar, color=color.lime, textcolor=color.black, size=size.small, text="STRONG BUY")
+
+plotshape(strongSell, title="Strong Sell", style=shape.labeldown, location=location.abovebar, color=color.maroon, textcolor=color.white, size=size.small, text="STRONG SELL")
+
+// =====================================================
+// 33. ABSORPTION SIGNALS
+// =====================================================
+
+plotshape(showAbsorption and bullAbsorption and confirmed, title="Potential Buyer Absorption", style=shape.diamond, location=location.belowbar, color=color.aqua, size=size.tiny)
+
+plotshape(showAbsorption and bearAbsorption and confirmed, title="Potential Seller Absorption", style=shape.diamond, location=location.abovebar, color=color.orange, size=size.tiny)
+
+// =====================================================
+// 34. EXIT SIGNAL VISUALIZATION
+// =====================================================
+
+plotshape(exitBuySL, title="Buy Stop Exit", style=shape.labeldown, location=location.abovebar, color=color.orange, textcolor=color.black, text="SL EXIT", size=size.tiny)
+
+plotshape(exitSellSL, title="Sell Stop Exit", style=shape.labelup, location=location.belowbar, color=color.orange, textcolor=color.black, text="SL EXIT", size=size.tiny)
+
+plotshape(exitBuyTarget, title="Buy Target Exit", style=shape.labeldown, location=location.abovebar, color=color.green, textcolor=color.white, text="TARGET", size=size.tiny)
+
+plotshape(exitSellTarget, title="Sell Target Exit", style=shape.labelup, location=location.belowbar, color=color.green, textcolor=color.white, text="TARGET", size=size.tiny)
+
+plotshape(exitBuy and not exitBuySL and not exitBuyTarget, title="Exit Buy", style=shape.labeldown, location=location.abovebar, color=color.yellow, textcolor=color.black, text="EXIT BUY", size=size.tiny)
+
+plotshape(exitSell and not exitSellSL and not exitSellTarget, title="Exit Sell", style=shape.labelup, location=location.belowbar, color=color.yellow, textcolor=color.black, text="EXIT SELL", size=size.tiny)
+
+// =====================================================
+// 35. ACTIVE TRADE LEVELS
+// =====================================================
+
+plot(showLevels and tradeSide != 0 ? entryPrice : na, title="Trade Entry", color=color.white, linewidth=2, style=plot.style_linebr)
+
+plot(showLevels and tradeSide != 0 ? stopPrice : na, title="Dynamic Stop Loss", color=color.red, linewidth=2, style=plot.style_linebr)
+
+plot(showLevels and tradeSide != 0 ? targetPrice : na, title="Profit Target", color=color.lime, linewidth=2, style=plot.style_linebr)
+
+// =====================================================
+// 36. ALERT CONDITIONS
+// =====================================================
+
+alertcondition(earlyBuy, title="Titan Early Buy", message="TITAN: Developing bullish setup")
+
+alertcondition(earlySell, title="Titan Early Sell", message="TITAN: Developing bearish setup")
+
+alertcondition(buySignal, title="Titan Buy", message="TITAN: Confirmed bullish entry")
+
+alertcondition(sellSignal, title="Titan Sell", message="TITAN: Confirmed bearish entry")
+
+alertcondition(strongBuy, title="Titan Strong Buy", message="TITAN: Strong bullish confluence")
+
+alertcondition(strongSell, title="Titan Strong Sell", message="TITAN: Strong bearish confluence")
+
+alertcondition(exitBuy, title="Titan Exit Buy", message="TITAN: Exit bullish position")
+
+alertcondition(exitSell, title="Titan Exit Sell", message="TITAN: Exit bearish position")

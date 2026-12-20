@@ -1,0 +1,75 @@
+{
+  "baseline": "https://github.com/manishhansal/Dhan-stocks-finder/commit/0428d3d0b1ac80bb7ae83507b1e59ef42c0b1b1e",
+  "purpose": "One Kiro implementation prompt with local TITAN test references. No one-year options dataset or live credentials are included.",
+  "instruction_file": "TITAN_Only_Kiro_Master_Prompt.md",
+  "timezone": "Asia/Kolkata",
+  "source": "NSE cash equity, Upstox V3, snapshot 18 December 2026. Unit tests separately use synthetic quotes. No historical options data included.",
+  "columns": [
+    "bar_open_epoch_ms",
+    "open",
+    "high",
+    "low",
+    "close",
+    "volume"
+  ],
+  "price_unit": "INR",
+  "first_hour": {
+    "symbols": 218,
+    "bars_per_symbol": 600,
+    "prior_bars": 587,
+    "session_bars_through_1015": 12,
+    "holdout_bars": 1,
+    "cutoff_IST": "2026-12-18T10:15:00+05:30",
+    "reference": "PineTS 0.13.1, TITAN V2 defaults",
+    "semantics": "Read in chronological order. Last bar closes at 10:20. Omit for 10:15 analysis. Only test code may consult expected_setups.",
+    "labels": 111,
+    "breaks": 44,
+    "unique_break_stocks": 43,
+    "strict": 0
+  },
+  "synthetic": {
+    "date": "2026-12-03",
+    "timezone": "Asia/Kolkata",
+    "mock_option_book": true,
+    "purpose": "Synthetic integration examples. Not recorded trades or market quotes."
+  },
+  "files": {
+    "TITAN_Only_Kiro_Master_Prompt.md": {
+      "sha256": "3e5ff9183e0842579b2eb5f197ef30d1545b945dbdeb7a9afee3793291c45f23",
+      "bytes": 47321
+    },
+    "reference/TITAN_V2.pine": {
+      "sha256": "80644bae41aa52ed0bb69d919b0038123aa7905b16b9cd6cf7e3145042a15551",
+      "bytes": 47492
+    },
+    "reference/TITAN_Original.pine": {
+      "sha256": "5ab397fef86a5771f64c86a9eb09527af1354376ffa914fb70ca03658492ce9d",
+      "bytes": 22747
+    },
+    "reference/TITAN_Review.pine": {
+      "sha256": "312fbcee77373f0a73e5766cdce7fa80cb30344fb134798704fd2a143ba4eefc",
+      "bytes": 46862
+    },
+    "replay/stock_bars.jsonl": {
+      "sha256": "45e1c6db86eaa41fe4e293a4a65a747e7b49672d80488b6eba2c3007f49cb483",
+      "bytes": 6406816
+    },
+    "replay/expected_setups.jsonl": {
+      "sha256": "176577b5cc3cf482b58f37be1c74bdaec9c322395184f13e2d4c572b6adadf6e",
+      "bytes": 146839
+    },
+    "replay/synthetic.json": {
+      "sha256": "0dcc638fc36ade7ab8e78871a9d3a690306a5c3e44802157e6aab27d2ab739d3",
+      "bytes": 42850
+    },
+    "checks/check_parity.py": {
+      "sha256": "7029bd3c7e7a3d97ce783e607da143226ac913066bbc7c6451c4bf1f68668b7a",
+      "bytes": 5254
+    },
+    "checks/reference_bars.jsonl": {
+      "sha256": "9c87773c9a0dc3bb2462348fc7915b2ba8ea02a3d4aa7dc3e53d378c3e2f48b2",
+      "bytes": 2458718
+    }
+  },
+  "checks": "Test-only references. Times are Asia/Kolkata. bar_ms denotes candle-open epoch milliseconds. 12 completed bars per instrument through 10:15. Use check_parity.py --help."
+}

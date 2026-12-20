@@ -65,10 +65,8 @@ def _make_adapter(mode: TitanMode = TitanMode.PAPER) -> TitanPaperAdapter:
     """Build a TitanPaperAdapter with mock dependencies."""
     cfg = Config()
     client_mock = MagicMock()
-    paper_mock = MagicMock()
-    # Ensure paper_mock doesn't look like a live trader
-    paper_mock.execution_scope = "PAPER_ONLY"
-    return TitanPaperAdapter(client_mock, cfg, paper_mock, mode)
+    # Pass no out_dir — adapter uses a temp dir automatically
+    return TitanPaperAdapter(client_mock, cfg, None, mode)
 
 
 # ── PAPER_ONLY scope tests ────────────────────────────────────────────────────
@@ -149,11 +147,11 @@ class TestReviewMode:
 
     def test_review_mode_paper_trader_not_called(self):
         adapter = _make_adapter(TitanMode.REVIEW)
-        setup = _make_setup(stage=4)
+        setup = _make_setup(stage=6)
         now = pd.Timestamp("2026-12-18 09:35:00", tz=IST)
         adapter.process_setup(setup, now)
-        # paper_trader._open should NOT be called in review mode
-        adapter.paper_trader._open.assert_not_called()
+        # In review mode the TITAN paper book must have zero open positions
+        assert adapter.get_book().open_count() == 0
 
 
 # ── Time gate tests ───────────────────────────────────────────────────────────
@@ -182,7 +180,7 @@ class TestTimeGate:
 # ── Stage gate tests ──────────────────────────────────────────────────────────
 
 class TestStageGate:
-    """Only stage >= 4 setups are eligible for paper entry."""
+    """Only stage >= 6 setups are eligible for paper entry (strict V2 risk gate)."""
 
     def test_stage_1_blocked(self):
         adapter = _make_adapter(TitanMode.PAPER)
@@ -198,13 +196,23 @@ class TestStageGate:
         intent = adapter.process_setup(setup, now)
         assert intent.state == TitanPaperState.REJECTED
 
-    def test_stage_4_eligible(self):
+    def test_stage_5_blocked(self):
+        """Stage 5 (room ok, stop ok) is now blocked — requires stage 6 (lot risk ok)."""
+        adapter = _make_adapter(TitanMode.PAPER)
+        setup = _make_setup(stage=5)
+        now = pd.Timestamp("2026-12-18 09:40:00", tz=IST)
+        intent = adapter.process_setup(setup, now)
+        assert intent.state == TitanPaperState.REJECTED
+
+    def test_stage_4_blocked_requires_6(self):
+        """Stage 4 is below the execution threshold of 6."""
         adapter = _make_adapter(TitanMode.PAPER)
         setup = _make_setup(stage=4)
         now = pd.Timestamp("2026-12-18 09:40:00", tz=IST)
         intent = adapter.process_setup(setup, now)
-        # Should not be rejected for stage
-        assert intent.rejection_reason != "stage_too_low"
+        # Must be rejected for stage
+        assert intent.state == TitanPaperState.REJECTED
+        assert intent.rejection_detail and "6" in intent.rejection_detail
 
 
 # ── PaperTrader opened=True bug fix ──────────────────────────────────────────
