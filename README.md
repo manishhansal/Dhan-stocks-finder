@@ -185,7 +185,7 @@ Expected parity output: `Mismatches 0 bar trace checked True`
 - Equality on close does **not** qualify; wick-only breaks do not qualify
 - T+3 and cross-session bars never qualify
 
-### Stop and target formula
+### Stop and target formula (underlying)
 
 ```
 stop_distance = max(1.2 × ATR, candle_risk + 0.10 × ATR)
@@ -193,6 +193,26 @@ reject if stop_distance > 2.5 × ATR
 target = entry + 2.5 × stop_distance
 trail activation at 1.0 × R; trail = 1.3 ATR below high-water
 ```
+
+### Premium exit model (option position, Section 5)
+
+```
+Entry fill  E = ceil_to_tick(ask + 0.5 × spread)   ← adverse slippage
+Option R    R = ceil_to_tick(0.50 × D)              ← ATM sensitivity approx (D = underlying stop)
+Stop        S = E − R  (must be positive and below executable bid)
+Target 1   T1 = ceil_to_tick(E + 1.5 × R)
+Target 2   T2 = ceil_to_tick(E + 2.5 × R)
+Planning   = (E − S + 1 spread per unit) × units + round-trip fees
+```
+
+**Exit priority order:**
+1. Hard time 15:15 IST
+2. Underlying invalidation (CE: close below `confirmation_close − D`; PE: above `+ D`)
+3. Daily loss lock
+4. `X ≥ T2` → exit whole lot
+5. `X ≥ T1` and no TITAN alignment → exit whole lot; else arm trailing
+6. When trailing: `new_stop = max(prev_stop, floor(highest_X − R))`; exit at `X ≤ new_stop`
+7. `X ≤ S` (hard premium stop) → exit whole lot
 
 ### Reference risk estimate (Pine V2)
 
@@ -208,7 +228,7 @@ Stage 6 requires `reference_risk_rs ≤ ₹1,000`.
 
 | Limit | Value |
 |-------|-------|
-| Default paper capital | ₹75,000 |
+| Default paper capital | ₹50,000 |
 | Max loss per trade (net) | ₹1,000 |
 | Max aggregate open risk | ₹3,000 |
 | Max daily net loss | ₹5,000 |
@@ -216,33 +236,42 @@ Stage 6 requires `reference_risk_rs ≤ ₹1,000`.
 | Max positions per underlying | 1 |
 | Last new entry | 14:00 IST |
 | Hard exit | 15:15 IST |
-| Max pending deadline | 90 seconds from confirmation |
+| Max pending deadline | 90 seconds from confirmation bar *close* |
 
 ---
 
-## Live trading (DISARMED)
+## ATM contract selection
 
-Live execution requires explicit operator action every session:
+For each stage-6 setup:
+1. Use the nearest active listed **monthly** stock expiry with ≥ 2 DTE
+2. Find the listed strike **minimising |strike − spot|**; break exact midpoints with the lower strike
+3. BUY → **CE** at that exact strike; SELL → **PE** at that exact strike
+4. Require a fresh two-sided market: age ≤ 2 s, spread ≤ 3% of midpoint, OI ≥ 10 lots, vol ≥ 2 lots
+5. No substitutions, nearby-liquid strikes or different underlyings
 
-1. Start the dashboard (`python -m quantedge.dashboard`)
-2. Navigate to Settings → Live Trading
-3. Enter your confirmed account details, capital and daily limit
-4. Click **Enable** and confirm with the second confirmation dialog
-5. Recheck eligibility is performed server-side before every submission
+---
 
-The system starts DISARMED on every restart, session expiry and new day. There is no automatic re-arm. No pre-arm action can become executable. The operator alone can arm the finished application.
+## Live trading
 
-**Live execution is blocked until:** Dhan API authentication, broker permissions, exchange session, clock sync, funds reconciliation, known contract, risk budget and no duplicate writer are all verified.
+**Real broker execution is permanently disabled in this application.**
+
+This version operates paper-only. No live order submission, broker state mutation,
+copy trading, or deployment arming exists. The `dhan_trading_client.py` file is
+retained for diagnostic purposes only. No paths in the paper-trading codebase ever
+call it in production.
 
 ---
 
 ## Backtesting
 
 ```bash
-# Run A: full year signal replay
-python -m quantedge --titan-backtest --from 2025-12-19 --to 2026-12-18
+# Run A: full year signal replay (Tier 1 — underlying R only)
+python -m quantedge --titan-backtest --from 2025-12-19 --to 2026-12-18 --run-label A
 
-# Output in backtesting/<run_id>/
+# Run B: comparison run with identical inputs
+python -m quantedge --titan-backtest --from 2025-12-19 --to 2026-12-18 --run-label B
+
+# Output in backtesting/titan_A_<from>_<to>/
 #   manifest.json    — run metadata and summary statistics
 #   signals.jsonl    — per-setup signal records (Tier 1)
 #   daily_equity.jsonl — daily equity curve (strict-only)
@@ -262,6 +291,53 @@ python -m quantedge --titan-backtest --from 2025-12-19 --to 2026-12-18
 - Historical lot sizes, expiry rolls and corporate actions are not adjusted
 - One-year option data requires separate entitlement from Dhan
 - Tier-1 is directional evidence only; Tier-2/3 require additional data
+
+---
+
+## Paper account initialization and recovery
+
+The paper account starts with **₹50,000** and carries its remaining cash across restarts and sessions.
+
+```bash
+# First run: creates out/titan_paper_journal.jsonl if absent
+python -m quantedge --auto --titan-mode paper
+
+# After a crash: recovery reloads open positions from the journal before scanning
+python -m quantedge --auto --titan-mode paper
+# Any open positions from the previous session are carried forward.
+# Unresolved (EXIT_PENDING) positions are shown with an alert and monitored.
+```
+
+**Worked sample (synthetic fixture 03 Dec 2026):**
+
+| Field | ZYDUSLIFE BUY T+2 | PATANJALI SELL T+1 |
+|-------|-------------------|-------------------|
+| Spot at decision | ₹1,291.55 | ₹318.92 |
+| Exact ATM | 1290 CE | 320 PE |
+| Option ID × units | 900001 × 450 | 900002 × 1,075 |
+| Entry E | ₹9.03 | ₹6.03 |
+| R (option risk) | ₹0.62 | ₹0.43 |
+| Stop S | ₹8.41 | ₹5.60 |
+| Planned loss | ₹361.50 | ₹576.00 |
+| Exit | Trail → ₹9.65, exit ₹9.47 | Gap stop at ₹5.07 |
+| Gross / Net | +₹198 / +₹138 | −₹1,032 / −₹1,092 |
+| Final equity | ₹49,046 | (combined) |
+
+---
+
+## Reasons for no trades
+
+The system will produce no paper entries when:
+
+| Reason | Message |
+|--------|---------|
+| No stage-6 setups at this bar | `labels=N breaks=M new_entries=0` |
+| All candidates stale (> 90 s since bar close) | `Stale intent: Xs since confirmation close` |
+| Portfolio full | `Max 3 simultaneous positions` |
+| Daily loss limit hit | `Daily loss limit reached` |
+| No eligible option quote | `No eligible option strike found` |
+| After 14:00 IST | `After last entry 14:00:00` |
+| Feed degraded | `Entry paused — feed coverage below minimum` |
 
 ---
 
