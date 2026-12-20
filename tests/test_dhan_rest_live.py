@@ -494,8 +494,9 @@ class TestIntegration:
                 f"REST-060: {s.symbol} has no fut_security_id"
 
     def test_rest061_scan_returns_structured_result(self):
-        """REST-061: scan() completes and returns a dict with standard keys."""
-        from quantedge.scanner import prepare_session, scan
+        """REST-061: run_live_titan_scan() completes and returns a dict with standard keys."""
+        from quantedge.titan_replay import run_live_titan_scan
+        from quantedge.scanner import prepare_session
         from quantedge.dhan_client import DhanClient
         from quantedge.config import Config
         import pandas as pd
@@ -507,15 +508,12 @@ class TestIntegration:
             pytest.skip("Universe empty — cannot run scan")
 
         now = pd.Timestamp.now(tz=IST)
-        # Use a small slice to keep the test fast
-        result = scan(client, universe[:5], cfg, now, save=False)
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_live_titan_scan(client, universe[:3], cfg, tmp, cutoff=now)
 
         assert isinstance(result, dict), \
-            f"REST-061: scan() must return dict, got {type(result).__name__}"
-        for key in ("LONG", "SHORT", "usable"):
+            f"REST-061: run_live_titan_scan() must return dict, got {type(result).__name__}"
+        for key in ("n_symbols", "total_labels", "stage_counts"):
             assert key in result, \
-                f"REST-061: key '{key}' missing from scan() result"
-        assert isinstance(result["LONG"], list), \
-            "REST-061: result['LONG'] must be a list"
-        assert isinstance(result["SHORT"], list), \
-            "REST-061: result['SHORT'] must be a list"
+                f"REST-061: key '{key}' missing from result"

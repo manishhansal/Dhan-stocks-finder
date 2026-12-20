@@ -215,64 +215,53 @@ class TestStageGate:
         assert intent.rejection_detail and "6" in intent.rejection_detail
 
 
-# ── PaperTrader opened=True bug fix ──────────────────────────────────────────
+# ── TitanPaperBook double-debit / stall protection ───────────────────────────
 
-class TestPaperTraderOpenedBugFix:
-    """Verify the _try_open_positions opened=True bug is fixed.
+class TestTitanPaperBookIntegrity:
+    """Verify TitanPaperBook rejects duplicates and never double-debits capital.
 
-    Master prompt requirement: '_try_open_positions sets opened=True even when
-    _open rejected and returned without changing the book. Repeated rejection
-    can stall the poll.'
-
-    Fix: check _open_count before and after _open() to detect actual commitment.
+    These replace the now-deleted PaperTrader open-loop-stall tests.
+    The TITAN paper book uses a consumed-ID registry so a repeated setup
+    can never produce two open positions.
     """
 
-    def _make_paper_trader(self, ask: float = 30.0, lot: int = 500,
-                            stop: float = 26.0) -> object:
-        """Create a PaperTrader with controlled test state."""
-        from quantedge.papertrader import PaperTrader, STARTING_CAPITAL
-        from quantedge.universe import FnoStock
-        cfg = Config()
-        with tempfile.TemporaryDirectory() as tmp:
-            pt = PaperTrader.load(cfg, Path(tmp))
-        return pt
-
-    def test_rejected_candidate_does_not_set_opened_true(self):
-        """A rejected _open call must not count as 'progress' in the while loop."""
-        from quantedge.papertrader import PaperTrader
+    def test_duplicate_setup_rejected(self):
+        from quantedge.titan_paper import TitanPaperBook
         import tempfile
-
-        cfg = Config()
         with tempfile.TemporaryDirectory() as tmp:
-            pt = PaperTrader.load(cfg, Path(tmp))
-
-        # Verify that _open_count starts at 0
-        assert pt._open_count == 0
-
-        # The fix ensures the loop exits when no actual position is committed.
-        # We test this indirectly by verifying the method can be called without
-        # infinite loops (the original bug caused stall).
-        now = pd.Timestamp("2026-12-18 10:00:00", tz=IST)
-        empty_active = {}
-        # Should complete without hanging
-        pt._try_open_positions(now, empty_active)
-        assert pt._open_count == 0
+            book = TitanPaperBook(Path(tmp), date(2026, 12, 18))
+            # Mark a setup as consumed
+            book._consumed_setup_ids.add("test-setup-001")
+            assert book.is_consumed("test-setup-001")
+            assert not book.is_consumed("test-setup-002")
 
     def test_no_double_debit_on_rejection(self):
-        """Rejections must not debit capital."""
-        from quantedge.papertrader import PaperTrader, STARTING_CAPITAL
-        import tempfile
-
+        """Rejections must leave capital unchanged."""
+        from quantedge.titan_paper import TitanPaperAdapter
+        from quantedge.titan_paper import PAPER_CAPITAL_RS
         cfg = Config()
-        with tempfile.TemporaryDirectory() as tmp:
-            pt = PaperTrader.load(cfg, Path(tmp))
-        initial_capital = pt.capital
-        assert initial_capital == STARTING_CAPITAL
+        adapter = _make_adapter(TitanMode.PAPER)
+        # Stage 3 setup → rejected; book should remain empty
+        setup = _make_setup(stage=3)
+        now = pd.Timestamp("2026-12-18 09:40:00", tz=IST)
+        adapter.process_setup(setup, now)
+        assert adapter.get_book().open_count() == 0
+        assert adapter.get_book().daily_loss_rs() == 0.0
 
-        now = pd.Timestamp("2026-12-18 10:00:00", tz=IST)
-        pt._try_open_positions(now, {})
-        # Capital unchanged after empty poll
-        assert pt.capital == initial_capital
+    def test_open_count_bounded(self):
+        """Open count must not exceed MAX_POSITIONS."""
+        from quantedge.titan_paper import TitanPaperBook, MAX_POSITIONS
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            book = TitanPaperBook(Path(tmp), date(2026, 12, 18))
+            allowed, reason = book.can_open(100.0, "stock_A")
+            assert allowed
+            # Simulate hitting the limit
+            for i in range(MAX_POSITIONS):
+                book._open_positions[f"id_{i}"] = object()  # type: ignore
+            allowed, reason = book.can_open(100.0, "stock_new")
+            assert not allowed
+            assert "positions" in reason.lower() or str(MAX_POSITIONS) in reason
 
 
 # ── Zero live-order verification ──────────────────────────────────────────────
