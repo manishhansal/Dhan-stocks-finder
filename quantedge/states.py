@@ -924,3 +924,136 @@ class LiveRejectionReason(StrEnum):
     ORDER_TIMEOUT                  = "ORDER_TIMEOUT"
     PARTIAL_FILL_BELOW_MINIMUM     = "PARTIAL_FILL_BELOW_MINIMUM"
     SYSTEM_ERROR                   = "SYSTEM_ERROR"
+
+
+# ─── Implicit → Explicit migration (Phase 3 infrastructure) ─────────────────────
+
+
+class RestartRetryState(Enum):
+    """State of the live-engine crash-recovery restart loop in scanner._run_live_engine.
+
+    Mirrors AuthRetryState's notification policy (notify on first crash, suppress
+    duplicates) but governs engine-level restarts rather than token-refresh retries.
+
+    Transition rule (attempt counter → state):
+        attempt == 1          → FIRST_ATTEMPT   (first crash; notify immediately)
+        1 < attempt < max     → RETRYING        (subsequent crashes; suppress repeat alerts)
+        attempt >= max        → EXHAUSTED       (all retries consumed; notify and give up)
+
+    max_retries = 20 (_run_live_engine constant).
+    """
+
+    FIRST_ATTEMPT = auto()   # first crash this session; notify user
+    RETRYING      = auto()   # subsequent crashes; exponential backoff, no extra notification
+    EXHAUSTED     = auto()   # all retry attempts consumed; final notification then exit
+
+
+class IndexWatchState(StrEnum):
+    """Observable monitoring state of an index instrument in LiveEngine.index_watch.
+
+    Set in evaluate_all() on each poll and stored as the "status" field of the
+    index_watch dict (written to live_state.json and read by the dashboard).
+    Replaces the five raw string literals previously written inline.
+
+    Transition:
+        WARMING_UP       — ctx is None; no candle context loaded yet for this symbol
+        DATA_UNAVAILABLE — q is None; no quote received for this instrument this poll
+        FILTER_REJECTED  — evaluate() returned fails; momentum / OI / composite gate failed
+        NO_VALID_MOMENTUM — evaluate() returned a result with an empty fails list but ok=False
+                            (edge case; e.g. activity just below the threshold)
+        SIGNAL_ACTIVE    — all gates passed; signal qualifies for confirmation
+    """
+
+    WARMING_UP        = "WARMING_UP"
+    DATA_UNAVAILABLE  = "DATA_UNAVAILABLE"
+    FILTER_REJECTED   = "FILTER_REJECTED"
+    NO_VALID_MOMENTUM = "NO_VALID_MOMENTUM"
+    SIGNAL_ACTIVE     = "SIGNAL_ACTIVE"
+
+
+class OptionPlanDropState(StrEnum):
+    """Live option plan selection state per symbol in LiveEngine.
+
+    Tracks whether the last option chain lookup for a symbol succeeded or produced
+    no selectable strike.  Replaces the implicit presence/absence test on
+    LiveEngine.dropped: dict[str, str].
+
+    Transition:
+        SELECTABLE → DROPPED    (attach_options(): pick_option returned None or chain failed)
+        DROPPED    → SELECTABLE (_update_active(): self.dropped.pop() revives the signal
+                                 when it re-enters the active dict after a fade)
+    """
+
+    SELECTABLE = "SELECTABLE"   # not in dropped; eligible for option chain lookup
+    DROPPED    = "DROPPED"      # last lookup failed; skip until signal is revived
+
+
+class ExpiryCacheState(Enum):
+    """State of a per-underlying option expiry lookup in LiveEngine and scanner.scan.
+
+    Both the live engine (self.expiries) and the candle scanner (local expiries dict)
+    cache the nearest-expiry result so pick_expiry() is only called once per session
+    per (underlying_id, segment) key.
+
+    Transition:
+        NOT_FETCHED → FOUND       (pick_expiry returns a valid expiry string)
+        NOT_FETCHED → UNAVAILABLE (pick_expiry returns None; no suitable expiry this session)
+
+    Both FOUND and UNAVAILABLE are permanent within a session — the expiry does not
+    change mid-day, and a None result means no expiry qualifies; retrying wastes an
+    API call.
+    """
+
+    NOT_FETCHED  = auto()   # expiry not yet queried; lookup will run on next access
+    FOUND        = auto()   # a valid expiry was found and cached
+    UNAVAILABLE  = auto()   # pick_expiry returned None; no suitable expiry; skip chain lookup
+
+
+class FundDataState(Enum):
+    """Freshness of the broker fund balance in LiveTrader._funds / _funds_refreshed_at.
+
+    LiveTrader refreshes the fund balance every 60 s via get_fund_limits().  The
+    combination of _funds (None vs FundLimits) and _funds_refreshed_at (None vs
+    Timestamp) previously encoded three states implicitly; this enum names them.
+
+    Transition:
+        NEVER_LOADED → FRESH    (first successful get_fund_limits() call)
+        FRESH        → STALE    (now − _funds_refreshed_at > 60 s)
+        STALE        → FRESH    (_refresh_funds() succeeds)
+        FRESH/STALE  → NEVER_LOADED  (should not happen in practice; _funds set to None
+                                      only on startup)
+
+    LiveTrader._fund_data_state(now) derives the state; on_poll() calls _refresh_funds
+    when the state is not FRESH.
+    """
+
+    NEVER_LOADED = auto()   # _funds is None; no balance data ever fetched
+    FRESH        = auto()   # balance loaded within the last 60 seconds
+    STALE        = auto()   # balance data exists but is older than 60 seconds
+
+
+class LogCooldownState(Enum):
+    """Shared cooldown state for log-deduplication and notification gating.
+
+    Used by two independent mechanisms that share the same timestamp-based suppression
+    pattern:
+      - PaperTrader._skip_suppressed: skip-log dedup per (side, symbol, reason_prefix);
+        prevents the same PAPER SKIP message from flooding the log every poll.
+      - LiveEngine.notified: macOS notification cooldown per (side, symbol);
+        prevents repeat push notifications for the same active signal.
+
+    Both mechanisms keep a dict mapping a composite key to the last-emitted epoch
+    float (or Timestamp).  _skip_cooldown_state() / _notification_cooldown_state()
+    derive this enum from those dicts.
+
+    Transition:
+        NEVER_EMITTED ──► COOLING   (message emitted for the first time)
+        COOLING       ──► ELIGIBLE  (cooldown window has elapsed)
+        ELIGIBLE      ──► COOLING   (message emitted again; new cooldown window starts)
+
+    Both NEVER_EMITTED and ELIGIBLE permit the message through; COOLING suppresses it.
+    """
+
+    NEVER_EMITTED = auto()   # key not yet seen; message may be emitted freely
+    ELIGIBLE      = auto()   # cooldown window has elapsed; message may be emitted
+    COOLING       = auto()   # emitted recently; message is suppressed until window expires

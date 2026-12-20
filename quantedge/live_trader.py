@@ -23,7 +23,7 @@ from .live_risk import LiveRiskManager, RiskCheckResult
 from .states import (
     LiveOrderState, LiveTradeState, ReconciliationState,
     LiveTradingStatus, LiveRejectionReason,
-    ReconciliationGateState,
+    ReconciliationGateState, FundDataState,
 )
 
 if TYPE_CHECKING:
@@ -546,8 +546,7 @@ class LiveTrader:
             self._ltp_timestamps[sid] = now   # record when each quote was received
 
         # Refresh funds periodically (every 60s during market hours)
-        if (self._funds_refreshed_at is None
-                or (now - self._funds_refreshed_at).total_seconds() > 60):
+        if self._fund_data_state(now) != FundDataState.FRESH:
             self._refresh_funds(now)
 
         # Poll active orders
@@ -1128,6 +1127,14 @@ class LiveTrader:
         lt.live_net_pnl = round(gross - lt.total_charges_rs, 2)
 
     # ── Funds refresh ────────────────────────────────────────────────────────────
+
+    def _fund_data_state(self, now: pd.Timestamp) -> FundDataState:
+        """NEVER_LOADED before the first successful fetch; FRESH within 60 s; STALE beyond that."""
+        if self._funds is None or self._funds_refreshed_at is None:
+            return FundDataState.NEVER_LOADED
+        if (now - self._funds_refreshed_at).total_seconds() <= 60:
+            return FundDataState.FRESH
+        return FundDataState.STALE
 
     def _refresh_funds(self, now: pd.Timestamp) -> None:
         """Refresh broker fund limits. Never raises — failures are logged."""

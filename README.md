@@ -41,7 +41,7 @@ python3 -m quantedge --auto
 | **Signal engine** | 7 engines, regime-adaptive, confirmed on 2 consecutive polls |
 | **Regime classifier** | 4-state (backtest) + 10-state DetailedRegimeState (live) |
 | **Order Flow gate** | 3-component pre-entry confirmation: book imbalance + volume delta + OI alignment |
-| **State machines** | 43 named enums in `states.py` (all implicit machines formalised) |
+| **State machines** | 44 named enums in `states.py` (all implicit machines formalised) |
 | **Opportunity types** | 10 classified setups per direction (sweep, VWAP reclaim, etc.) |
 | **CE/PE logic** | Independent directional factors per OI state (not symmetric) |
 | **Paper trader** | Scorer-ranked entry, portfolio-aware, restart-safe, full field recovery |
@@ -166,6 +166,51 @@ Market Data (Dhan WS/REST)        Order Updates (Dhan Order Update WS)
 ---
 
 ## 🆕 Changelog
+
+### Dec 13–15 2026 — Session 5: State Machine Hardening (Phase 2) + Operational Sessions
+
+#### ★ State Machine Hardening — 6 more enums (`states.py`)
+
+Continuation of the implicit→explicit state migration started in Session 4. Six additional enums replace raw booleans, string literals, and None-checks across the live engine, live trader, paper trader, and scanner.
+
+| Enum | Values | Replaces | Used in |
+|---|---|---|---|
+| `RestartRetryState` | FIRST_ATTEMPT / RETRYING / EXHAUSTED | `attempt == 1` raw comparison | `scanner._run_live_engine` — notification policy for engine crash recovery |
+| `IndexWatchState` | WARMING_UP / DATA_UNAVAILABLE / FILTER_REJECTED / NO_VALID_MOMENTUM / SIGNAL_ACTIVE | Five raw string literals written inline | `LiveEngine.evaluate_all()` — `index_watch` dict status field (shown in dashboard) |
+| `OptionPlanDropState` | SELECTABLE / DROPPED | Implicit `symbol in self.dropped` presence test | `LiveEngine.attach_options()` — option chain lookup eligibility per symbol |
+| `ExpiryCacheState` | NOT_FETCHED / FOUND / UNAVAILABLE | Dual `ukey not in self.expiries` / `expiry is None` checks | `LiveEngine.attach_options()` — prevents redundant expiry API calls |
+| `FundDataState` | NEVER_LOADED / FRESH / STALE | Dual `_funds is None or _funds_refreshed_at is None` and 60s arithmetic | `LiveTrader.on_poll()` — broker fund balance refresh gating |
+| `LogCooldownState` | NEVER_EMITTED / ELIGIBLE / COOLING | Raw epoch float comparison (0.0 sentinel) | `PaperTrader._skip_suppressed` and `LiveEngine.notified` — shared log/notification dedup |
+
+**State total: 38 → 44 enums.** All new enums are `StrEnum` (dashboard-serialisable) or standard `Enum` with `auto()` values.
+
+#### State helper methods added
+
+Each new enum is surfaced through a dedicated derived-property method, keeping all state logic in one place:
+
+| Method | Class | Returns |
+|---|---|---|
+| `_option_plan_drop_state(symbol)` | `LiveEngine` | `OptionPlanDropState` |
+| `_expiry_cache_state(ukey)` | `LiveEngine` | `ExpiryCacheState` |
+| `_notification_cooldown_state(key, now)` | `LiveEngine` | `LogCooldownState` |
+| `_fund_data_state(now)` | `LiveTrader` | `FundDataState` |
+| `_option_ltp_freshness_state(security_id, now)` | `PaperTrader` | `QuoteFreshnessState` |
+| `_skip_cooldown_state(key, reason_prefix, now)` | `PaperTrader` | `LogCooldownState` |
+| `_restart_retry_state(attempt, max_retries)` | `scanner` (module-level) | `RestartRetryState` |
+
+Call sites migrated from raw boolean/string/None checks to enum comparisons — no behaviour changes, all existing tests pass.
+
+#### Operational sessions — Dec 10, 11, 14, 15
+
+**Dec 10 (6 signal events):** CGPOWER LONG (SHORT COVERING, RVOL 9.86), JINDALSTEL SHORT (NEUTRAL OI, RVOL 3.35), JSWSTEEL SHORT (SHORT BUILDUP, RVOL 7.83), plus 3 early-session detections. All strategy_version v3.0.
+
+**Dec 11 (19 signal events):** KALYANKJIL SHORT confirmed — 29 Dec 680 PE, entry 36.2 / stop 25.71 / T1 54.0 / T2 76.4 (RR 1.70/3.84), SHORT BUILDUP OI, above VWAP, quality SHORT-COVERING BLAST. KARURVYSYA SHORT (SHORT BUILDUP, RVOL 2.18). Plus 17 additional detections and confirmations.
+
+**Dec 14 (7 signal events):** BANKNIFTY SHORT confirmed — 29 Dec 64700 PE, entry 940.7 / stop 754.0 (RR 1.62/3.55), SHORT BUILDUP, rank 62.0. GLENMARK LONG confirmed — 29 Dec 3100 CE, entry 104.95 / stop 81.91, LONG BUILDUP, RVOL 24.02, rank 80.4. ASHOKLEY SHORT confirmed — 29 Dec 152.5 PE, entry 4.84, risk Rs 3,714 / budget Rs 5,000.
+
+**Dec 15 (41 signal events, 14 confirmed):** Busiest session. Confirmed entries: MPHASIS LONG (2500 CE, EXPANSION, VOLATILITY_EXPANSION), RADICO SHORT (4500 PE, RVOL 1.73), MCX SHORT (4050 PE, EXPANSION), AXISBANK SHORT (1470 PE, WEAK_BEARISH), BAJAJ-AUTO LONG (10700 CE, VWAP_RECLAIM), BANDHANBNK SHORT, COROMANDEL LONG (RVOL 4.72, STRONG_BULLISH, TREND_CONTINUATION), KEI LONG (3800 CE), BANKNIFTY SHORT (64300 PE, TREND_CONTINUATION), IDFCFIRSTB SHORT, SUZLON LONG (TREND_CONTINUATION), PAGEIND SHORT, ITC SHORT (TREND_CONTINUATION), VMM SHORT (TREND_CONTINUATION).
+
+---
 
 ### Dec 12 2026 — Session 4: Most Active Options + TITAN Indicator + State Machine Hardening
 

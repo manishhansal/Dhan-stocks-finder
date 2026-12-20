@@ -20,7 +20,7 @@ from .option_plan import pick_option
 from .frames import fetch_frame
 from .optionchain import chain_view, pick_expiry
 from .signals import Candidate, analyze, select_top
-from .states import PlanState, ScannerPhase, AuthRetryState, EmptyScanState
+from .states import PlanState, ScannerPhase, AuthRetryState, EmptyScanState, RestartRetryState
 from .universe import FnoStock, build_universe
 
 OUT_DIR = Path(os.environ.get("QUANTEDGE_OUT_DIR", "") or Path(__file__).resolve().parent.parent / "out")
@@ -41,6 +41,20 @@ def _empty_scan_state(empty_scans: int) -> EmptyScanState:
     return (EmptyScanState.HOLIDAY_SUSPECTED
             if empty_scans >= _HOLIDAY_SCAN_THRESHOLD
             else EmptyScanState.SCANNING_NORMALLY)
+
+
+def _restart_retry_state(attempt: int, max_retries: int) -> RestartRetryState:
+    """Derive the live-engine restart state from the attempt counter.
+
+    FIRST_ATTEMPT — first crash; notify the user immediately.
+    RETRYING      — subsequent crashes; suppress repeat notifications.
+    EXHAUSTED     — all retries consumed; emit a final notification and exit.
+    """
+    if attempt >= max_retries:
+        return RestartRetryState.EXHAUSTED
+    if attempt == 1:
+        return RestartRetryState.FIRST_ATTEMPT
+    return RestartRetryState.RETRYING
 
 
 def _plan_state(held: dict | None, now: pd.Timestamp) -> PlanState:
@@ -455,7 +469,7 @@ def _run_live_engine(client: DhanClient, universe: list[FnoStock], cfg: Config,
             )
             import traceback
             traceback.print_exc(file=sys.stderr)
-            if attempt == 1:
+            if _restart_retry_state(attempt, max_retries) == RestartRetryState.FIRST_ATTEMPT:
                 notify(f"⚠ QuantEdge live engine crashed ({type(e).__name__}). Auto-restarting...")
             time.sleep(delay_s)
             # Reload .env in case credentials were refreshed during the downtime.

@@ -60,8 +60,9 @@ from .config import Config
 from .dhan_client import IST
 from .states import (
     CooldownState, EntryRejectionReason, EntryState,
-    ExecutionQuality, LivePositionStatus, OptionQuality, PaperOutcome, PaperPhase,
-    PendingSignalState,
+    ExecutionQuality, LivePositionStatus, LogCooldownState,
+    OptionQuality, PaperOutcome, PaperPhase,
+    PendingSignalState, QuoteFreshnessState,
 )
 # Phase 3: lazy import to avoid circular dependency
 def _get_scorer():
@@ -525,15 +526,13 @@ class PaperTrader:
         reason_prefix is a short stable string like "STOP_TOO_TIGHT" — it must NOT
         include the numeric value that changes every poll (that goes in `message`).
         """
-        cache_key = (key[0], key[1], reason_prefix)
-        last_ts = self._skip_suppressed.get(cache_key, 0.0)
-        try:
-            now_epoch = now.timestamp()
-        except AttributeError:
-            now_epoch = 0.0
-        if now_epoch - last_ts < self._SKIP_LOG_COOLDOWN_S:
+        if self._skip_cooldown_state(key, reason_prefix, now) == LogCooldownState.COOLING:
             return  # suppress duplicate
-        self._skip_suppressed[cache_key] = now_epoch
+        cache_key = (key[0], key[1], reason_prefix)
+        try:
+            self._skip_suppressed[cache_key] = now.timestamp()
+        except AttributeError:
+            self._skip_suppressed[cache_key] = 0.0
         self.log(message)
 
     def _clear_skip_cache(self, key: tuple) -> None:
@@ -970,6 +969,29 @@ class PaperTrader:
         if t is None:
             return float("inf")
         return (now - t).total_seconds()
+
+    def _option_ltp_freshness_state(self, security_id: str, now: pd.Timestamp) -> QuoteFreshnessState:
+        """NEVER_RECEIVED if no quote seen; FRESH within paper_max_quote_age_s (inclusive); STALE beyond."""
+        t = self._option_ltp_time.get(security_id)
+        if t is None:
+            return QuoteFreshnessState.NEVER_RECEIVED
+        return (QuoteFreshnessState.FRESH
+                if (now - t).total_seconds() <= self.cfg.paper_max_quote_age_s
+                else QuoteFreshnessState.STALE)
+
+    def _skip_cooldown_state(self, key: tuple, reason_prefix: str, now: pd.Timestamp) -> LogCooldownState:
+        """COOLING if this (key, reason) was logged within _SKIP_LOG_COOLDOWN_S; ELIGIBLE otherwise."""
+        cache_key = (key[0], key[1], reason_prefix)
+        last_ts = self._skip_suppressed.get(cache_key, 0.0)
+        try:
+            now_epoch = now.timestamp()
+        except AttributeError:
+            now_epoch = 0.0
+        if last_ts == 0.0:
+            return LogCooldownState.NEVER_EMITTED
+        return (LogCooldownState.ELIGIBLE
+                if now_epoch - last_ts >= self._SKIP_LOG_COOLDOWN_S
+                else LogCooldownState.COOLING)
 
     def _get_option_ltp(
         self, pos: "PaperPosition", active: dict, recent: list
@@ -1777,9 +1799,10 @@ class PaperTrader:
             except (ValueError, TypeError):
                 pass
 
-        if quote_age_s < float("inf") and quote_age_s <= self.cfg.paper_max_quote_age_s:
+        ltp_state = self._option_ltp_freshness_state(sid, now) if sid else QuoteFreshnessState.NEVER_RECEIVED
+        if ltp_state == QuoteFreshnessState.FRESH:
             eq = ExecutionQuality.LIVE_BOOK_VALID
-        elif quote_age_s == float("inf"):
+        elif ltp_state == QuoteFreshnessState.NEVER_RECEIVED:
             # No LTP timestamp for this option — use ask from option plan as LTP_ONLY
             eq = ExecutionQuality.LTP_ONLY
         else:

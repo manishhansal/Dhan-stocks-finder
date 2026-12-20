@@ -36,6 +36,7 @@ from .optionchain import chain_view, pick_expiry
 from .signals import Candidate, _sign, analyze, clip
 from .states import BarAlignmentState, OIState, LivePositionStatus, OptionOIState, OptionQuality, PollMode, SignalConfirmationState, T1Latch
 from .states import DetailedRegimeState, OpportunityType, QuoteFreshnessState, ReconciliationGateState, SessionPhase, SignalSourceType
+from .states import ExpiryCacheState, IndexWatchState, LogCooldownState, OptionPlanDropState
 from .universe import FnoStock
 
 SESSION_MIN, LAST_BAR_MIN = 9 * 60 + 15, 15 * 60 + 25
@@ -573,6 +574,26 @@ class LiveEngine:
         """UNINITIALIZED until the first 5-minute bar is detected; TRACKING thereafter."""
         return BarAlignmentState.TRACKING if self.round_bar is not None else BarAlignmentState.UNINITIALIZED
 
+    # -- state helpers -------------------------------------------------------------------------
+
+    def _option_plan_drop_state(self, symbol: str) -> OptionPlanDropState:
+        """DROPPED if the last option chain lookup for this symbol failed; SELECTABLE otherwise."""
+        return OptionPlanDropState.DROPPED if symbol in self.dropped else OptionPlanDropState.SELECTABLE
+
+    def _expiry_cache_state(self, ukey: tuple) -> ExpiryCacheState:
+        """NOT_FETCHED if expiry not yet queried; FOUND / UNAVAILABLE based on cached result."""
+        if ukey not in self.expiries:
+            return ExpiryCacheState.NOT_FETCHED
+        return ExpiryCacheState.FOUND if self.expiries[ukey] is not None else ExpiryCacheState.UNAVAILABLE
+
+    def _notification_cooldown_state(self, key: tuple, now: pd.Timestamp) -> LogCooldownState:
+        """COOLING if this signal was recently notified; NEVER_EMITTED or ELIGIBLE otherwise."""
+        if key not in self.notified:
+            return LogCooldownState.NEVER_EMITTED
+        if (now - self.notified[key]) > pd.Timedelta(minutes=self.cfg.live_notify_cooldown_min):
+            return LogCooldownState.ELIGIBLE
+        return LogCooldownState.COOLING
+
     def _refresh_mood(self, now: pd.Timestamp) -> None:
         cands = [c.base for s, c in self.ctx.items() if c.base is not None and not self.by_sym[s].is_index]
         if not cands:
@@ -781,7 +802,7 @@ class LiveEngine:
             if ctx is None or q is None:
                 if u.is_index:
                     # Track why this index has no signal — explicit status for dashboard
-                    reason = "WARMING_UP" if ctx is None else "DATA_UNAVAILABLE"
+                    reason = IndexWatchState.WARMING_UP if ctx is None else IndexWatchState.DATA_UNAVAILABLE
                     if u.symbol not in self.index_watch:
                         self.index_watch[u.symbol] = {}
                     self.index_watch[u.symbol].update({
@@ -818,7 +839,9 @@ class LiveEngine:
                                 "burst": round(ev.burst, 1), "oi_state": ev.oi_state, "passes": ev.passes,
                                 "fails": ev.fails[:3], "proxy": u.proxy_symbol,
                                 "spot_only": q.volume == 0,
-                                "status": "SIGNAL_ACTIVE" if ok else ("NO_VALID_MOMENTUM" if not ev.fails else "FILTER_REJECTED"),
+                                "status": (IndexWatchState.SIGNAL_ACTIVE if ok
+                                           else (IndexWatchState.NO_VALID_MOMENTUM if not ev.fails
+                                                 else IndexWatchState.FILTER_REJECTED)),
                             }
                 if ok:
                     self.streak[key] = self.streak.get(key, 0) + 1
@@ -920,7 +943,8 @@ class LiveEngine:
         • After reserved index calls are satisfied, any remaining budget can be used for
           additional index signals (beyond the reservation).
         """
-        need = sorted((s for s in self.active.values() if s.option is None and s.stock.symbol not in self.dropped
+        need = sorted((s for s in self.active.values() if s.option is None
+                       and self._option_plan_drop_state(s.stock.symbol) == OptionPlanDropState.SELECTABLE
                        and (self.cfg.stock_signals or s.stock.is_index)),
                       key=lambda s: s.rank, reverse=True)
         index_need = [s for s in need if s.stock.is_index][: self.cfg.index_top]
@@ -948,12 +972,12 @@ class LiveEngine:
             # Stock options keep the standard opt_min_dte to avoid expiry-week gamma risk
             min_dte = getattr(self.cfg, "index_opt_min_dte", 0) if st.is_index else self.cfg.opt_min_dte
             try:
-                if ukey not in self.expiries:
+                if self._expiry_cache_state(ukey) == ExpiryCacheState.NOT_FETCHED:
                     self.expiries[ukey] = pick_expiry(self.client.expiry_list(st.eq_security_id, st.under_seg),
                                                       now.date(), min_dte)
-                expiry = self.expiries[ukey]
-                if expiry is None:
+                if self._expiry_cache_state(ukey) == ExpiryCacheState.UNAVAILABLE:
                     raise DhanError("no suitable option expiry")
+                expiry = self.expiries[ukey]
                 data = self.client.option_chain(st.eq_security_id, st.under_seg, expiry)
             except DhanAuthError:
                 raise
@@ -1088,8 +1112,7 @@ class LiveEngine:
             (self.out_dir / f"signals_{now:%Y%m%d_%H%M%S}.json").write_text(json.dumps(j, indent=1, default=str))
             self.last_file_at = now
         new = [s for side in top.values() for s in side
-               if (s.side, s.stock.symbol) not in self.notified
-               or now - self.notified[(s.side, s.stock.symbol)] > pd.Timedelta(minutes=self.cfg.live_notify_cooldown_min)]
+               if self._notification_cooldown_state((s.side, s.stock.symbol), now) != LogCooldownState.COOLING]
         for s in new:
             self.notified[(s.side, s.stock.symbol)] = now
         if new:
