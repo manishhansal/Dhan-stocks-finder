@@ -1348,7 +1348,7 @@ class PaperTrader:
             return
         while self._open_count < self.max_positions:
             candidates = self._rank_signals(active, now)
-            opened = False
+            progress = False
             for sig in candidates:
                 opt     = sig.option
                 cost_rs = opt["entry"] * opt["lot"]
@@ -1360,10 +1360,18 @@ class PaperTrader:
                 sig_key = (sig.side, sig.stock.symbol)
                 if self._cooldown_state(sig_key, now) == CooldownState.COOLING:
                     continue
+                # ── Bug fix: check _open_count before and after to detect actual commitment ──
+                # _open() has many early-return paths (stale quote, risk exceeded, etc.)
+                # Setting opened=True without verifying commitment causes stall loops.
+                count_before = self._open_count
                 self._open(sig, now)
-                opened = True
-                break
-            if not opened:
+                if self._open_count > count_before:
+                    # A position was actually committed — real progress
+                    progress = True
+                    break
+                # _open rejected — try the next candidate in this poll cycle
+                # but do NOT set progress=True (no position was opened)
+            if not progress:
                 break
 
     def _passes_quality_gates(self, sig) -> bool:

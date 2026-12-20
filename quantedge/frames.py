@@ -119,3 +119,62 @@ def merge_proxy(spot: pd.DataFrame, proxy: pd.DataFrame | None) -> pd.DataFrame:
         out = out.join(proxy_vol_oi, how="left")
         out[["volume", "oi"]] = out[["volume", "oi"]].fillna(0.0)
     return out.astype(float)
+
+
+# ── TITAN: cash-equity frame fetcher ─────────────────────────────────────────
+
+import math as _math_internal
+
+
+def fetch_equity_frame(client: "DhanClient", eq_security_id: str, cfg: "Config",
+                       now: pd.Timestamp) -> pd.DataFrame:
+    """Fetch NSE cash-equity 5m candles for TITAN strategy.
+
+    Uses DhanClient.intraday(eq_security_id, "NSE_EQ", "EQUITY", ...) — NOT futures.
+    Returns a DataFrame with columns: open, high, low, close, volume.
+    Index is tz-aware IST bar-open timestamps.
+
+    Parameters
+    ----------
+    eq_security_id : str
+        The NSE equity security ID (from FnoStock.eq_security_id).
+    cfg : Config
+        Uses cfg.lookback_days for history depth and cfg.interval_min (expected 5).
+    now : pd.Timestamp
+        Current tz-aware timestamp (IST).
+
+    Notes
+    -----
+    - No OI column is returned; TITAN's stock engine does not use futures OI.
+    - Bars are sorted chronologically and deduplicated by timestamp.
+    - Invalid bars (non-finite prices, negative volume, impossible H/L) are dropped.
+    """
+    lookback = max(cfg.lookback_days, 6)  # at least 6 calendar days for 600-bar depth
+    start = (now - timedelta(days=lookback)).replace(
+        hour=9, minute=15, second=0, microsecond=0
+    )
+    s = start.to_pydatetime().replace(tzinfo=None)
+    e = now.to_pydatetime().replace(tzinfo=None)
+
+    df = client.intraday(eq_security_id, "NSE_EQ", "EQUITY", cfg.interval_min, s, e, oi=False)
+    if df is None or df.empty:
+        return pd.DataFrame()
+
+    # Drop OI column if present (equity feed sometimes returns it as 0)
+    df = df.drop(columns=["oi"], errors="ignore")
+
+    # Validate and clean
+    df = df.copy()
+    for col in ("open", "high", "low", "close"):
+        if col in df.columns:
+            df = df[df[col].notna() & df[col].gt(0) & df[col].apply(
+                lambda x: _math_internal.isfinite(float(x))
+            )]
+    if "volume" in df.columns:
+        df["volume"] = df["volume"].clip(lower=0).fillna(0)
+    if "high" in df.columns and "low" in df.columns:
+        df = df[df["high"] >= df["low"]]
+    df = df[~df.index.duplicated(keep="first")]
+    df = df.sort_index()
+
+    return df.astype(float, errors="ignore")

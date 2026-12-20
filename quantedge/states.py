@@ -1057,3 +1057,83 @@ class LogCooldownState(Enum):
     NEVER_EMITTED = auto()   # key not yet seen; message may be emitted freely
     ELIGIBLE      = auto()   # cooldown window has elapsed; message may be emitted
     COOLING       = auto()   # emitted recently; message is suppressed until window expires
+
+
+# ─── TITAN 5m paper trading states ─────────────────────────────────────────────
+
+
+class TitanMode(StrEnum):
+    """TITAN paper trading mode.
+
+    OFF     — TITAN engine is disabled; legacy behavior unchanged.
+    REVIEW  — Scanner output only; no positions opened.
+    PAPER   — Full paper trading with automatic CE/PE entries.
+    """
+    OFF    = "off"
+    REVIEW = "review"
+    PAPER  = "paper"
+
+
+class TitanSetupStage(Enum):
+    """Progress stages for a TITAN setup (maps to integer stage in expected_setups.jsonl).
+
+    -1 = WAITING       — strong signal emitted; no follow-up bar yet
+     0 = NO_BREAK      — follow-up bar(s) processed; price has not broken the level
+     1 = BREAK_ONLY    — raw price break but initial quality filters failed
+     2 = INITIAL_PASS  — initial filters (ATR, DMI, VWAP, 15m) passed
+     3 = STATE_OPEN    — original TITAN position still open (stage 2 + titan state)
+     4 = FOLLOWUP_QUAL — follow-up RVOL and location passed
+     5 = ROOM_OK       — room >= 2R and stop distance OK
+     6 = STRICT_PASS   — strict V2 risk estimate passed (highest stage)
+    """
+    WAITING       = -1
+    NO_BREAK      =  0
+    BREAK_ONLY    =  1
+    INITIAL_PASS  =  2
+    STATE_OPEN    =  3
+    FOLLOWUP_QUAL =  4
+    ROOM_OK       =  5
+    STRICT_PASS   =  6
+
+
+class TitanPaperState(StrEnum):
+    """Lifecycle state of a TITAN paper position.
+
+    PENDING      — setup confirmed; waiting for option quote.
+    OPEN         — option position is open.
+    CLOSED       — position closed (target, stop, time, or forced).
+    REJECTED     — setup passed V2 but option/risk gates blocked entry.
+    SIGNAL_ONLY  — replay run without option data; signal-level result only.
+    """
+    PENDING     = "PENDING"
+    OPEN        = "OPEN"
+    CLOSED      = "CLOSED"
+    REJECTED    = "REJECTED"
+    SIGNAL_ONLY = "SIGNAL_ONLY"
+
+
+class TitanRejectionReason(StrEnum):
+    """Why a TITAN setup was not entered."""
+    VWAP_DISTANCE     = "VWAP_DISTANCE"      # signal VWAP distance > 2.0 ATR
+    RVOL_SIGNAL       = "RVOL_SIGNAL"        # signal RVOL < 1.5
+    PRESSURE_SIGNAL   = "PRESSURE_SIGNAL"    # signal |pressure| < 0.3
+    ATR_FILTER        = "ATR_FILTER"
+    DMI_FILTER        = "DMI_FILTER"
+    VWAP_FILTER       = "VWAP_FILTER"
+    TREND15_FILTER    = "TREND15_FILTER"
+    RVOL_CONFIRM      = "RVOL_CONFIRM"
+    LOCATION_FILTER   = "LOCATION_FILTER"
+    TITAN_POSITION    = "TITAN_POSITION"     # original TITAN position not open
+    ROOM_INSUFFICIENT = "ROOM_INSUFFICIENT"
+    STOP_TOO_WIDE     = "STOP_TOO_WIDE"
+    REF_RISK_EXCEEDED = "REF_RISK_EXCEEDED"  # reference estimate > ₹1000
+    RISK_BUDGET       = "RISK_BUDGET"        # actual net risk > ₹1000
+    NO_CHAIN          = "NO_CHAIN"           # option chain unavailable
+    NO_EXPIRY         = "NO_EXPIRY"
+    NO_LIQUID_STRIKE  = "NO_LIQUID_STRIKE"
+    STALE_QUOTE       = "STALE_QUOTE"
+    DAILY_LIMIT       = "DAILY_LIMIT"
+    MAX_POSITIONS     = "MAX_POSITIONS"
+    TIME_GATE         = "TIME_GATE"
+    COOLDOWN          = "COOLDOWN"
+    WINDOW_EXPIRED    = "WINDOW_EXPIRED"     # T+2 also failed; window closed
