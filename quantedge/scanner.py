@@ -188,13 +188,14 @@ def seconds_until_first_scan(now: pd.Timestamp, cfg: Config) -> float | None:
 # ── TITAN backtest entry point ────────────────────────────────────────────────
 
 def _run_titan_backtest(client: DhanClient, cfg: Config,
-                        from_date: date, to_date: date, out_dir: Path) -> int:
+                        from_date: date, to_date: date, out_dir: Path,
+                        run_label: str = "A") -> int:
     """Run the TITAN signal-replay backtest for the requested date range."""
     try:
         from .titan_backtest import run_backtest
         return run_backtest(client=client, cfg=cfg,
                             from_date=from_date, to_date=to_date,
-                            out_dir=out_dir)
+                            out_dir=out_dir, run_label=run_label)
     except ImportError:
         print("titan_backtest module not found. Build it first.", file=sys.stderr)
         return 1
@@ -245,6 +246,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="backtest start date YYYY-MM-DD (default: 1 year ago)")
     ap.add_argument("--to", dest="to_date", default=None,
                     help="backtest end date YYYY-MM-DD (default: latest completed session)")
+    ap.add_argument("--run-label", dest="run_label", default="A", choices=["A", "B"],
+                    help="backtest run label for A/B comparison (default: A)")
     ap.add_argument("--compliance-check", action="store_true",
                     help="Run SEBI/Dhan pre-flight compliance checks and print a report")
     ap.add_argument("--rehearsal", action="store_true",
@@ -318,7 +321,8 @@ def main(argv: list[str] | None = None) -> int:
         to_date = date.fromisoformat(a.to_date) if a.to_date else today - timedelta(days=1)
         from_date = date.fromisoformat(a.from_date) if a.from_date else (to_date - timedelta(days=366))
         OUT_DIR.mkdir(parents=True, exist_ok=True)
-        return _run_titan_backtest(client, cfg, from_date, to_date, OUT_DIR)
+        return _run_titan_backtest(client, cfg, from_date, to_date, OUT_DIR,
+                                   run_label=getattr(a, "run_label", "A"))
 
     # ── TITAN auto service loop ───────────────────────────────────────────────
     if a.auto or a.titan_mode != "off":
@@ -368,11 +372,13 @@ def main(argv: list[str] | None = None) -> int:
                 if rc:
                     return rc
                 # Service ended cleanly; loop back to check session status
+                phase = ScannerPhase.READY   # allow restart if session resumes
                 continue
 
-            # Fallthrough: session ended while scanning
-            if wait > 0:
-                time.sleep(min(wait, 30))
+            # SCANNING phase: service finished but session may still be active.
+            # Reset to READY so a fresh service call can be made next loop.
+            if phase == ScannerPhase.SCANNING:
+                phase = ScannerPhase.READY
                 continue
 
     # ── Single-shot TITAN scan (no --auto, no --titan-mode) ──────────────────

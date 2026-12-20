@@ -127,7 +127,8 @@ import math as _math_internal
 
 
 def fetch_equity_frame(client: "DhanClient", eq_security_id: str, cfg: "Config",
-                       now: pd.Timestamp) -> pd.DataFrame:
+                       now: pd.Timestamp,
+                       lookback_days: int | None = None) -> pd.DataFrame:
     """Fetch NSE cash-equity 5m candles for TITAN strategy.
 
     Uses DhanClient.intraday(eq_security_id, "NSE_EQ", "EQUITY", ...) — NOT futures.
@@ -142,6 +143,9 @@ def fetch_equity_frame(client: "DhanClient", eq_security_id: str, cfg: "Config",
         Uses cfg.lookback_days for history depth and cfg.interval_min (expected 5).
     now : pd.Timestamp
         Current tz-aware timestamp (IST).
+    lookback_days : int | None
+        Override the history lookback.  None → use max(cfg.lookback_days, 6).
+        Pass 1 or 2 for the incremental warm-path fetch (only new bars needed).
 
     Notes
     -----
@@ -149,7 +153,10 @@ def fetch_equity_frame(client: "DhanClient", eq_security_id: str, cfg: "Config",
     - Bars are sorted chronologically and deduplicated by timestamp.
     - Invalid bars (non-finite prices, negative volume, impossible H/L) are dropped.
     """
-    lookback = max(cfg.lookback_days, 6)  # at least 6 calendar days for 600-bar depth
+    if lookback_days is not None:
+        lookback = max(lookback_days, 1)
+    else:
+        lookback = max(cfg.lookback_days, 6)  # at least 6 calendar days for 600-bar depth
     start = (now - timedelta(days=lookback)).replace(
         hour=9, minute=15, second=0, microsecond=0
     )

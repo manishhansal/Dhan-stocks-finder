@@ -379,10 +379,14 @@ def run_backtest(
         if i % 25 == 0:
             print(f"  [{i}/{len(titan_uni)}] scanned ...", flush=True)
         try:
-            # Fetch the full history window (from_date - warmup to to_date)
-            fetch_start = pd.Timestamp(from_date - timedelta(days=warmup_days), tz=IST)
-            fetch_end = pd.Timestamp(to_date + timedelta(days=1), tz=IST)
-            df = fetch_equity_frame(client, stock.eq_security_id, cfg, fetch_end)
+            # Fetch the full history window covering from_date - warmup through to_date.
+            # Previously fetch_start was computed but not passed to fetch_equity_frame,
+            # so only the last 6 calendar days were fetched regardless of from_date.
+            # Fix: pass the actual required lookback as an explicit days count.
+            warmup_total = (to_date - from_date).days + warmup_days + 7  # +7 for weekends
+            df = fetch_equity_frame(client, stock.eq_security_id, cfg,
+                                    pd.Timestamp(to_date + timedelta(days=1), tz=IST),
+                                    lookback_days=warmup_total)
             if df is None or len(df) < 30:
                 n_missing += 1
                 continue
@@ -455,6 +459,14 @@ def run_backtest(
     return 0
 
 
+def _write_jsonl(path: Path, records: list[dict]) -> None:
+    """Write a list of dicts to a JSONL file, one record per line."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as f:
+        for r in records:
+            f.write(json.dumps(r, default=str) + "\n")
+
+
 def _add_modeled_option_pnl(rec: dict) -> None:
     """Augment a signal record with Tier-3 modeled option P&L (never presented as fills)."""
     if rec.get("sim_outcome") not in ("STOP", "TARGET", "T1+STOP", "T2"):
@@ -477,13 +489,6 @@ def _add_modeled_option_pnl(rec: dict) -> None:
         rec["evidence_tier"] = "TIER_3_MODELED"
     except Exception:
         pass   # option model failure must never abort the backtest
-
-
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as f:
-        for r in records:
-            f.write(json.dumps(r, default=str) + "\n")
 
 
 def _update_catalog(bt_root: Path, run_id: str, manifest: dict) -> None:

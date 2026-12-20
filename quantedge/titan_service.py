@@ -143,9 +143,11 @@ class TitanEngineRegistry:
     """Maintains one TitanSymbolEngine per symbol for the life of a session.
 
     On the first call for a symbol, fetches full history and warms the engine.
-    On subsequent calls, appends only the bars that arrived since the watermark.
-    This satisfies the requirement: "Warm once, cache by instrument and interval,
-    then stream updates."
+    On subsequent calls, appends only the bars that arrived since the watermark
+    (1-day lookback, filtered by the watermark timestamp).
+
+    Also tracks which stage-6 setup IDs were known in the previous cycle, so
+    that only *newly* promoted setups are reported as new_stage6 each bar.
     """
 
     def __init__(self, cfg: Config, session_date: date) -> None:
@@ -153,8 +155,11 @@ class TitanEngineRegistry:
         self.session_date = session_date
         self._engines: dict[str, Any] = {}           # symbol → TitanSymbolEngine
         self._watermarks: dict[str, int] = {}        # symbol → last fed bar_open_ms
+        # Persist the set of stage-6 setup IDs seen on the previous cycle so we
+        # can emit only genuinely new stage-6 transitions, not repeat them every bar.
+        self._prev_stage6_ids: dict[str, set[str]] = {}  # symbol → set[setup_id]
 
-    def feed(self, client: Any, stock: FnoStock, cutoff_ms: int) -> Any | None:
+    def feed(self, client: Any, stock: "FnoStock", cutoff_ms: int) -> Any | None:
         """Update the engine for *stock* with bars up to cutoff_ms.
 
         Returns the engine (or None if data is unavailable).
@@ -190,12 +195,15 @@ class TitanEngineRegistry:
             self._watermarks[sym] = last_fed
             return eng
         else:
-            # Warm path: fetch only since watermark
+            # Warm path: fetch only the bars since the watermark.
+            # Use lookback_days=1 (today only) — the watermark filter below
+            # discards any bars we have already fed, so a 1-day window is
+            # sufficient to pick up all bars since the last run.
             eng = self._engines[sym]
             wm = self._watermarks.get(sym, 0)
-            df = fetch_equity_frame(client, eq_id, self.cfg, now_ts)
+            df = fetch_equity_frame(client, eq_id, self.cfg, now_ts, lookback_days=1)
             if df is None or df.empty:
-                return eng  # keep existing engine
+                return eng  # keep existing engine state
             last_fed = wm
             for idx, row in df.iterrows():
                 bar_ms = int(idx.timestamp() * 1000)
@@ -332,11 +340,9 @@ class TitanExitManager:
             if ltp is not None and ltp > 0:
                 return ltp  # WS LTP as a conservative bid proxy
 
-        # 2. REST fallback
+        # 2. REST fallback — always use "NSE_FNO" as the segment for option contracts
         try:
-            q = self.client.quote({
-                pos.option_security_id.split(":")[0]: [int(pos.option_security_id)]
-            })
+            q = self.client.quote({"NSE_FNO": [int(pos.option_security_id)]})
             quote_data = (q or {}).get(str(pos.option_security_id), {})
             if not quote_data:
                 return None
@@ -350,13 +356,34 @@ class TitanExitManager:
 # ── Timing helpers ────────────────────────────────────────────────────────────
 
 def _next_bar_time(now: pd.Timestamp) -> pd.Timestamp:
-    """Wall-clock moment 8 seconds after the next 5-minute bar closes."""
+    """Wall-clock moment 8 seconds after the current 5-minute bar closes.
+
+    Returns the fire timestamp for the bar boundary that hasn't passed yet.
+    If the current bar's fire time (boundary + 8 s) is still in the future,
+    return it.  Otherwise return the fire time for the NEXT bar boundary.
+
+    Example trace (08 s firing):
+        09:19:55 → fire = 09:20:08 (13 s away)   → scan at 09:20:08
+        09:20:08 → fire = 09:20:08 (0 s away, ≥now) → scan now
+        09:20:09 → fire = 09:25:08 (299 s away)   → next bar
+        09:25:08 → fire = 09:25:08 (0 s)           → scan now
+
+    Previously the function always returned (current_boundary + 1 bar + 8s),
+    so the scheduler would compute 09:25:08 when waking at 09:20:08 and skip
+    the scan, producing zero scan calls throughout the session.
+    """
     min_now = now.hour * 60 + now.minute
-    next_bar_min = ((min_now // 5) + 1) * 5
-    h, m = divmod(next_bar_min, 60)
-    if h >= 24:
+    curr_bar_min = (min_now // 5) * 5          # floor to current 5-min boundary
+    h, m = divmod(curr_bar_min, 60)
+    curr_fire = now.replace(hour=h, minute=m, second=8, microsecond=0)
+    if curr_fire >= now:                        # fire hasn't happened yet this bar
+        return curr_fire
+    # Current bar's fire time has passed — schedule the next bar
+    nxt = curr_bar_min + 5
+    h2, m2 = divmod(nxt, 60)
+    if h2 >= 24:
         return now + pd.Timedelta(seconds=300)
-    return now.replace(hour=h, minute=m, second=8, microsecond=0)
+    return now.replace(hour=h2, minute=m2, second=8, microsecond=0)
 
 
 def _session_active(now: pd.Timestamp, cfg: Config) -> bool:

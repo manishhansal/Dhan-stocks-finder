@@ -60,57 +60,49 @@ def pick_option(data: dict, side: str, risk: float, lot: int, expiry: str, cfg: 
     rows = sorted(parsed_rows, key=lambda kv: kv[0])
     if not rows:
         return None
-    atm_i = min(range(len(rows)), key=lambda i: abs(rows[i][0] - spot))
-    lo, hi = max(0, atm_i - cfg.opt_strike_window), min(len(rows), atm_i + cfg.opt_strike_window + 1)
+
+    # Exact ATM selection: find the single listed strike minimising |strike - spot|.
+    # Break exact midpoint ties by choosing the lower strike (conservative).
+    # This replaces the index-based window (opt_strike_window) which varied in price
+    # coverage across chains with different strike spacings and could silently skip
+    # the true ATM strike.
+    atm_i = min(range(len(rows)), key=lambda i: (abs(rows[i][0] - spot), rows[i][0]))
+    atm_strike = rows[atm_i][0]
 
     best = None
-    for k, leg in rows[lo:hi]:
-        o = leg.get(key) or {}
-        bid, ask, ltp = _f(o, "top_bid_price"), _f(o, "top_ask_price"), _f(o, "last_price")
-        if bid <= 0 or ask <= 0 or ask < bid:
-            continue
-        spread = (ask - bid) / ((ask + bid) / 2) * 100
-        oi, vol = _f(o, "oi"), _f(o, "volume")
-        min_vol = cfg.opt_min_vol_lots * lot * (cfg.opt_early_vol_factor if early else 1.0)
-        if spread > cfg.opt_max_spread_pct or oi < cfg.opt_min_oi_lots * lot or vol < min_vol:
-            continue
+    # Evaluate only the exact ATM strike row for the required right (CE or PE).
+    k, leg = rows[atm_i]
+    o = leg.get(key) or {}
+    bid, ask, ltp = _f(o, "top_bid_price"), _f(o, "top_ask_price"), _f(o, "last_price")
+    if bid <= 0 or ask <= 0 or ask < bid:
+        return None
+    spread = (ask - bid) / ((ask + bid) / 2) * 100
+    oi, vol = _f(o, "oi"), _f(o, "volume")
+    min_vol = cfg.opt_min_vol_lots * lot * (cfg.opt_early_vol_factor if early else 1.0)
+    if spread > cfg.opt_max_spread_pct or oi < cfg.opt_min_oi_lots * lot or vol < min_vol:
+        return None
 
-        # ── BUYER TRAP FILTER (Dhanvaan / Core Value Research) ───────────────────
-        # average_price from Dhan's option chain = session VWAP of this option contract.
-        # If the premium is significantly below its own VWAP, smart money has been
-        # selling it down.  Retail entering here gets trapped.
-        vwap_opt = _f(o, "average_price")
-        if cfg.opt_vwap_trap_thr > 0 and vwap_opt > 0:
-            if ltp < vwap_opt * (1 - cfg.opt_vwap_trap_thr):
-                continue   # buyer trap: skip this strike
+    # ── BUYER TRAP FILTER ─────────────────────────────────────────────────────
+    vwap_opt = _f(o, "average_price")
+    if cfg.opt_vwap_trap_thr > 0 and vwap_opt > 0:
+        if ltp < vwap_opt * (1 - cfg.opt_vwap_trap_thr):
+            return None   # buyer trap: skip this strike
 
-        # ── OI DIRECTION (Core Value Research OI Secret) ─────────────────────────
-        # Compare current OI to the previous session's OI.
-        # For CE (long): OI falling = SHORT COVERING = best; OI rising = new shorts = risky.
-        # For PE (short): OI rising = SHORT BUILDUP = best; OI falling = long unwinding = ok.
-        prev_oi = _f(o, "previous_oi")
-        oi_session_chg = (oi - prev_oi) / prev_oi if prev_oi > 0 else 0.0
-        oi_ok = (oi_session_chg < 0) if s > 0 else (oi_session_chg >= 0)
+    # ── OI DIRECTION ──────────────────────────────────────────────────────────
+    prev_oi = _f(o, "previous_oi")
+    oi_session_chg = (oi - prev_oi) / prev_oi if prev_oi > 0 else 0.0
+    oi_ok = (oi_session_chg < 0) if s > 0 else (oi_session_chg >= 0)
 
-        # VWAP premium: how far above the session VWAP is the premium?
-        # Positive = option above VWAP = "Short-Covering Blast" territory
-        vwap_prem = (ltp / vwap_opt - 1) if vwap_opt > 0 else 0.0
-        above_vwap = bool(vwap_opt > 0 and ltp >= vwap_opt)
+    vwap_prem = (ltp / vwap_opt - 1) if vwap_opt > 0 else 0.0
+    above_vwap = bool(vwap_opt > 0 and ltp >= vwap_opt)
 
-        g = o.get("greeks") or {}
-        delta = abs(_f(g, "delta")) or max(0.05, min(0.95, 0.5 + 0.5 * s * (spot - k) / (0.05 * spot)))
-        gamma, theta = abs(_f(g, "gamma")), abs(_f(g, "theta"))
+    g = o.get("greeks") or {}
+    delta = abs(_f(g, "delta")) or max(0.05, min(0.95, 0.5 + 0.5 * s * (spot - k) / (0.05 * spot)))
+    gamma, theta = abs(_f(g, "gamma")), abs(_f(g, "theta"))
 
-        # Rank: lower = preferred.
-        # Prefer delta close to target + tight spread + option above VWAP + good OI direction.
-        rank = (abs(delta - cfg.opt_target_delta)
-                + 0.02 * spread
-                - 0.08 * max(0.0, vwap_prem)      # reward being above own VWAP
-                - (0.05 if oi_ok else 0.0))        # reward favorable OI direction
-
-        if best is None or rank < best[0]:
-            best = (rank, k, o, bid, ask, ltp, spread, oi, vol, delta, gamma, theta,
-                    vwap_opt, oi_session_chg, oi_ok, above_vwap, prev_oi)
+    # For exact ATM there is only one candidate, so rank is irrelevant.
+    best = (0.0, k, o, bid, ask, ltp, spread, oi, vol, delta, gamma, theta,
+            vwap_opt, oi_session_chg, oi_ok, above_vwap, prev_oi)
 
     if best is None:
         return None

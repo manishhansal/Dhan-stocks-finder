@@ -547,7 +547,6 @@ def run_live_titan_scan_with_registry(
     session_date = pd.Timestamp(cutoff_ms, unit="ms", tz="UTC").tz_convert(IST).date()
 
     all_setups: list = []
-    setup_map: dict = {}
     new_stage6: list = []
 
     n_ok = n_missing = n_failed = 0
@@ -563,13 +562,15 @@ def run_live_titan_scan_with_registry(
             if eng._bar_index > 0 and hasattr(eng, "_last_result"):
                 pass  # already set by _process_bar
             setups_now = [s for s in eng.setups if s.session_date == session_date]
-            prev_stage6 = {s.setup_id for s in setup_map.get(sym, []) if s.stage >= 6}
+            # Use the registry's persisted previous stage-6 IDs to detect only
+            # genuinely *new* promotions in this cycle (not all existing stage-6).
+            prev_stage6 = registry._prev_stage6_ids.get(sym, set())
             curr_stage6 = {s.setup_id for s in setups_now if s.stage >= 6}
             new_this_cycle = curr_stage6 - prev_stage6
+            registry._prev_stage6_ids[sym] = curr_stage6   # persist for next cycle
             for s in setups_now:
                 if s.setup_id in new_this_cycle:
                     new_stage6.append(s)
-            setup_map[sym] = setups_now
             all_setups.extend(setups_now)
             n_ok += 1
         except Exception as e:
@@ -598,7 +599,7 @@ def run_live_titan_scan_with_registry(
         "execution_scope": EXECUTION_SCOPE,
         "registry_mode": True,
     }
-    result = {"all_setups": all_setups, "setup_map": setup_map, "summary": summary}
+    result = {"all_setups": all_setups, "setup_map": {}, "summary": summary}
     write_titan_state(result, out_dir, mode=mode)
 
     return {

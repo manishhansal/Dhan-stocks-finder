@@ -400,12 +400,17 @@ class DhanFeed:
 
     def _update(self, seg: str, sid: int, fields: dict) -> None:
         """Thread-safe partial update of a single instrument's quote dict."""
+        import time as _time
         sid_s = str(sid)
         with self._lock:
             seg_dict = self._data.setdefault(seg, {})
             if sid_s not in seg_dict:
                 seg_dict[sid_s] = {}
             seg_dict[sid_s].update(fields)
+            # Per-instrument freshness: monotonic receipt time for stale-quote detection.
+            # Without this, get_ltp() can never detect a stale individual instrument
+            # even when other instruments are receiving ticks on the same socket.
+            seg_dict[sid_s]["_recv_mono"] = _time.monotonic()
 
     def _parse_ticker(self, data: bytes) -> None:
         # <BHBIfI> type, msg_len, exch, sid, LTP, LTT — 16 bytes
@@ -447,7 +452,30 @@ class DhanFeed:
         (_, _, exch, sid, ltp, _, ltt, avg, vol, sell, buy,
          oi, _, _, op, cl, hi, lo, _depth) = \
             struct.unpack('<BHBIfHIfIIIIIIffff100s', data[:162])
-        self._update(self._seg(exch), sid, {
+
+        # Parse best bid and ask from the 100-byte depth block.
+        # Layout (Dhan v2): 5 × (price:f 4B, qty:I 4B) bids, then 5 × (price:f, qty:I) asks.
+        # Best bid = first pair at offset 0; best ask = first ask pair at offset 40.
+        bid_px: float = 0.0
+        ask_px: float = 0.0
+        bid_qty: int = 0
+        ask_qty: int = 0
+        try:
+            if len(_depth) >= 44:
+                bid_px_raw, bid_qty_raw = struct.unpack_from('<fI', _depth, 0)
+                ask_px_raw, ask_qty_raw = struct.unpack_from('<fI', _depth, 40)
+                # Only accept positive, non-NaN values
+                import math as _m
+                if bid_px_raw > 0 and _m.isfinite(bid_px_raw):
+                    bid_px = float(f"{bid_px_raw:.2f}")
+                    bid_qty = int(bid_qty_raw)
+                if ask_px_raw > 0 and _m.isfinite(ask_px_raw):
+                    ask_px = float(f"{ask_px_raw:.2f}")
+                    ask_qty = int(ask_qty_raw)
+        except Exception:
+            pass
+
+        fields: dict = {
             "last_price":     float(f"{ltp:.2f}"),
             "volume":         int(vol),
             "oi":             int(oi),
@@ -461,7 +489,16 @@ class DhanFeed:
             "buy_quantity":   int(buy),
             "sell_quantity":  int(sell),
             "last_trade_time": self._ltt_str(ltt),
-        })
+        }
+        # Store best bid/ask from depth when available
+        if bid_px > 0:
+            fields["bid_price"] = bid_px
+            fields["bid_qty"] = bid_qty
+        if ask_px > 0:
+            fields["ask_price"] = ask_px
+            fields["ask_qty"] = ask_qty
+
+        self._update(self._seg(exch), sid, fields)
 
     def _parse_disconnect(self, data: bytes) -> None:
         if len(data) < 10:

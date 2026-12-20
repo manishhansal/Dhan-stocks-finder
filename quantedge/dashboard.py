@@ -1236,14 +1236,34 @@ class Handler(BaseHTTPRequestHandler):
                 for s in setups:
                     # Only show setups whose label bar is before the cutoff
                     if s.get("label_bar_open_ms", 0) < cutoff_ms:
-                        # Mask follow-ups after cutoff
                         s = dict(s)
                         t1 = s.get("t1")
                         t2 = s.get("t2")
-                        if t1 and t1.get("bar_open_ms", 0) >= cutoff_ms:
+                        t1_masked = t1 and t1.get("bar_open_ms", 0) >= cutoff_ms
+                        t2_masked = t2 and t2.get("bar_open_ms", 0) >= cutoff_ms
+                        if t1_masked:
                             s["t1"] = None
-                        if t2 and t2.get("bar_open_ms", 0) >= cutoff_ms:
+                        if t2_masked:
                             s["t2"] = None
+                        # Recalculate the visible stage from non-masked follow-up data.
+                        # Without this, a stage-6 that required the masked T+2 bar
+                        # would still show stage=6 — leaking future information.
+                        t2_gone = t2_masked or not t2   # masked OR was never present
+                        if t1_masked and t2_gone:
+                            # Neither follow-up is visible.  Max visible stage is 1
+                            # (raw break only) or 0/−1 if no break before cutoff.
+                            fb_ms = s.get("first_break_ms") or 0
+                            if not fb_ms and s.get("first_break_time"):
+                                try:
+                                    fb_ms = int(pd.Timestamp(s["first_break_time"], tz=_IST).timestamp() * 1000)
+                                except Exception:
+                                    fb_ms = 0
+                            s["stage"] = 1 if fb_ms and fb_ms < cutoff_ms else -1
+                        elif t2_gone and s.get("t1") is not None:
+                            # Only T1 is visible
+                            t1_stage = (s.get("t1") or {}).get("stage", -1)
+                            s["stage"] = min(s.get("stage", -1), t1_stage)
+                        # else: both follow-ups are visible, keep existing stage
                         filtered.append(s)
                 setups = filtered
             except Exception:

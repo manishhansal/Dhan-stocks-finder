@@ -26,7 +26,7 @@ Only stage-6 setups enter the execution path:
 
 Paper Capital and Risk Limits
 ------------------------------
-  Default paper capital       : ₹75,000
+  Default paper capital       : ₹50,000
   Max loss per position (net) : ₹1,000
   Aggregate open + reserved   : ₹3,000
   Max daily net loss          : ₹5,000
@@ -64,7 +64,8 @@ _TITAN_STRATEGY_ID = STRATEGY_ID          # "TITAN_FO_5M"
 _TITAN_STRATEGY_VERSION = STRATEGY_VERSION  # "2.0"
 
 # Paper capital and risk limits
-PAPER_CAPITAL_RS = 75_000.0
+# Starting capital for a fresh paper account (₹50,000 per product spec)
+PAPER_CAPITAL_RS = 50_000.0
 MAX_LOSS_PER_TRADE_RS = 1_000.0
 MAX_AGGREGATE_RISK_RS = 3_000.0
 MAX_DAILY_LOSS_RS = 5_000.0
@@ -310,6 +311,14 @@ class TitanPaperBook:
             return False, f"Aggregate risk ₹{agg:.0f} > ₹{MAX_AGGREGATE_RISK_RS:.0f}"
         if planned_risk_rs > MAX_LOSS_PER_TRADE_RS:
             return False, f"Trade risk ₹{planned_risk_rs:.0f} > ₹{MAX_LOSS_PER_TRADE_RS:.0f}"
+        # Minimum risk floor: a near-zero risk means the lot size or pricing is wrong.
+        # Block degenerate setups that would open a position with <₹10 net risk.
+        _MIN_RISK = 10.0
+        if planned_risk_rs < _MIN_RISK:
+            return False, (
+                f"Trade risk ₹{planned_risk_rs:.2f} is below minimum ₹{_MIN_RISK:.0f} "
+                "(check lot size and option data)"
+            )
         return True, ""
 
     def open(self, position: TitanPaperPosition) -> None:
@@ -455,8 +464,10 @@ class TitanPaperAdapter:
             intent.rejection_detail = "Setup already traded in this session"
             return intent
 
-        # Pending deadline: reject stale intents
-        # (The confirmation time is the strict follow-up bar time.)
+        # Pending deadline: use the strict follow-up *close time* (first_strict_time),
+        # NOT the bar open time.  Using bar_time causes false staleness: at 09:55:11
+        # the 09:50 bar's bar_time is 09:50:00 but its close time is 09:55:00, so the
+        # age is only 11 s — well within MAX_PENDING_SECONDS.
         fu = self._first_strict_followup(setup)
         if fu is None:
             intent.state = TitanPaperState.REJECTED
@@ -464,13 +475,21 @@ class TitanPaperAdapter:
             intent.rejection_detail = "No strict follow-up bar found on stage-6 setup"
             return intent
 
-        confirm_time = fu.bar_time
-        if (now - confirm_time).total_seconds() > MAX_PENDING_SECONDS:
+        # first_strict_time is the close of the confirmation bar (bar_open + 5 min).
+        # Fall back to fu.bar_time + 5 min if first_strict_time is unavailable on
+        # older setups produced before this field was added.
+        confirm_close = (
+            setup.first_strict_time
+            if setup.first_strict_time is not None
+            else fu.bar_time + pd.Timedelta(minutes=5)
+        )
+        age_s = (now - confirm_close).total_seconds()
+        if not (0 <= age_s <= MAX_PENDING_SECONDS):
             intent.state = TitanPaperState.REJECTED
             intent.rejection_reason = TitanRejectionReason.TIME_GATE
             intent.rejection_detail = (
-                f"Stale intent: {(now - confirm_time).total_seconds():.0f}s since confirmation "
-                f"(max {MAX_PENDING_SECONDS}s)"
+                f"Stale intent: {age_s:.0f}s since confirmation close "
+                f"(must be 0–{MAX_PENDING_SECONDS}s)"
             )
             return intent
 
@@ -495,7 +514,22 @@ class TitanPaperAdapter:
         # Pick the option contract
         # stop_dist from the follow-up record (in underlying price units)
         stop_dist = fu.stop_distance or (setup.atr * 1.2)
-        lot = getattr(setup, "_lot_size", None) or 1  # set by TitanSymbolEngine
+        # Lot size: prefer universe_map lookup (authoritative), then engine fixture,
+        # then FnoStock.lot_size from the setup.  Never fall back silently to 1 lot.
+        lot: int = 0
+        if universe_map:
+            st = universe_map.get(setup.symbol) or universe_map.get(setup.eq_security_id)
+            if st is not None:
+                lot = int(getattr(st, "lot_size", 0) or 0)
+        if not lot:
+            lot = int(getattr(setup, "_fixture_lot", 0) or getattr(setup, "_lot_size", 0) or 0)
+        if not lot:
+            intent.state = TitanPaperState.REJECTED
+            intent.rejection_reason = TitanRejectionReason.NO_OPTION_CHAIN
+            intent.rejection_detail = (
+                f"{setup.symbol}: lot size is zero or missing — cannot size position"
+            )
+            return intent
         option = pick_option(
             data=chain_data,
             side="LONG" if setup.side == "BUY" else "SHORT",
@@ -513,7 +547,7 @@ class TitanPaperAdapter:
         intent.option_security_id = str(option.get("security_id", ""))
         intent.strike = float(option.get("strike", 0.0))
 
-        # Plan: entry at ask, stop at bid-side, 2.5R target
+        # Plan: entry at ask, stop at bid-side, section-5 R-based target
         entry_ask = float(option.get("entry", 0.0))
         if entry_ask <= 0:
             intent.state = TitanPaperState.REJECTED
@@ -521,23 +555,45 @@ class TitanPaperAdapter:
             intent.rejection_detail = "Option ask price is zero or missing"
             return intent
 
+        # Tick size: use option-level tick (₹0.05 or ₹0.25 for NSE options).
+        # Must be retrieved before computing tick-rounded fills.
+        opt_tick = float(option.get("tick", 0.05)) or 0.05
+
         bid = float(option.get("bid", entry_ask * 0.9))
         spread = max(entry_ask - bid, 0.0)
-        # Entry fill: ask + adverse slippage
-        entry_fill = entry_ask + spread * ENTRY_SLIP_FRAC
-        # Tick-round (use option tick which is usually ₹0.05 or ₹0.25)
-        opt_tick = float(option.get("tick", 0.05)) or 0.05
-        entry_fill = round(entry_fill / opt_tick) * opt_tick
+        # Entry fill: E = ceil_to_tick(ask + 0.5 × spread)  (adverse slippage at entry)
+        entry_fill = math.ceil((entry_ask + spread * ENTRY_SLIP_FRAC) / opt_tick) * opt_tick
 
-        # Option-level stop: use underlying stop distance scaled to premium delta
-        # Conservative: use 50% of premium as stop
-        stop_premium = round(entry_fill * 0.50, 2)
-        target_premium = round(entry_fill * 2.50, 2)   # 2.5R approximate
+        # ── Section 5 premium exit model ─────────────────────────────────────
+        # R = ceil_to_tick(0.50 × D) where D = underlying stop distance.
+        # This is an ATM sensitivity approximation (delta ≈ 0.5), not a market price.
+        # S = E − R  (initial premium stop)
+        # T1 = ceil_to_tick(E + 1.5 × R)
+        # T2 = ceil_to_tick(E + 2.5 × R)
+        R = math.ceil(0.50 * stop_dist / opt_tick) * opt_tick
+        if R <= 0:
+            R = opt_tick  # minimum 1 tick
 
-        # Planned risk in Rs (entry - stop) × units
-        units = lot * 1   # 1 lot
-        planned_rs = max(entry_fill - stop_premium, 0.0) * units
-        # Include fees
+        S = entry_fill - R   # initial premium stop
+        if S <= 0:
+            intent.state = TitanPaperState.REJECTED
+            intent.rejection_reason = TitanRejectionReason.NO_OPTION_CHAIN
+            intent.rejection_detail = (
+                f"Initial premium stop S={S:.4f} is non-positive "
+                f"(entry={entry_fill:.2f}, R={R:.2f})"
+            )
+            return intent
+
+        stop_premium = round(S, 4)
+        target_premium_t1 = math.ceil((entry_fill + 1.5 * R) / opt_tick) * opt_tick
+        target_premium = math.ceil((entry_fill + 2.5 * R) / opt_tick) * opt_tick  # T2
+
+        # Planned risk: (E − S + planning_reserve_per_unit) × units + round_trip_costs
+        # Planning reserve = 1 spread per unit (conservative execution allowance)
+        units = lot * 1   # always 1 lot
+        reserve_per_unit = spread   # one full spread per unit
+        planned_rs = (entry_fill - stop_premium + reserve_per_unit) * units
+        # Include round-trip fees estimated at the planned stop exit
         fees_estimate = _calc_fees_rs(entry_fill, stop_premium, lot, 1)
         planned_net_risk_rs = planned_rs + fees_estimate
         intent.planned_net_risk_rs = planned_net_risk_rs
@@ -566,7 +622,7 @@ class TitanPaperAdapter:
             entry_fill=entry_fill,
             entry_time=now,
             planned_stop_premium=stop_premium,
-            planned_target_premium=target_premium,
+            planned_target_premium=target_premium,     # T2 = E + 2.5R
             initial_risk_rs=planned_rs,
             planned_net_risk_rs=planned_net_risk_rs,
         )
