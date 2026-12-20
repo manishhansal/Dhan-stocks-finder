@@ -13,6 +13,7 @@ import argparse
 import csv
 import json
 import os
+import pandas as pd
 import re
 import sys
 import threading
@@ -270,7 +271,22 @@ def _tail_log(log_file: Path, n: int = 40) -> list[str]:
     Reads at most 32 KB from the end of the file — far cheaper than the
     previous ``read_text().splitlines()[-n:]`` which loaded the whole file
     (1.9 GB on this system) for every dashboard request.
+
+    Lines that contain credential references (access_token, bearer strings,
+    client secrets) are replaced with a generic redaction marker so that
+    private credentials can never leak into the dashboard response.
     """
+    _CRED_RE = re.compile(
+        r'(access.?token|bearer\s*[=:\s]|authorization\s*[=:]|dhan_access_token'
+        r'|client.?secret|api.?key\s*[=:]|password\s*[=:]|token\s*[=:\s]")',
+        re.IGNORECASE,
+    )
+
+    def _redact(line: str) -> str:
+        if _CRED_RE.search(line):
+            return "[log line redacted — credential reference]"
+        return line
+
     try:
         file_size = log_file.stat().st_size
         if file_size == 0:
@@ -279,7 +295,8 @@ def _tail_log(log_file: Path, n: int = 40) -> list[str]:
         with log_file.open("rb") as f:
             f.seek(-chunk, 2)              # seek to `chunk` bytes before EOF
             data = f.read()
-        return data.decode("utf-8", errors="replace").splitlines()[-n:]
+        raw_lines = data.decode("utf-8", errors="replace").splitlines()[-n:]
+        return [_redact(line) for line in raw_lines]
     except OSError:
         return []
 
@@ -1148,6 +1165,10 @@ class Handler(BaseHTTPRequestHandler):
         elif endpoint == "options/most-active":
             self._handle_most_active_options()
 
+        # ── TITAN 5m scanner results ──────────────────────────────────────────
+        elif endpoint == "titan" or endpoint.startswith("titan/"):
+            self._handle_titan(endpoint, params, out)
+
         # ── Live trading API ──────────────────────────────────────────────────
         elif endpoint.startswith("live-trading/"):
             self._handle_live_trading(endpoint[len("live-trading/"):], params, out)
@@ -1155,6 +1176,87 @@ class Handler(BaseHTTPRequestHandler):
         # ── Unknown endpoint ──────────────────────────────────────────────────
         else:
             self._send_error(404, f"Unknown API endpoint: /api/v1/{endpoint}")
+
+    def _handle_titan(self, endpoint: str, params: dict, out: Path) -> None:
+        """GET /api/v1/titan — TITAN 5m scanner state (read-only, no market data calls).
+
+        Returns the latest TITAN engine state from the atomic state file.
+        Page requests never trigger market data or trading operations.
+        """
+        # Load from atomic state file written by the titan engine
+        titan_state_file = out / "titan_state.json"
+        if not titan_state_file.exists():
+            self._send_json(200, {
+                "mode": "off",
+                "setups": [],
+                "summary": {
+                    "total_labels": 0,
+                    "breaks": 0,
+                    "stage_counts": {},
+                    "execution_scope": "PAPER_ONLY",
+                    "note": "TITAN engine not running (--titan-mode off or not started)",
+                },
+                "as_of": None,
+            })
+            return
+
+        try:
+            import json as _json
+            with open(titan_state_file) as f:
+                data = _json.load(f)
+        except Exception as exc:
+            self._send_error(500, f"TITAN state file error: {exc}")
+            return
+
+        # Apply filters
+        session_filter = params.get("session")
+        symbol_filter = params.get("symbol", "").upper()
+        side_filter = params.get("side", "").upper()
+        stage_min = int(params.get("stage_min", -1))
+
+        setups = data.get("setups", [])
+
+        # Filter
+        if session_filter:
+            setups = [s for s in setups if s.get("session_date", "") == session_filter]
+        if symbol_filter:
+            setups = [s for s in setups if s.get("symbol", "").upper() == symbol_filter]
+        if side_filter in ("BUY", "SELL"):
+            setups = [s for s in setups if s.get("side", "") == side_filter]
+        if stage_min > -1:
+            setups = [s for s in setups if s.get("stage", -1) >= stage_min]
+
+        # Apply as-of filter (hide follow-ups after cutoff) if requested
+        asof = params.get("asof")
+        if asof:
+            try:
+                from quantedge.dhan_client import IST as _IST
+                cutoff_ms = int(pd.Timestamp(asof, tz=_IST).timestamp() * 1000)
+                filtered = []
+                for s in setups:
+                    # Only show setups whose label bar is before the cutoff
+                    if s.get("label_bar_open_ms", 0) < cutoff_ms:
+                        # Mask follow-ups after cutoff
+                        s = dict(s)
+                        t1 = s.get("t1")
+                        t2 = s.get("t2")
+                        if t1 and t1.get("bar_open_ms", 0) >= cutoff_ms:
+                            s["t1"] = None
+                        if t2 and t2.get("bar_open_ms", 0) >= cutoff_ms:
+                            s["t2"] = None
+                        filtered.append(s)
+                setups = filtered
+            except Exception:
+                pass  # asof filter best-effort
+
+        self._send_json(200, {
+            "mode": data.get("mode", "unknown"),
+            "setups": setups,
+            "summary": data.get("summary", {}),
+            "as_of": data.get("as_of"),
+            "execution_scope": "PAPER_ONLY",
+        })
+
     def log_message(self, *args) -> None:  # keep the terminal quiet
         pass
 
