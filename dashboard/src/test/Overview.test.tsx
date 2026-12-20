@@ -53,7 +53,7 @@ function makeOverview(overrides: Record<string, unknown> = {}) {
 }
 
 beforeEach(() => {
-  mockUseSSE.mockReturnValue({ sseState: 'polling_fallback' } as any)
+  mockUseSSE.mockReturnValue({ connectionState: 'polling_fallback', connected: false, mode: 'polling' as const })
 })
 
 function setupApi(data = makeOverview()) {
