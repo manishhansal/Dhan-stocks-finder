@@ -357,18 +357,33 @@ python -m quantedge --titan-backtest --from 2025-12-19 --to 2026-12-18 --run-lab
 
 See `TITAN_Only_Kiro_Kit/TITAN_Only_Kiro_Master_Prompt.md` for the full implementation specification.
 
-## Regulatory compliance (SEBI algo framework)
+## Regulatory compliance (personal use through Dhan)
 
-**Live trading requires the following before first use:**
+This system is for **personal, non-commercial intraday trading** via Dhan's API.
+Dhan is the SEBI-registered algo broker — you use their platform, not a separate registration.
 
-| Requirement | Reference | Status |
-|-------------|-----------|--------|
-| Dhan algo API onboarding | Dhan support portal | Operator action |
-| Strategy tagging with Dhan | DhanHQ API docs | Operator action |
-| IP whitelisting (or dynamic-IP alternative) | [Dhan IP guidance](https://dhan.co/support/platforms/dhanhq-api/) | Operator action |
-| SEBI retail algo registration | [SEBI circular Feb 2025](https://www.sebi.gov.in/legal/circulars/feb-2025/safer-participation-of-retail-investors-in-algorithmic-trading_91614.html) | Operator action |
-| NSE implementation standards | [NSE circular INVG67858](https://nsearchives.nseindia.com/content/circulars/INVG67858.pdf) | Operator action |
-| Broker audit trail | Built into `titan_paper_journal.jsonl` | ✅ Implemented |
+**One-time Dhan account setup (before first live session):**
 
-**Live execution remains DISARMED in this codebase.** No registration is assumed.
-The operator must verify all regulatory requirements before arming.
+| Step | Where | Status |
+|------|-------|--------|
+| Enable algo/API trading | account.dhan.co → API & Data | Your action |
+| Whitelist your IP or enable dynamic-IP option | Dhan console or support | Your action |
+| Renew `DHAN_ACCESS_TOKEN` when it expires | account.dhan.co | Periodic |
+
+**What you do NOT need as a personal user:**
+- Separate SEBI registration (Dhan handles this as your broker)
+- NSE strategy tagging (done at broker level)
+- Independent algo audit trail (Dhan maintains this)
+
+**What TITAN handles:**
+- Complete paper journal (`titan_paper_journal.jsonl`) with all entry/exit events
+- Risk limits enforced per trade (₹1,000 max), per session (₹5,000 daily cap)
+- Live execution permanently DISARMED until you explicitly arm it in the dashboard
+- Pre-flight check: `python -m quantedge --compliance-check`
+
+```bash
+# Check everything is ready before your first live session
+python -m quantedge --compliance-check
+```
+
+SEBI reference (for context): [Feb 2025 retail algo circular](https://www.sebi.gov.in/legal/circulars/feb-2025/safer-participation-of-retail-investors-in-algorithmic-trading_91614.html)

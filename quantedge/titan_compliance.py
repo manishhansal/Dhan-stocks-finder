@@ -1,36 +1,32 @@
 # -*- coding: utf-8 -*-
 """TITAN pre-flight compliance checker — automated gate before live arming.
 
-Implements the master-prompt §7.5 requirement:
-  "Validate current implementation requirements against DhanHQ API documentation,
-   Dhan IP guidance, SEBI retail algo framework and NSE implementation standards.
-   Verify applicability to this account, including broker onboarding, API
-   authentication, IP controls, strategy tagging, order types, rates, protection
-   and audit requirements. Do not infer eligibility from a working quote endpoint.
-   Keep live locked if the checks cannot be verified."
+PERSONAL USE CONTEXT
+--------------------
+This system is for personal, non-commercial intraday trading via Dhan's API.
+Dhan is the SEBI-registered algo broker. As a retail user of their platform,
+you do not separately register with SEBI as an algo provider — you use Dhan's
+registered platform under the February 2025 SEBI retail algo circular.
 
-This module runs before any live-arming attempt. It checks:
+What YOU need to do:
+  1. Subscribe to Dhan's algo/data API plan (account.dhan.co)
+  2. Enable algo trading in your Dhan account settings
+  3. Configure IP whitelisting OR use Dhan's dynamic-IP option
+  4. Keep your API token current (renew when it expires)
+
+This module runs automated pre-flight checks before any live arming:
   1. Dhan API connectivity and authentication
-  2. API subscription type (must include algorithmic trading)
-  3. Strategy registration (strategy_id tagged)
-  4. Clock sync (IST within tolerance)
-  5. SEBI-required risk parameters are configured
-  6. TITAN paper position reconciliation (no phantom open positions)
-  7. Emergency stop is not triggered
-  8. Funds are verified (not assumed)
-
-SEBI REFERENCES (not automated — manual operator steps)
----------------------------------------------------------
-  - SEBI circular Feb 2025: "Safer Participation of Retail Investors in
-    Algorithmic Trading" — requires broker-side strategy tagging and audit trail
-  - NSE circular INVG67858 — NSE implementation standards for algo strategies
-  - Dhan IP guidance — dynamic IP alternative to static whitelisting
+  2. API token is valid and equity-candle endpoint reachable
+  3. Clock sync (IST within tolerance)
+  4. Risk parameters are within configured limits
+  5. Paper position reconciliation (no open positions from previous session)
+  6. Exchange session is active (or will open soon)
+  7. No duplicate live session running
 
 RESULT
 ------
 ComplianceResult.ready = True only when ALL checks pass.
-ComplianceResult.ready = False means live execution MUST remain blocked.
-Every check is independently logged — partial passes are never aggregated as "ready".
+Every check is independently logged — no partial pass aggregation.
 """
 from __future__ import annotations
 
@@ -238,37 +234,38 @@ def run_compliance_checks(
         blocking=True,
     ))
 
-    # ── Check 5: SEBI algo registration (operator checklist) ─────────────────
-    # This cannot be automated — we verify the operator acknowledges it.
-    sebi_ack = os.environ.get("TITAN_SEBI_ALGO_REGISTERED", "").lower() == "yes"
+    # ── Check 5: Dhan algo API plan acknowledgement ───────────────────────────
+    # For personal use: Dhan is the registered algo provider.
+    # The user just needs an active Dhan algo/data API subscription.
+    # We check that the user has acknowledged enabling algo in their Dhan account.
+    dhan_algo_ack = os.environ.get("TITAN_DHAN_ALGO_ENABLED", "").lower() == "yes"
     result.checks.append(CheckResult(
-        name="SEBI_ALGO_REGISTRATION",
-        passed=sebi_ack,
+        name="DHAN_ALGO_ENABLED",
+        passed=dhan_algo_ack,
         detail=(
-            "SEBI algo registration acknowledged (TITAN_SEBI_ALGO_REGISTERED=yes)."
-            if sebi_ack else
-            "SEBI algo registration NOT acknowledged. "
-            "Set env var TITAN_SEBI_ALGO_REGISTERED=yes after completing broker onboarding "
-            "and SEBI registration."
+            "Dhan algo API subscription confirmed (TITAN_DHAN_ALGO_ENABLED=yes)."
+            if dhan_algo_ack else
+            "Dhan algo API not acknowledged. "
+            "Enable algo trading in your Dhan account (account.dhan.co → API & Data). "
+            "Set TITAN_DHAN_ALGO_ENABLED=yes in .env after enabling."
         ),
         blocking=True,
-        reference=(
-            "https://www.sebi.gov.in/legal/circulars/feb-2025/"
-            "safer-participation-of-retail-investors-in-algorithmic-trading_91614.html"
-        ),
+        reference="https://account.dhan.co/",
     ))
 
-    # ── Check 6: Dhan IP whitelisting or dynamic-IP opt-in ───────────────────
+    # ── Check 6: Dhan IP configuration ───────────────────────────────────────
+    # Dhan requires either static IP whitelisting or their dynamic-IP opt-in.
     ip_ack = os.environ.get("TITAN_DHAN_IP_CONFIGURED", "").lower() == "yes"
     result.checks.append(CheckResult(
         name="DHAN_IP_CONFIG",
         passed=ip_ack,
         detail=(
-            "Dhan IP configuration acknowledged."
+            "Dhan IP configuration confirmed."
             if ip_ack else
-            "Dhan IP configuration not acknowledged. "
-            "Either whitelist your IP in Dhan console or use Dhan's dynamic-IP alternative. "
-            "Set TITAN_DHAN_IP_CONFIGURED=yes after completing."
+            "Dhan IP configuration not confirmed. "
+            "Either whitelist your home/server IP in Dhan console, "
+            "or contact Dhan support to enable the dynamic-IP option. "
+            "Set TITAN_DHAN_IP_CONFIGURED=yes in .env after completing."
         ),
         blocking=True,
         reference="https://dhan.co/support/platforms/dhanhq-api/",

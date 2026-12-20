@@ -173,12 +173,12 @@ class TestComplianceChecker:
         auth_check = next(c for c in result.checks if c.name == "DHAN_AUTH")
         assert not auth_check.passed
 
-    def test_auth_pass_still_blocked_without_sebi(self):
-        """Even with auth OK, missing SEBI ack keeps live locked."""
+    def test_auth_pass_still_blocked_without_dhan_algo(self):
+        """Even with auth OK, missing Dhan algo ack keeps live locked."""
         from quantedge.titan_compliance import run_compliance_checks
         with tempfile.TemporaryDirectory() as tmp:
             with patch.dict(os.environ, {
-                "TITAN_SEBI_ALGO_REGISTERED": "no",
+                "TITAN_DHAN_ALGO_ENABLED": "no",
                 "TITAN_DHAN_IP_CONFIGURED": "no",
             }):
                 result = run_compliance_checks(
@@ -186,8 +186,8 @@ class TestComplianceChecker:
                     MagicMock(paper_max_risk_rs=1000.0, max_daily_loss_rs=5000.0),
                     Path(tmp),
                 )
-        sebi_check = next(c for c in result.checks if c.name == "SEBI_ALGO_REGISTRATION")
-        assert not sebi_check.passed
+        algo_check = next(c for c in result.checks if c.name == "DHAN_ALGO_ENABLED")
+        assert not algo_check.passed
         assert not result.ready
 
     def test_all_acks_still_needs_session(self):
@@ -217,7 +217,7 @@ class TestComplianceChecker:
             )
         summary = result.summary()
         assert "DHAN_AUTH" in summary
-        assert "SEBI" in summary
+        assert "DHAN_ALGO" in summary
         assert "CLOCK" in summary
 
     def test_n_passed_plus_n_failed_equals_total(self):
