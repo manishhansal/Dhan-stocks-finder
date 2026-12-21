@@ -1103,6 +1103,10 @@ class Handler(BaseHTTPRequestHandler):
             catalog = _read_json(BACKTEST_ROOT / "catalog.json") or {"runs": []}
             self._send_json(200, catalog)
 
+        # ── Research comparison view (multi-strategy) ─────────────────────────
+        elif endpoint == "research" or endpoint.startswith("research/"):
+            self._handle_research(params, out)
+
         # ── Backtest run detail ───────────────────────────────────────────────
         elif endpoint.startswith("backtest/runs/"):
             run_id = endpoint.split("/", 2)[-1]
@@ -1304,8 +1308,6 @@ class Handler(BaseHTTPRequestHandler):
             "as_of": data.get("as_of"),
             "execution_scope": "PAPER_ONLY",
         })
-
-    def log_message(self, *args) -> None:  # keep the terminal quiet
         pass
 
     def _handle_most_active_options(self) -> None:
