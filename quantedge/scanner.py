@@ -251,8 +251,35 @@ def main(argv: list[str] | None = None) -> int:
                     help="backtest start date YYYY-MM-DD (default: 1 year ago)")
     ap.add_argument("--to", dest="to_date", default=None,
                     help="backtest end date YYYY-MM-DD (default: latest completed session)")
-    ap.add_argument("--run-label", dest="run_label", default="A", choices=["A", "B"],
-                    help="backtest run label for A/B comparison (default: A)")
+    ap.add_argument("--run-label", dest="run_label", default="A",
+                    help="backtest run label (default: A)")
+    ap.add_argument(
+        "--strategy",
+        dest="strategy",
+        default=None,
+        help=(
+            "Comma-separated strategy IDs to evaluate: "
+            "T0,T1,T2,T12,T1_30_PROTECTED,ORB,BAND,T_ORB "
+            "(default: T0 only via standard backtest)"
+        ),
+    )
+    ap.add_argument(
+        "--research-plan",
+        dest="research_plan",
+        default=None,
+        metavar="PLAN_JSON",
+        help="Path to a frozen research-plan JSON (created by --walk-forward)",
+    )
+    ap.add_argument(
+        "--walk-forward",
+        action="store_true",
+        help="Run rolling-window walk-forward validation after the backtest",
+    )
+    ap.add_argument(
+        "--shadow-only",
+        action="store_true",
+        help="Run in read-only shadow mode (no paper entries, no ledger writes)",
+    )
     ap.add_argument("--compliance-check", action="store_true",
                     help="Run SEBI/Dhan pre-flight compliance checks and print a report")
     ap.add_argument("--rehearsal", action="store_true",
@@ -327,26 +354,89 @@ def main(argv: list[str] | None = None) -> int:
         from_date = date.fromisoformat(a.from_date) if a.from_date else (to_date - timedelta(days=366))
         stock_only = getattr(a, "stock_only", False)
         offline = getattr(a, "offline", False)
+        strategy_arg = getattr(a, "strategy", None)
+        walk_fwd = getattr(a, "walk_forward", False)
+        research_plan_path = getattr(a, "research_plan", None)
         OUT_DIR.mkdir(parents=True, exist_ok=True)
-        # In offline mode use the existing client (or a mock if no credentials)
+
+        # In offline mode use a no-op client that returns empty frames.
+        # The backtest will report zero coverage and exit non-zero — correct
+        # behavior when no cached data is available.
         bt_client = client
         if offline:
-            # Offline: use a no-op client that returns empty frames without network calls.
-            # The backtest will report zero coverage and exit non-zero — this is correct
-            # behavior when no cached data is available.
             class _OfflineClient:
                 def intraday(self, *a, **kw):
                     import pandas as pd
                     return pd.DataFrame()
             bt_client = _OfflineClient()
-            print("[TITAN Backtest] Offline mode: no live API calls. Use cached data directory for real results.", flush=True)
-        return _run_titan_backtest(bt_client, cfg, from_date, to_date, OUT_DIR,
-                                   run_label=getattr(a, "run_label", "A"),
-                                   stock_only=stock_only)
+            print(
+                "[TITAN Backtest] Offline mode: no live API calls. "
+                "Supply a data cache for real results.",
+                flush=True,
+            )
+
+        # Multi-strategy run
+        if strategy_arg and "," in strategy_arg or (
+            strategy_arg and strategy_arg not in ("A", "B", "T0")
+        ):
+            strategies = [s.strip() for s in strategy_arg.split(",") if s.strip()]
+            from .research_strategies import (
+                run_multi_strategy_backtest, KNOWN_STRATEGIES,
+            )
+            invalid = [s for s in strategies if s not in KNOWN_STRATEGIES]
+            if invalid:
+                print(f"Unknown strategies: {invalid}. Valid: {KNOWN_STRATEGIES}",
+                      file=sys.stderr)
+                return 1
+            # Also create/load research plan
+            plan_path = Path(research_plan_path) if research_plan_path else OUT_DIR / "research-plan.json"
+            from .walk_forward import load_or_create_plan
+            plan = load_or_create_plan(plan_path, notes="Created by CLI on first run")
+            print(f"[Research] Plan version: {plan.version}  ({plan_path})", flush=True)
+            rc = run_multi_strategy_backtest(
+                bt_client, cfg, from_date, to_date, OUT_DIR,
+                strategies=strategies,
+                run_label=getattr(a, "run_label", "comparison"),
+                offline=offline,
+            )
+            if rc == 0 and walk_fwd:
+                # Walk-forward on paths CSV
+                run_dir_glob = sorted(
+                    (OUT_DIR / "backtesting").glob(f"multi_{a.run_label}_*/candidate_paths.csv")
+                )
+                if run_dir_glob:
+                    paths_df = pd.read_csv(run_dir_glob[-1])
+                    from .walk_forward import WalkForwardEngine
+                    engine = WalkForwardEngine(plan=plan, paths_df=paths_df)
+                    results = engine.run(from_date, to_date)
+                    wf_dir = run_dir_glob[-1].parent
+                    engine.to_csv(wf_dir)
+                    summary = engine.summary()
+                    print("\n--- Walk-Forward Summary ---")
+                    for row in summary.get("rules", []):
+                        print(f"  {row['rule']:20s}  "
+                              f"windows={row['n_windows']}  "
+                              f"positive={row['n_positive_windows']}  "
+                              f"mean_net={row['mean_net_bps']:+.2f}bps  "
+                              f"{row['verdict']}")
+            return rc
+
+        # Single-strategy T0 (default) or run_label A/B
+        return _run_titan_backtest(
+            bt_client, cfg, from_date, to_date, OUT_DIR,
+            run_label=getattr(a, "run_label", "A"),
+            stock_only=stock_only,
+        )
 
     # ── TITAN auto service loop ───────────────────────────────────────────────
     if a.auto or a.titan_mode != "off":
-        if a.titan_mode == "off":
+        # Shadow-only mode: read-only scan with research plan — no paper entries
+        if getattr(a, "shadow_only", False) or a.titan_mode == "review":
+            shadow_mode = "review"
+        else:
+            shadow_mode = a.titan_mode
+
+        if shadow_mode == "off":
             print("No titan-mode set. Use --titan-mode paper or --titan-mode review.", file=sys.stderr)
             return 2
 
@@ -386,7 +476,7 @@ def main(argv: list[str] | None = None) -> int:
                     universe=universe,
                     cfg=cfg,
                     out_dir=OUT_DIR,
-                    mode=a.titan_mode,
+                    mode=shadow_mode,
                     notify=notify if a.notify else None,
                 )
                 if rc:
