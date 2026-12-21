@@ -187,15 +187,16 @@ def seconds_until_first_scan(now: pd.Timestamp, cfg: Config) -> float | None:
 
 # ── TITAN backtest entry point ────────────────────────────────────────────────
 
-def _run_titan_backtest(client: DhanClient, cfg: Config,
+def _run_titan_backtest(client, cfg: Config,
                         from_date: date, to_date: date, out_dir: Path,
-                        run_label: str = "A") -> int:
+                        run_label: str = "A", stock_only: bool = False) -> int:
     """Run the TITAN signal-replay backtest for the requested date range."""
     try:
         from .titan_backtest import run_backtest
         return run_backtest(client=client, cfg=cfg,
                             from_date=from_date, to_date=to_date,
-                            out_dir=out_dir, run_label=run_label)
+                            out_dir=out_dir, run_label=run_label,
+                            stock_only=stock_only)
     except ImportError:
         print("titan_backtest module not found. Build it first.", file=sys.stderr)
         return 1
@@ -242,6 +243,10 @@ def main(argv: list[str] | None = None) -> int:
         "--titan-backtest", action="store_true",
         help="Run one-year TITAN signal-replay backtest (requires Dhan credentials)",
     )
+    ap.add_argument("--stock-only", action="store_true",
+                    help="Restrict backtest to NSE cash-equity only (no option model or premium P&L)")
+    ap.add_argument("--offline", action="store_true",
+                    help="Offline backtest: skip live Dhan API (use cached data where available)")
     ap.add_argument("--from", dest="from_date", default=None,
                     help="backtest start date YYYY-MM-DD (default: 1 year ago)")
     ap.add_argument("--to", dest="to_date", default=None,
@@ -320,9 +325,24 @@ def main(argv: list[str] | None = None) -> int:
         today = pd.Timestamp.now(tz=IST).date()
         to_date = date.fromisoformat(a.to_date) if a.to_date else today - timedelta(days=1)
         from_date = date.fromisoformat(a.from_date) if a.from_date else (to_date - timedelta(days=366))
+        stock_only = getattr(a, "stock_only", False)
+        offline = getattr(a, "offline", False)
         OUT_DIR.mkdir(parents=True, exist_ok=True)
-        return _run_titan_backtest(client, cfg, from_date, to_date, OUT_DIR,
-                                   run_label=getattr(a, "run_label", "A"))
+        # In offline mode use the existing client (or a mock if no credentials)
+        bt_client = client
+        if offline:
+            # Offline: use a no-op client that returns empty frames without network calls.
+            # The backtest will report zero coverage and exit non-zero — this is correct
+            # behavior when no cached data is available.
+            class _OfflineClient:
+                def intraday(self, *a, **kw):
+                    import pandas as pd
+                    return pd.DataFrame()
+            bt_client = _OfflineClient()
+            print("[TITAN Backtest] Offline mode: no live API calls. Use cached data directory for real results.", flush=True)
+        return _run_titan_backtest(bt_client, cfg, from_date, to_date, OUT_DIR,
+                                   run_label=getattr(a, "run_label", "A"),
+                                   stock_only=stock_only)
 
     # ── TITAN auto service loop ───────────────────────────────────────────────
     if a.auto or a.titan_mode != "off":

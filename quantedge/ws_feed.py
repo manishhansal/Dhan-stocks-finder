@@ -244,13 +244,16 @@ class DhanFeed:
         return self.feed_state(stale_s) == FeedState.LIVE
 
     def snapshot(self) -> dict[str, dict[str, dict]]:
-        """Return a shallow copy of the current quote data.
+        """Return a deep copy of the current quote data so published snapshots are immutable.
 
         Format is identical to DhanClient.quote():
             {"NSE_FNO": {"12345": {"last_price": ..., "ohlc": {...}, ...}}}
         """
         with self._lock:
-            return {seg: dict(sids) for seg, sids in self._data.items()}
+            return {
+                seg: {sid: dict(quote) for sid, quote in sids.items()}
+                for seg, sids in self._data.items()
+            }
 
     def add_subscriptions(self, instruments: Iterable[tuple[str, str]]) -> None:
         """Thread-safe: subscribe to additional (segment, security_id) pairs."""
@@ -454,24 +457,24 @@ class DhanFeed:
             struct.unpack('<BHBIfHIfIIIIIIffff100s', data[:162])
 
         # Parse best bid and ask from the 100-byte depth block.
-        # Layout (Dhan v2): 5 × (price:f 4B, qty:I 4B) bids, then 5 × (price:f, qty:I) asks.
-        # Best bid = first pair at offset 0; best ask = first ask pair at offset 40.
+        # Layout (DhanHQ v2): five interleaved 20-byte levels, each formatted as
+        # <IIHHff> = bid_qty:uint32, ask_qty:uint32, (2 unused uint16), bid_px:float, ask_px:float
+        # Best bid = first level at offset 0.
         bid_px: float = 0.0
         ask_px: float = 0.0
         bid_qty: int = 0
         ask_qty: int = 0
         try:
-            if len(_depth) >= 44:
-                bid_px_raw, bid_qty_raw = struct.unpack_from('<fI', _depth, 0)
-                ask_px_raw, ask_qty_raw = struct.unpack_from('<fI', _depth, 40)
-                # Only accept positive, non-NaN values
+            if len(_depth) >= 20:
                 import math as _m
-                if bid_px_raw > 0 and _m.isfinite(bid_px_raw):
-                    bid_px = float(f"{bid_px_raw:.2f}")
-                    bid_qty = int(bid_qty_raw)
-                if ask_px_raw > 0 and _m.isfinite(ask_px_raw):
-                    ask_px = float(f"{ask_px_raw:.2f}")
-                    ask_qty = int(ask_qty_raw)
+                bid_q_raw, ask_q_raw, _h1, _h2, bid_p_raw, ask_p_raw = \
+                    struct.unpack_from('<IIHHff', _depth, 0)
+                if bid_p_raw > 0 and _m.isfinite(bid_p_raw):
+                    bid_px = float(f"{bid_p_raw:.2f}")
+                    bid_qty = int(bid_q_raw)
+                if ask_p_raw > 0 and _m.isfinite(ask_p_raw):
+                    ask_px = float(f"{ask_p_raw:.2f}")
+                    ask_qty = int(ask_q_raw)
         except Exception:
             pass
 

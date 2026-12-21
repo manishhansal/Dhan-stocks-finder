@@ -270,11 +270,47 @@ class TitanPaperBook:
                     sid = evt.get("setup_id", "")
                     if evt.get("event") == "OPEN" and evt.get("session") == str(self.session_date):
                         self._consumed_setup_ids.add(sid)
-                    elif evt.get("event") == "CLOSE":
+                        # Restore open position from journal so open_count() / risk totals
+                        # survive a process restart.
+                        pos = self._restore_position(evt)
+                        if pos is not None:
+                            self._open_positions[sid] = pos
+                    elif evt.get("event") == "CLOSE" and evt.get("session") == str(self.session_date):
+                        # Only count losses for today's session — prior days must not lock today.
                         self._daily_realized_pnl_rs += float(evt.get("realized_pnl_rs") or 0)
                         self._consumed_setup_ids.add(sid)
+                        # Remove from open positions if it was opened then closed this session.
+                        self._open_positions.pop(sid, None)
         except Exception as e:
             log.warning("TITAN paper book load error: %s", e)
+
+    @staticmethod
+    def _restore_position(evt: dict) -> "TitanPaperPosition | None":
+        """Reconstruct a TitanPaperPosition from a persisted OPEN journal event."""
+        try:
+            entry_time = pd.Timestamp(evt["entry_time"])
+            return TitanPaperPosition(
+                setup_id=evt["setup_id"],
+                underlying_symbol=evt["underlying_symbol"],
+                underlying_id=evt["underlying_id"],
+                side=evt["side"],
+                option_type=evt["option_type"],
+                option_security_id=evt["option_security_id"],
+                expiry=evt["expiry"],
+                strike=float(evt["strike"]),
+                lot_size=int(evt["lot_size"]),
+                n_lots=int(evt["n_lots"]),
+                entry_ask=float(evt["entry_ask"]),
+                entry_fill=float(evt["entry_fill"]),
+                entry_time=entry_time,
+                planned_stop_premium=float(evt["planned_stop_premium"]),
+                planned_target_premium=float(evt["planned_target_premium"]),
+                initial_risk_rs=float(evt["initial_risk_rs"]),
+                planned_net_risk_rs=float(evt["planned_net_risk_rs"]),
+            )
+        except Exception as e:
+            log.warning("TitanPaperBook: failed to restore position from journal: %s", e)
+            return None
 
     def _append_event(self, event: dict) -> None:
         """Atomically append one event to the journal."""

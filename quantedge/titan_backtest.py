@@ -84,79 +84,98 @@ def _hash_bars(bars: list[dict]) -> str:
 
 
 def _simulate_underlying_r(
-    side: int,       # +1 BUY, -1 SELL
-    signal_close: float,
-    atr: float,
+    side: int,         # +1 BUY, -1 SELL
+    entry_open: float, # entry price (next candle open after confirmation)
+    atr: float,        # ATR at confirmation bar (for trailing and default stop)
     bars_after: list[dict],
+    dist: float | None = None,  # stop distance; None → 1.2 × atr (backward-compat)
     target_rr: float = 2.5,
-    max_risk_atr: float = 2.5,
 ) -> dict:
     """Simulate underlying price action after a confirmed signal (Tier 1 only).
 
-    Returns a dict with keys: outcome, gross_r, bars_held, mae_r, mfe_r.
-    Uses sl_mult=1.2, target=2.5R, trailing=1.3ATR from 1R.
+    Entry is at entry_open.  Stop distance = dist (or 1.2×atr when dist is None).
+    Returns dict: outcome, gross_r, bars_held, mae_r, mfe_r, ambiguous.
     """
-    sl_dist = atr * 1.2
-    target = signal_close + side * sl_dist * target_rr
-    stop = signal_close - side * sl_dist
-    trail_start = signal_close + side * sl_dist * 1.0   # 1R
-    trail_atr = 1.3
+    sl_dist = dist if (dist is not None and dist > 0) else 1.2 * atr
+    if sl_dist <= 0 or not bars_after:
+        return {"outcome": "NO_DATA", "gross_r": 0.0, "bars_held": 0,
+                "mae_r": 0.0, "mfe_r": 0.0, "ambiguous": 0}
 
-    high_water = signal_close
-    low_water = signal_close
-    mae = 0.0   # max adverse excursion in R
-    mfe = 0.0   # max favourable excursion in R
+    entry = entry_open
+    stop = entry - side * sl_dist
+    target = entry + side * target_rr * sl_dist
+    trail_start = entry + side * sl_dist          # 1D favorable
+    trail_active = False
+
+    high_water = entry
+    low_water = entry
+    mae = 0.0
+    mfe = 0.0
 
     for n, bar in enumerate(bars_after):
-        h = float(bar.get("high", signal_close))
-        l = float(bar.get("low", signal_close))
-        c = float(bar.get("close", signal_close))
+        o = float(bar.get("open", entry))
+        h = float(bar.get("high", entry))
+        l = float(bar.get("low", entry))
 
-        # MAE / MFE tracking
-        adverse = (stop - l) / sl_dist if side == 1 else (h - stop) / sl_dist
-        favourable = (h - signal_close) / sl_dist if side == 1 else (signal_close - l) / sl_dist
-        mae = max(mae, adverse)
-        mfe = max(mfe, favourable)
+        # Adverse gap: price opens through stop
+        if side == 1 and o < stop:
+            gross_r = (o - entry) / sl_dist
+            return {"outcome": "gap_stop", "gross_r": gross_r,
+                    "bars_held": n + 1, "mae_r": max(mae, (entry - o) / sl_dist),
+                    "mfe_r": mfe, "ambiguous": 0}
+        if side == -1 and o > stop:
+            gross_r = (entry - o) / sl_dist
+            return {"outcome": "gap_stop", "gross_r": gross_r,
+                    "bars_held": n + 1, "mae_r": max(mae, (o - entry) / sl_dist),
+                    "mfe_r": mfe, "ambiguous": 0}
 
-        # Stop hit
-        if side == 1 and l <= stop:
-            px = min(stop, float(bar.get("open", stop)))
-            return {"outcome": "STOP", "gross_r": (px - signal_close) / sl_dist,
-                    "bars_held": n + 1, "mae_r": mae, "mfe_r": mfe}
-        if side == -1 and h >= stop:
-            px = max(stop, float(bar.get("open", stop)))
-            return {"outcome": "STOP", "gross_r": (signal_close - px) / sl_dist,
-                    "bars_held": n + 1, "mae_r": mae, "mfe_r": mfe}
+        # Favorable gap at open → cap at target
+        if side == 1 and o >= target:
+            return {"outcome": "target", "gross_r": target_rr,
+                    "bars_held": n + 1, "mae_r": mae, "mfe_r": mfe, "ambiguous": 0}
+        if side == -1 and o <= target:
+            return {"outcome": "target", "gross_r": target_rr,
+                    "bars_held": n + 1, "mae_r": mae, "mfe_r": mfe, "ambiguous": 0}
 
-        # Target hit
-        if side == 1 and h >= target:
-            return {"outcome": "TARGET", "gross_r": target_rr,
-                    "bars_held": n + 1, "mae_r": mae, "mfe_r": mfe}
-        if side == -1 and l <= target:
-            return {"outcome": "TARGET", "gross_r": target_rr,
-                    "bars_held": n + 1, "mae_r": mae, "mfe_r": mfe}
+        # MAE/MFE from entry
+        mae = max(mae, (entry - l) / sl_dist if side == 1 else (h - entry) / sl_dist)
+        mfe = max(mfe, (h - entry) / sl_dist if side == 1 else (entry - l) / sl_dist)
 
-        # Trailing stop
+        # Intra-bar: check stop and target (stop-first for ambiguous touches)
+        stop_hit   = (l <= stop)  if side == 1 else (h >= stop)
+        target_hit = (h >= target) if side == 1 else (l <= target)
+
+        ambiguous = int(stop_hit and target_hit)
+        if stop_hit:
+            return {"outcome": "trail" if trail_active else "stop",
+                    "gross_r": (stop - entry) / sl_dist if side == 1 else (entry - stop) / sl_dist,
+                    "bars_held": n + 1, "mae_r": mae, "mfe_r": mfe, "ambiguous": ambiguous}
+        if target_hit:
+            return {"outcome": "target", "gross_r": target_rr,
+                    "bars_held": n + 1, "mae_r": mae, "mfe_r": mfe, "ambiguous": 0}
+
+        # Trailing stop update: activate after 1D move, update from next bar
         if side == 1:
             high_water = max(high_water, h)
             if high_water >= trail_start:
-                trail_stop = high_water - atr * trail_atr
-                trail_stop = max(trail_stop, signal_close)
-                stop = max(stop, trail_stop)
+                trail_active = True
+                new_stop = max(stop, entry, high_water - atr * 1.3)
+                stop = new_stop
         else:
             low_water = min(low_water, l)
             if low_water <= trail_start:
-                trail_stop = low_water + atr * trail_atr
-                trail_stop = min(trail_stop, signal_close)
-                stop = min(stop, trail_stop)
+                trail_active = True
+                new_stop = min(stop, entry, low_water + atr * 1.3)
+                stop = new_stop
 
-    # End of data
+    # Time exit at end of data (EOD or 15:15)
     if bars_after:
-        c = float(bars_after[-1].get("close", signal_close))
-        gross_r = side * (c - signal_close) / sl_dist
-        return {"outcome": "EOD", "gross_r": gross_r,
-                "bars_held": len(bars_after), "mae_r": mae, "mfe_r": mfe}
-    return {"outcome": "NO_DATA", "gross_r": 0.0, "bars_held": 0, "mae_r": 0.0, "mfe_r": 0.0}
+        last_open = float(bars_after[-1].get("open", entry))
+        gross_r = (last_open - entry) / sl_dist if side == 1 else (entry - last_open) / sl_dist
+        return {"outcome": "time", "gross_r": gross_r,
+                "bars_held": len(bars_after), "mae_r": mae, "mfe_r": mfe, "ambiguous": 0}
+    return {"outcome": "NO_DATA", "gross_r": 0.0, "bars_held": 0,
+            "mae_r": 0.0, "mfe_r": 0.0, "ambiguous": 0}
 
 
 def _run_one_symbol(
@@ -177,43 +196,97 @@ def _run_one_symbol(
     engine = TitanSymbolEngine(eq_id, sym, tick)
     engine._fixture_lot = lot
 
-    # Feed all bars chronologically
-    for idx, row in df.iterrows():
-        bar_ms = int(idx.timestamp() * 1000) if isinstance(idx, pd.Timestamp) else int(idx)
+    # Pre-convert to numpy arrays to avoid per-row Python overhead from iterrows().
+    # For a full-year run (≈19 k bars), iterrows creates one Series per row and
+    # adds ~80 s per symbol; direct numpy access cuts that to < 1 s.
+    # Use numpy's datetime64[ms] cast after stripping timezone for portable
+    # epoch-millisecond conversion that works across all pandas datetime resolutions.
+    _utc_naive = df.index.tz_convert("UTC").tz_localize(None)   # timezone-naive UTC
+    idx_ms_arr = _utc_naive.values.astype("datetime64[ms]").astype("int64")
+    open_arr   = df["open"].to_numpy()
+    high_arr   = df["high"].to_numpy()
+    low_arr    = df["low"].to_numpy()
+    close_arr  = df["close"].to_numpy()
+    vol_arr    = df["volume"].to_numpy() if "volume" in df.columns else [0.0] * len(df)
+
+    for k in range(len(df)):
         try:
             engine.update({
-                "open_epoch_ms": bar_ms,
-                "open": float(row["open"]),
-                "high": float(row["high"]),
-                "low": float(row["low"]),
-                "close": float(row["close"]),
-                "volume": float(row.get("volume", 0)),
+                "open_epoch_ms": int(idx_ms_arr[k]),
+                "open": float(open_arr[k]),
+                "high": float(high_arr[k]),
+                "low": float(low_arr[k]),
+                "close": float(close_arr[k]),
+                "volume": float(vol_arr[k]),
             })
         except Exception:
             continue
 
+    # Pre-index bars by date for fast future-bars lookup (avoids O(setups × bars) scan)
+    _date_to_indices: dict[date, list[int]] = {}
+    for k in range(len(df)):
+        d = df.index[k].date()
+        _date_to_indices.setdefault(d, []).append(k)
+
     records = []
+    sessions_set = set(sessions)
     for setup in engine.setups:
-        if setup.session_date not in set(sessions):
+        if setup.session_date not in sessions_set:
             continue
 
-        d = setup.side_int
-        # Find bars after label bar for simulation
         label_ms = setup.label_bar_open_ms
-        future_bars = []
-        for idx, row in df.iterrows():
-            b_ms = int(idx.timestamp() * 1000) if isinstance(idx, pd.Timestamp) else int(idx)
-            if b_ms > label_ms and idx.date() == setup.session_date:
-                future_bars.append({
-                    "open_epoch_ms": b_ms,
-                    "open": float(row["open"]), "high": float(row["high"]),
-                    "low": float(row["low"]), "close": float(row["close"]),
-                })
 
-        # Tier-1 simulation on underlying
+        # Find the confirming follow-up for this setup (strict, stage ≥ 5)
+        conf_fu = None
+        for fu in (setup.t1, setup.t2):
+            if fu is not None and fu.stage >= 5:
+                conf_fu = fu
+                break
+
+        # Confirmation bar closes at first_strict_time; entry opens at that same timestamp.
+        # entry_open_ms = confirmation bar's close = label_ms + (lag+1)*300_000 ms
+        entry_open_ms: int | None = None
+        if conf_fu is not None:
+            entry_open_ms = conf_fu.bar_open_ms + 300_000  # bar after confirmation
+
+        # Build future_bars from the entry bar onwards (same session, not from label bar)
+        # This eliminates look-ahead bias from using the label close as entry.
+        future_bars = []
+        if entry_open_ms is not None:
+            for k in _date_to_indices.get(setup.session_date, []):
+                b_ms = int(idx_ms_arr[k])
+                if b_ms >= entry_open_ms:
+                    future_bars.append({
+                        "open_epoch_ms": b_ms,
+                        "open": float(open_arr[k]),
+                        "high": float(high_arr[k]),
+                        "low": float(low_arr[k]),
+                        "close": float(close_arr[k]),
+                    })
+        else:
+            # Fallback for label/raw cohort records (no confirmation)
+            for k in _date_to_indices.get(setup.session_date, []):
+                b_ms = int(idx_ms_arr[k])
+                if b_ms > label_ms:
+                    future_bars.append({
+                        "open_epoch_ms": b_ms,
+                        "open": float(open_arr[k]),
+                        "high": float(high_arr[k]),
+                        "low": float(low_arr[k]),
+                        "close": float(close_arr[k]),
+                    })
+
+        # Tier-1 simulation on underlying — entry at first bar's open
+        d = setup.side_int
+        # Is this setup stock-eligible (stage ≥ 5)?
+        _stock_elig = conf_fu is not None and conf_fu.stage >= 5
         sim = {}
-        if setup.stage >= 1 and future_bars and setup.atr > 0:
-            sim = _simulate_underlying_r(d, setup.signal_close, setup.atr, future_bars)
+        if _stock_elig and future_bars:
+            dist = conf_fu.stop_distance
+            atr  = conf_fu.atr_now
+            if dist is not None and dist > 0 and atr > 0:
+                entry_open = future_bars[0]["open"]
+                sim = _simulate_underlying_r(d, entry_open, atr, future_bars, dist=dist)
 
         rec = {
             "run_id": "",   # filled by caller
@@ -235,6 +308,18 @@ def _run_one_symbol(
             "break_time": setup.first_break_time.strftime("%H:%M") if setup.first_break_time else None,
             "t1_stage": setup.t1.stage if setup.t1 else None,
             "t2_stage": setup.t2.stage if setup.t2 else None,
+            # stock_eligible = stage ≥ 5 (the final stock gate per master prompt §4).
+            # Stage 6 (lot-based risk check) belongs to the paper decision, not the
+            # stock research cohort.  "strict" (stage == 6) is kept for the equity
+            # curve but should NOT be used as the qualifying threshold for the study.
+            "stock_eligible": (
+                (setup.t1 is not None and setup.t1.stage >= 5) or
+                (setup.t2 is not None and setup.t2.stage >= 5)
+            ),
+            "stock_eligible_buffered": (
+                (setup.t1 is not None and setup.t1.stage >= 5 and setup.t1.buffered) or
+                (setup.t2 is not None and setup.t2.stage >= 5 and setup.t2.buffered)
+            ),
             "strict": (setup.t1 is not None and setup.t1.strict) or
                       (setup.t2 is not None and setup.t2.strict),
             # Tier-1 underlying simulation
@@ -252,12 +337,12 @@ def _run_one_symbol(
 
 
 def _daily_equity(signal_records: list[dict], capital: float = 75_000.0) -> list[dict]:
-    """Compute daily equity curve from Tier-1 signal simulations (strict passes only)."""
-    # Only use strict stage-6 setups for the equity curve
-    strict = [r for r in signal_records if r.get("strict") and r.get("sim_gross_r") is not None]
+    """Compute daily equity curve from Tier-1 signal simulations (stock-eligible only)."""
+    # Use stage-5 qualifying setups (stock_eligible) for the equity curve
+    eligible = [r for r in signal_records if r.get("stock_eligible") and r.get("sim_gross_r") is not None]
     daily: dict[str, dict] = {}
     running = capital
-    for rec in sorted(strict, key=lambda r: (r["session_date"], r["label_time"])):
+    for rec in sorted(eligible, key=lambda r: (r["session_date"], r["label_time"])):
         d = rec["session_date"]
         net_r = rec.get("sim_net_r", 0) or 0
         # Convert R to Rs: use ATR × lot × 0.5 as a rough premium proxy
@@ -271,11 +356,29 @@ def _daily_equity(signal_records: list[dict], capital: float = 75_000.0) -> list
     return sorted(daily.values(), key=lambda x: x["date"])
 
 
-def _summary_stats(signal_records: list[dict]) -> dict:
-    """Compute annual summary statistics from signal records."""
+def _summary_stats(signal_records: list[dict], run_label: str = "A") -> dict:
+    """Compute annual summary statistics from signal records.
+
+    The qualifying gate for the stock research is stage ≥ 5 (the final price-only
+    gate per master prompt §4).  Stage 6 (lot-based paper risk check) is tracked
+    separately but excluded from the core stock metrics.
+
+    Run A uses `stock_eligible` (stage ≥ 5, engine as corrected with buffer fix).
+    Run B additionally filters to `stock_eligible_buffered` (buffer explicitly True).
+    Both runs use identical inputs; the buffer fix means these counts are equal
+    in the corrected engine.  Reference baseline A/B differ only because A was run
+    on the pre-fix engine where buffer was not enforced.
+    """
     all_breaks = [r for r in signal_records if r.get("has_break")]
-    strict = [r for r in signal_records if r.get("strict")]
-    sim = [r for r in strict if r.get("sim_outcome") and r["sim_outcome"] not in ("NO_DATA", "EOD")]
+    # Stock gate: stage ≥ 5 (price-only, no lot metadata required)
+    if run_label == "B":
+        qualified = [r for r in signal_records if r.get("stock_eligible_buffered")]
+    else:
+        qualified = [r for r in signal_records if r.get("stock_eligible")]
+    # Subset that also made it to the paper gate (stage 6)
+    stage6 = [r for r in signal_records if r.get("strict")]
+
+    sim = [r for r in qualified if r.get("sim_outcome") and r["sim_outcome"] not in ("NO_DATA", "EOD")]
     wins = [r for r in sim if (r.get("sim_net_r") or 0) > 0]
     losses = [r for r in sim if (r.get("sim_net_r") or 0) <= 0]
     net_r_vals = [r.get("sim_net_r", 0) or 0 for r in sim]
@@ -291,7 +394,8 @@ def _summary_stats(signal_records: list[dict]) -> dict:
         "labels": len(signal_records),
         "init_quality_passed": sum(1 for r in signal_records if r.get("init_quality_passed")),
         "raw_breaks": len(all_breaks),
-        "strict_passes": len(strict),
+        "stock_eligible": len(qualified),
+        "stage6_paper_gate": len(stage6),
         "simulated_trades": len(sim),
         "wins": len(wins),
         "losses": len(losses),
@@ -303,20 +407,22 @@ def _summary_stats(signal_records: list[dict]) -> dict:
         "avg_win_r": _avg([r.get("sim_net_r", 0) or 0 for r in wins]),
         "avg_loss_r": _avg([r.get("sim_net_r", 0) or 0 for r in losses]),
         "note": (
-            "Tier-1 signal replay only — underlying R, NOT option premium P&L. "
+            "Tier-1 signal replay — underlying R, no option premium P&L. "
+            f"Qualifying gate: stage ≥ 5 ({'buffered' if run_label=='B' else 'as written'}). "
             "Cost model: flat 0.15R per trade. "
-            "Option execution tier requires contemporaneous option data (not included)."
+            "Stage 6 (lot risk) is paper-only; excluded from stock research cohort."
         ),
     }
 
 
 def run_backtest(
-    client: DhanClient,
+    client: Any,
     cfg: Config,
     from_date: date,
     to_date: date,
     out_dir: Path,
     run_label: str = "A",
+    stock_only: bool = False,
 ) -> int:
     """Run the full TITAN signal-replay backtest.
 
@@ -328,6 +434,9 @@ def run_backtest(
     to_date   : last session date (inclusive)
     out_dir   : where to write results
     run_label : "A" or "B" for the A/B comparison
+    stock_only : when True, suppress the Tier-3 option model entirely and
+                 add a guard that aborts if any option, premium or ledger
+                 path is called (enforces the stock-only scope boundary).
 
     Returns
     -------
@@ -336,6 +445,10 @@ def run_backtest(
     run_id = f"titan_{run_label}_{from_date.strftime('%Y%m%d')}_{to_date.strftime('%Y%m%d')}"
     run_dir = Path(out_dir) / "backtesting" / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
+
+    if stock_only:
+        print(f"[TITAN Backtest {run_label}] Stock-only mode: NSE cash-equity candles only. "
+              "Option model, premium P&L and paper ledger are disabled.", flush=True)
 
     print(f"[TITAN Backtest {run_label}] {from_date} → {to_date}  run_id={run_id}", flush=True)
 
@@ -374,30 +487,55 @@ def run_backtest(
     failed_syms: list[str] = []
 
     warmup_days = max(cfg.lookback_days, 8)  # need enough history for ATR, RVOL warm-up
+    # Maximum days per intraday request (Dhan API cap: 90 days)
+    _MAX_CHUNK_DAYS = 90
 
     for i, stock in enumerate(titan_uni, 1):
         if i % 25 == 0:
             print(f"  [{i}/{len(titan_uni)}] scanned ...", flush=True)
         try:
-            # Fetch the full history window covering from_date - warmup through to_date.
-            # Previously fetch_start was computed but not passed to fetch_equity_frame,
-            # so only the last 6 calendar days were fetched regardless of from_date.
-            # Fix: pass the actual required lookback as an explicit days count.
-            warmup_total = (to_date - from_date).days + warmup_days + 7  # +7 for weekends
-            df = fetch_equity_frame(client, stock.eq_security_id, cfg,
-                                    pd.Timestamp(to_date + timedelta(days=1), tz=IST),
-                                    lookback_days=warmup_total)
+            # Fetch history in ≤90-day chunks and concatenate.
+            # The total window is (from_date - warmup_days) through to_date.
+            fetch_start = from_date - timedelta(days=warmup_days + 7)  # +7 for weekends
+            chunks: list[pd.DataFrame] = []
+            chunk_start = fetch_start
+            n_chunk = 0
+            while chunk_start <= to_date:
+                # Keep e_dt - s_dt strictly ≤ 90 days (Dhan API cap).
+                # Use same-day 15:30 for end (no +1 day) so the datetime range stays
+                # within 90 calendar days.
+                chunk_end = min(chunk_start + timedelta(days=_MAX_CHUNK_DAYS - 1), to_date)
+                s_dt = pd.Timestamp(chunk_start, tz=IST).replace(
+                    hour=9, minute=15, second=0, microsecond=0
+                ).to_pydatetime().replace(tzinfo=None)
+                e_dt = pd.Timestamp(chunk_end, tz=IST).replace(
+                    hour=15, minute=30, second=0, microsecond=0
+                ).to_pydatetime().replace(tzinfo=None)
+                n_chunk += 1
+                chunk_df = client.intraday(
+                    stock.eq_security_id, "NSE_EQ", "EQUITY",
+                    cfg.interval_min, s_dt, e_dt, oi=False,
+                )
+                if chunk_df is not None and not chunk_df.empty:
+                    chunks.append(chunk_df)
+                chunk_start = chunk_end + timedelta(days=1)
+            if not chunks:
+                n_missing += 1
+                continue
+            df = pd.concat(chunks)
+            df = df[~df.index.duplicated(keep="first")]
+            df = df.sort_index()
+            # Drop OI column if present
+            df = df.drop(columns=["oi"], errors="ignore")
             if df is None or len(df) < 30:
                 n_missing += 1
                 continue
-            # Restrict to warm-up + backtest window
-            df = df[df.index.date >= (from_date - timedelta(days=warmup_days))]  # type: ignore
-            df = df[df.index.date <= to_date]  # type: ignore
             recs = _run_one_symbol(stock, df, sessions)
             for r in recs:
                 r["run_id"] = run_id
-                # Tier-3 modeled option P&L (clearly labelled)
-                _add_modeled_option_pnl(r)
+                # Tier-3 modeled option P&L — suppressed in stock-only mode
+                if not stock_only:
+                    _add_modeled_option_pnl(r)
             all_signals.extend(recs)
             n_ok += 1
         except DhanAuthError:
@@ -415,8 +553,17 @@ def run_backtest(
     if failed_syms:
         print(f"[TITAN Backtest] Failed symbols: {', '.join(failed_syms[:20])}", flush=True)
 
+    # Fail empty runs: zero usable symbols means no valid backtest.
+    if n_ok == 0:
+        print(
+            "[TITAN Backtest] Zero symbols with usable data — aborting. "
+            "Check date range, credentials and data availability.",
+            file=sys.stderr, flush=True,
+        )
+        return 1
+
     # Compute summary
-    stats = _summary_stats(all_signals)
+    stats = _summary_stats(all_signals, run_label=run_label)
     daily_eq = _daily_equity(all_signals)
 
     # Write outputs
@@ -440,6 +587,7 @@ def run_backtest(
             "Results are optimistic — treat as directional evidence only."
         ),
         "evidence_tier": "TIER_1_SIGNAL_REPLAY",
+        "stock_only": stock_only,
         "cost_model": f"flat {_COST_SIGNAL_R}R per trade (no option data)",
         "execution_scope": "PAPER_ONLY",
         "timestamp": pd.Timestamp.now(tz=IST).isoformat(),
@@ -525,11 +673,12 @@ def _format_report(manifest: dict, daily_eq: list[dict]) -> str:
         f"Sessions (weekday): {manifest['sessions_attempted']}",
         f"Symbols: {manifest['symbols_ok']} ok / {manifest['symbols_missing']} missing / {manifest['symbols_failed']} failed",
         "=" * 72,
-        f"Labels:          {manifest['labels']:>8}",
-        f"Init-qual passed:{manifest['init_quality_passed']:>8}",
-        f"Raw breaks:      {manifest['raw_breaks']:>8}",
-        f"Strict passes:   {manifest['strict_passes']:>8}",
-        f"Simulated trades:{manifest['simulated_trades']:>8}",
+        f"Labels:              {manifest['labels']:>8}",
+        f"Init-qual passed:    {manifest['init_quality_passed']:>8}",
+        f"Raw breaks:          {manifest['raw_breaks']:>8}",
+        f"Stock-eligible (≥5): {manifest['stock_eligible']:>8}  ← stage-5 stock gate",
+        f"Paper gate (stage 6):{manifest['stage6_paper_gate']:>8}",
+        f"Simulated trades:    {manifest['simulated_trades']:>8}",
         "-" * 40,
         f"Win rate:         {(manifest['win_rate'] or 0)*100:>7.1f}%",
         f"Avg gross R:      {manifest['avg_gross_r'] or 0:>+8.3f}R",

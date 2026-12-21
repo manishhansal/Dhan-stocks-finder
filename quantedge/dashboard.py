@@ -1209,10 +1209,24 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         # Apply filters
-        session_filter = params.get("session")
-        symbol_filter = params.get("symbol", "").upper()
-        side_filter = params.get("side", "").upper()
-        stage_min = int(params.get("stage_min", -1))
+        # parse_qs returns values as lists; extract first element for all scalar params.
+        def _first(key: str, default: str = "") -> str:
+            val = params.get(key, default)
+            if isinstance(val, list):
+                return val[0] if val else default
+            return val if val is not None else default
+
+        session_filter = _first("session")
+        symbol_filter = _first("symbol").upper()
+        side_filter = _first("side").upper()
+        stage_min_str = _first("stage_min", "")
+        stage_min = -1
+        if stage_min_str:
+            try:
+                stage_min = int(stage_min_str)
+            except (ValueError, TypeError):
+                self._send_error(400, f"Invalid stage_min: {stage_min_str!r}")
+                return
 
         setups = data.get("setups", [])
 
@@ -1226,53 +1240,67 @@ class Handler(BaseHTTPRequestHandler):
         if stage_min > -1:
             setups = [s for s in setups if s.get("stage", -1) >= stage_min]
 
-        # Apply as-of filter (hide follow-ups after cutoff) if requested
-        asof = params.get("asof")
+        # Apply as-of filter (hide follow-ups after cutoff) if requested.
+        # An invalid asof value returns HTTP 400.
+        asof = _first("asof")
         if asof:
+            from quantedge.dhan_client import IST as _IST
             try:
-                from quantedge.dhan_client import IST as _IST
                 cutoff_ms = int(pd.Timestamp(asof, tz=_IST).timestamp() * 1000)
-                filtered = []
-                for s in setups:
-                    # Only show setups whose label bar is before the cutoff
-                    if s.get("label_bar_open_ms", 0) < cutoff_ms:
-                        s = dict(s)
-                        t1 = s.get("t1")
-                        t2 = s.get("t2")
-                        t1_masked = t1 and t1.get("bar_open_ms", 0) >= cutoff_ms
-                        t2_masked = t2 and t2.get("bar_open_ms", 0) >= cutoff_ms
-                        if t1_masked:
-                            s["t1"] = None
-                        if t2_masked:
-                            s["t2"] = None
-                        # Recalculate the visible stage from non-masked follow-up data.
-                        # Without this, a stage-6 that required the masked T+2 bar
-                        # would still show stage=6 — leaking future information.
-                        t2_gone = t2_masked or not t2   # masked OR was never present
-                        if t1_masked and t2_gone:
-                            # Neither follow-up is visible.  Max visible stage is 1
-                            # (raw break only) or 0/−1 if no break before cutoff.
-                            fb_ms = s.get("first_break_ms") or 0
-                            if not fb_ms and s.get("first_break_time"):
-                                try:
-                                    fb_ms = int(pd.Timestamp(s["first_break_time"], tz=_IST).timestamp() * 1000)
-                                except Exception:
-                                    fb_ms = 0
-                            s["stage"] = 1 if fb_ms and fb_ms < cutoff_ms else -1
-                        elif t2_gone and s.get("t1") is not None:
-                            # Only T1 is visible
-                            t1_stage = (s.get("t1") or {}).get("stage", -1)
-                            s["stage"] = min(s.get("stage", -1), t1_stage)
-                        # else: both follow-ups are visible, keep existing stage
-                        filtered.append(s)
-                setups = filtered
             except Exception:
-                pass  # asof filter best-effort
+                self._send_error(400, f"Invalid asof: {asof!r}")
+                return
+            filtered = []
+            for s in setups:
+                # Only show setups whose label bar opened before the cutoff
+                if s.get("label_bar_open_ms", 0) < cutoff_ms:
+                    s = dict(s)
+                    t1 = s.get("t1")
+                    t2 = s.get("t2")
+                    t1_masked = t1 and t1.get("bar_open_ms", 0) >= cutoff_ms
+                    t2_masked = t2 and t2.get("bar_open_ms", 0) >= cutoff_ms
+                    if t1_masked:
+                        s["t1"] = None
+                    if t2_masked:
+                        s["t2"] = None
+                    # Recalculate the visible stage from non-masked follow-up data.
+                    # Without this, a stage-6 that required the masked T+2 bar
+                    # would still show stage=6 — leaking future information.
+                    t2_gone = t2_masked or not t2   # masked OR was never present
+                    if t1_masked and t2_gone:
+                        # Neither follow-up is visible.  Max visible stage is 1
+                        # (raw break only) or 0/−1 if no break before cutoff.
+                        fb_ms = s.get("first_break_ms") or 0
+                        if not fb_ms and s.get("first_break_time"):
+                            try:
+                                fb_ms = int(pd.Timestamp(s["first_break_time"], tz=_IST).timestamp() * 1000)
+                            except Exception:
+                                fb_ms = 0
+                        s["stage"] = 1 if fb_ms and fb_ms < cutoff_ms else -1
+                        s["pass"] = None   # confirming bar is hidden
+                    elif t2_gone and s.get("t1") is not None:
+                        # Only T1 is visible
+                        t1_stage = (s.get("t1") or {}).get("stage", -1)
+                        s["stage"] = min(s.get("stage", -1), t1_stage)
+                        # Clear "pass" if the confirming bar was t2 (now hidden)
+                        if t2_masked:
+                            s["pass"] = None
+                    # else: both follow-ups are visible, keep existing stage
+                    filtered.append(s)
+            setups = filtered
+
+        # Recompute stage_counts from the final (possibly filtered) setup list
+        # so the summary never leaks stages that were masked by the asof filter.
+        stage_counts: dict = {}
+        for s in setups:
+            stage_counts[str(s.get("stage", -1))] = stage_counts.get(str(s.get("stage", -1)), 0) + 1
+        summary = dict(data.get("summary", {}))
+        summary["stage_counts"] = stage_counts
 
         self._send_json(200, {
             "mode": data.get("mode", "unknown"),
             "setups": setups,
-            "summary": data.get("summary", {}),
+            "summary": summary,
             "as_of": data.get("as_of"),
             "execution_scope": "PAPER_ONLY",
         })

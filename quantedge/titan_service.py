@@ -461,6 +461,12 @@ def run_titan_service(
     consecutive_errors = 0
     _MAX_ERRORS = 10
 
+    # Compute the first scan deadline independently of wakeup jitter.
+    # The deadline is stored as a fixed timestamp; we compare now >= deadline
+    # rather than recomputing from the wakeup time (which drifts by skew_ms).
+    target_fire = _next_bar_time(now0)
+    target_cutoff_ms = int(target_fire.replace(second=0, microsecond=0).timestamp() * 1000)
+
     while True:
         now = pd.Timestamp.now(tz=IST)
 
@@ -472,22 +478,20 @@ def run_titan_service(
             print(f"{_SERVICE} Session ended at {now:%H:%M}. Stopping.", flush=True)
             break
 
-        # Wait for next bar close
-        next_bar = _next_bar_time(now)
-        wait_s = (next_bar - now).total_seconds()
-        if wait_s > 0:
+        # Wait until the stored target fire time
+        if now < target_fire:
+            wait_s = (target_fire - now).total_seconds()
             if wait_s > 20:
                 print(
-                    f"{_SERVICE} {now:%H:%M:%S} — next scan at {next_bar:%H:%M:%S} ({wait_s:.0f}s)",
+                    f"{_SERVICE} {now:%H:%M:%S} — next scan at {target_fire:%H:%M:%S} ({wait_s:.0f}s)",
                     flush=True,
                 )
             time.sleep(min(wait_s, 30))
             continue
 
-        bar_time_str = now.strftime("%H:%M")
-        snap_ms = int(now.replace(
-            minute=(now.minute // 5) * 5, second=0, microsecond=0,
-        ).timestamp() * 1000)
+        # It is time to scan — use the stored cutoff (not recomputed from now)
+        snap_ms = target_cutoff_ms
+        bar_time_str = pd.Timestamp(snap_ms, unit="ms", tz="UTC").tz_convert(IST).strftime("%H:%M")
 
         try:
             # Update registry incrementally and run scan
@@ -553,10 +557,13 @@ def run_titan_service(
                 print(f"{_SERVICE} Too many errors. Stopping.", file=sys.stderr, flush=True)
                 return 1
 
-        # Sleep until 8s after next bar
+        # Advance deadline to the next 5-minute bar.
+        # Catch up chronologically if we are behind (e.g. slow scan or skipped bars).
+        target_fire = target_fire + pd.Timedelta(minutes=5)
+        target_cutoff_ms = int(target_fire.replace(second=0, microsecond=0).timestamp() * 1000)
         after = pd.Timestamp.now(tz=IST)
-        wait2 = (_next_bar_time(after) - after).total_seconds()
-        if wait2 > 0:
-            time.sleep(min(wait2, 300))
+        while target_fire < after - pd.Timedelta(seconds=10):
+            target_fire += pd.Timedelta(minutes=5)
+            target_cutoff_ms = int(target_fire.replace(second=0, microsecond=0).timestamp() * 1000)
 
     return 0

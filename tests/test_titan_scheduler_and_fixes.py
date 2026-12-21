@@ -362,16 +362,17 @@ class TestWsFeedDepth:
                           bid_px: float = 100.0, ask_px: float = 101.0,
                           bid_qty: int = 500, ask_qty: int = 400,
                           exch: int = 1, sid: int = 1333) -> bytes:
-        """Build a minimal 162-byte Full packet with synthetic depth."""
+        """Build a minimal 162-byte Full packet with synthetic depth.
+
+        Depth layout per DhanHQ SDK: five interleaved 20-byte levels <IIHHff>
+        = bid_qty:uint32, ask_qty:uint32, (2 unused uint16), bid_price:float, ask_price:float.
+        Best bid/ask = level 0 at offset 0.
+        """
         import struct, math
         # <BHBIfHIfIIIIIIffff100s>
-        # type=21(Full), msg_len=162, exch, sid, ltp, ltq=1, ltt=0, avg, vol, sell, buy,
-        # oi, oi_hi, oi_lo, open, close, high, low, depth
         depth = bytearray(100)
-        # Best bid at offset 0: (price:f, qty:I)
-        struct.pack_into('<fI', depth, 0, bid_px, bid_qty)
-        # Best ask at offset 40: (price:f, qty:I)
-        struct.pack_into('<fI', depth, 40, ask_px, ask_qty)
+        # Level 0 at offset 0: <IIHHff> = bid_qty, ask_qty, 0, 0, bid_px, ask_px
+        struct.pack_into('<IIHHff', depth, 0, bid_qty, ask_qty, 0, 0, bid_px, ask_px)
         pkt = struct.pack(
             '<BHBIfHIfIIIIIIffff',
             21, 162, exch, sid,

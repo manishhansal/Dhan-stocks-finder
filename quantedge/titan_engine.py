@@ -1256,7 +1256,8 @@ class TitanSymbolEngine:
         if titan_state_ok:
             stage = 3  # titan passes (regardless of quality checks)
             # Can we advance to stage 4?
-            all_quality = atr_ok and dmi_ok and vwap_ok and trend15_ok and rvol_diag and loc_diag
+            # Buffer check (Pine V2 §571): a sub-buffer break cannot pass stage 4, 5 or 6.
+            all_quality = atr_ok and dmi_ok and vwap_ok and trend15_ok and rvol_diag and loc_diag and buffered
             if all_quality:
                 stage = 4
         else:
