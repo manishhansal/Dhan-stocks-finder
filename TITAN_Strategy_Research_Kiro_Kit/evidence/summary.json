@@ -1,0 +1,43 @@
+{
+  "sha": "fa645351fd28c2b3e162e99ea47ceeb8bb826331",
+  "first": "2025-12-19",
+  "last": "2026-12-18",
+  "expected_stock_sessions": 52037,
+  "calendar_sessions": 247,
+  "coverage": {
+    "usable": 51699,
+    "no_bars": 77,
+    "warming": 42,
+    "partial": 1,
+    "special": 218
+  },
+  "counts": {
+    "usable": 51699,
+    "labels": 127934,
+    "s1": 54449,
+    "s2": 23872,
+    "s3": 23373,
+    "s4": 942,
+    "s5": 327,
+    "s4_unbuffered": 0,
+    "s5_unbuffered": 0,
+    "s5_wrong_entry": 0,
+    "s5_retimed": 0,
+    "qualified": 327,
+    "special": 218,
+    "duplicates": 0,
+    "price_basis_flags": 447,
+    "warming": 42,
+    "partial": 1,
+    "no_bars": 77
+  },
+  "signals_checked": 324,
+  "bootstrap_95_pct_net_bp": [
+    -18.923,
+    -3.3638
+  ],
+  "symbols": 238,
+  "isins": 240,
+  "warmup_bars": 600,
+  "cost_round_trip_bp": 10
+}

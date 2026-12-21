@@ -1,0 +1,26 @@
+{
+  "revision": "fa645351fd28c2b3e162e99ea47ceeb8bb826331",
+  "scope": "Offline research only. Reviewed changes on feat/only-titan. No broker writes.",
+  "previous": "45affb9fac22005e684d576033dbad4e33e77d45",
+  "comparison": "Historical NSE F&O membership proxy, Upstox five-minute equity OHLCV, continuous sessions, exit at 15:10 IST",
+  "tests": {
+    "prior_acceptance_and_new_repository_tests": {
+      "passed": 69
+    },
+    "proposed_economics_tests": {
+      "passed": 2,
+      "failed": 5,
+      "failing": [
+        "test_fee_adjusted_profit_factor",
+        "test_stock_curve_is_independent_of_derivative_lots",
+        "test_budget_sunday_included",
+        "test_republic_day_excluded",
+        "test_reject_short_warmup"
+      ]
+    }
+  },
+  "tradeable_verdict": "RESEARCH_ONLY",
+  "authentication": "Dhan not used",
+  "reconciliation": "checks/reconcile.py",
+  "source_inputs_included": false
+}
