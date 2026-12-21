@@ -33,6 +33,30 @@ hypothesis requiring independent forward validation.
 
 ---
 
+## Corrections applied (Dec 2026 audit — repair 38247430)
+
+Repairs from `TITAN_Kiro_Repair_38247430/TITAN_Kiro_Repair_38247430.md` applied on `feat/only-titan`:
+
+| # | File | Defect | Fix |
+|---|------|--------|-----|
+| 1 | `nse_calendar.py` | Holi hard-coded as 2026-03-25; 10 extra dates and 9 absent dates vs NSE archive | Reconciled all 19 `calendar_diff.csv` entries; Holi corrected to 2026-03-03; 2026-11-08 special session added; 247 sessions confirmed |
+| 2 | `research_strategies.py` `compute_rolling_features` | Mixed 72/75-bar histories failed with inhomogeneous NumPy array error | Replaced row-position alignment with clock-slot matrix (`slot_vol_matrix`); NaN-fills missing slots; ATR and noise bands computed slot-safely |
+| 3 | `research_strategies.py` `_simulate_path_underlying` | flat30 exit style hit profit target early (no profit cap on T1_30_PROTECTED) | Added `exit_style != 'flat30'` guard before target-hit check; gap cap and trailing stop still apply |
+| 4 | `research_strategies.py` `_run_titan_rules` | Entry set to `conf_idx + 1` (bar after confirmation), adding an extra 5-minute lag | Changed to `entry_idx = conf_idx`; entry is at the confirmation bar's open per master prompt §2 |
+| 5 | `research_strategies.py` `_run_orb_paths` / `finalize` | ORB paths never created; `_run_orb_paths` and `_apply_orb_ranking` were stubs | Implemented `_run_orb_paths`: stores bars in `_orb_universes`, ranks by RVOL descending+ISIN ascending, selects top 20, creates paths at `orb_hit+1`; called from `finalize()` |
+| 6 | `titan_backtest.py` `_run_one_symbol` | Missing `confirmation`, `label_bar`, `unit_r`, `confirmation_atr` exports; consumer received None for all | Added fields; `confirmation` = close time of stage-5 bar = `open_time + 5 min`; `unit_r` = `conf_fu.stop_distance`; `confirmation_atr` = `conf_fu.atr_now` |
+| 7 | `account_simulator.py` `DhanEquityCostModel` | Brokerage fixed at ₹20/order × 2 = ₹40; Dhan tariff is min(₹20, 0.03%/order) | Changed to `min(_BROKERAGE_MAX_PER_ORDER, _BROKERAGE_PCT × turnover)` per leg; two ₹10,000 legs → ₹6 brokerage |
+| 8 | `account_simulator.py` `AccountBook.try_enter` | Missing `entry_price` silently defaulted to ₹1,000 proxy; position added to `_open` then immediately closed via `_close_position`, but `daily_close` closed it again | Raise `ValueError` on missing/zero `entry_price`; removed double-close by not adding to `_open` and directly updating cash in `try_enter` |
+| 9 | `walk_forward.py` `_eval_window` | `day_grp.count` accessed pandas DataFrame `.count()` method instead of `"count"` column → `KeyError` | Changed to `day_grp["count"]` throughout (3 occurrences) |
+| 10 | `walk_forward.py` `ResearchPlan.compute_version` | Hash excluded `embargo_days`, `train_months`, `valid_months`, `step_months`, `data_sha`; fingerprint unchanged on plan mutations | Added all window and data fields to the JSON payload |
+| 11 | `dashboard.py` | `_handle_v1` routed `/api/v1/research` to missing `_handle_research` → `AttributeError` on every request | Implemented `_handle_research`: read-only scan of `BACKTEST_ROOT`, returns `{"RESEARCH_ONLY": True, "runs": [...]}` with per-run status |
+| 12 | `scanner.py` `main` | `--titan-backtest --offline` path loaded dotenv and constructed `DhanClient` before the offline client stub | Offline backtest dispatched before `_load_dotenv` and before credential check; uses anonymous `_OfflineClient` |
+| 13 | `tests/test_research_contract.py` | `test_holi_excluded` asserted 2026-03-25 as Holi (wrong date) | Updated to 2026-03-03 with documentation comment referencing NSE circular and `calendar_diff.csv` |
+
+**All 16 repair-kit tests pass. All 441 existing suite tests pass. All 26 TITAN Strategy Research Kit checks pass.**
+
+---
+
 ## Corrections applied (Dec 2026 audit — this batch)
 
 Fixes repair five failing tests from `TITAN_Strategy_Research_Kiro_Kit/checks/test_research_contract.py`:

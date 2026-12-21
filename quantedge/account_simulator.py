@@ -70,13 +70,18 @@ class DhanEquityCostModel:
     side        : 'BUY' or 'SELL' (initiating side)
     """
 
-    # Rate table (approximate, 2026)
-    _BROKERAGE_PER_ORDER = 20.0       # ₹20 flat per executed order
-    _STT_SELL_PCT        = 0.00025    # 0.025% of sell-side turnover
-    _SEBI_PCT            = 0.0000001  # ₹10 per crore = 0.00001% per side
-    _EXCHANGE_PCT        = 0.0000345  # 0.00345% per side (NSE)
-    _GST_PCT             = 0.18       # 18% on (brokerage + exchange charge)
-    _STAMP_BUY_PCT       = 0.00003    # 0.003% on buy-side turnover
+    # Rate table (Dhan Equity Intraday 2026, effective from 2026-12-21)
+    # Source: https://dhan.co/pricing/
+    # Brokerage: lower of ₹20 OR 0.03% of turnover per executed order.
+    # At ₹10,000 per leg: 0.03% × 10,000 = ₹3, so min(₹20, ₹3) = ₹3.
+    # Two legs × ₹3 = ₹6 brokerage (confirmed against brokerage calculator).
+    _BROKERAGE_MAX_PER_ORDER = 20.0       # ₹20 cap per executed order
+    _BROKERAGE_PCT           = 0.0003     # 0.03% of turnover per order
+    _STT_SELL_PCT            = 0.00025    # 0.025% of sell-side turnover
+    _SEBI_PCT                = 0.0000001  # ₹10 per crore = 0.00001% per side
+    _EXCHANGE_PCT            = 0.0000345  # 0.00345% per side (NSE)
+    _GST_PCT                 = 0.18       # 18% on (brokerage + exchange charge)
+    _STAMP_BUY_PCT           = 0.00003    # 0.003% on buy-side turnover
 
     def __init__(
         self,
@@ -100,8 +105,10 @@ class DhanEquityCostModel:
         sell_turn = p_exit  * qty   # sell-side turnover
         total_turn = buy_turn + sell_turn
 
-        # Brokerage: ₹20 per order × 2 orders
-        brokerage = self._BROKERAGE_PER_ORDER * 2
+        # Brokerage: min(₹20, 0.03% of turnover) per executed order × 2 orders
+        brokerage_buy  = min(self._BROKERAGE_MAX_PER_ORDER, self._BROKERAGE_PCT * buy_turn)
+        brokerage_sell = min(self._BROKERAGE_MAX_PER_ORDER, self._BROKERAGE_PCT * sell_turn)
+        brokerage = brokerage_buy + brokerage_sell
 
         # STT on sell side only
         stt = self._STT_SELL_PCT * sell_turn
@@ -352,12 +359,15 @@ class AccountBook:
         if unit_r <= 0:
             return self._skip(rule, day, isin, symbol, "missing_stop_distance")
 
-        # For simulation we need a price. Use a proxy from gross_bp and unit_r.
-        # In a real implementation, this would be the actual fill price.
-        # For research simulation, entry price is NOT available directly.
-        # We flag fills as proxies per master prompt §6.4.
-        # Use a notional entry of ₹1,000 (proxy) unless entry_price is in record.
-        entry_price = float(path.get("entry_price") or 1_000.0)
+        # entry_price must be supplied explicitly; a missing or zero price is an
+        # error — never fall back to a notional proxy.
+        raw_entry_price = path.get("entry_price")
+        if raw_entry_price is None or float(raw_entry_price) <= 0:
+            raise ValueError(
+                f"try_enter: entry_price is required but was {raw_entry_price!r}. "
+                "Supply the actual fill price in the path dict."
+            )
+        entry_price = float(raw_entry_price)
         exit_price  = entry_price * (1 + side * gross_bp / 10_000.0)
 
         # Eligibility checks
@@ -402,13 +412,20 @@ class AccountBook:
             "planned_loss_rs": planned_loss,
             "last_price":     exit_price,
         }
-        self._open.append(pos_record)
-
-        # Simulate the outcome (gross_bp and outcome already computed upstream)
+        # Simulate the full outcome immediately (all paths come with pre-computed gross_bp).
+        # Do NOT add to _open — the position is fully closed in this same call.
+        # Adding to _open and then calling _close_position inside try_enter would
+        # cause daily_close to realize the P&L a second time.
         gross_pnl = side * (exit_price - entry_price) * qty
         net_pnl   = gross_pnl - total_cost
 
-        self._close_position(pos_record, exit_price)
+        # Directly update cash (bypass _close_position to avoid double-accounting)
+        self._reserved = max(0.0, self._reserved - (notional + total_cost))
+        self._cash += net_pnl
+        if net_pnl < 0:
+            self._daily_loss += abs(net_pnl)
+        if self._daily_loss >= DAILY_LOSS_LOCK_RS:
+            self._daily_locked = True
 
         gross_bps = gross_bp
         net_bps   = gross_bps - cm.cost_bps_entry

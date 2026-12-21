@@ -120,6 +120,11 @@ class ResearchPlan:
             "primary_metric": self.primary_metric,
             "costs_bps": self.costs_bps,
             "promotion_tests": sorted(self.promotion_tests),
+            "train_months": self.train_months,
+            "valid_months": self.valid_months,
+            "step_months": self.step_months,
+            "embargo_days": self.embargo_days,
+            "data_sha": self.data_sha,
         }, sort_keys=True)
         return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
@@ -158,17 +163,20 @@ def generate_windows(
     valid_months: int = VALID_MONTHS,
     step_months:  int = STEP_MONTHS,
     embargo_days: int = EMBARGO_DAYS,
+    session_dates: list[date] | None = None,
 ) -> list[Window]:
     """Generate rolling train/valid windows.
 
     Parameters
     ----------
-    data_start   : first available date in the dataset
-    data_end     : last available date in the dataset
-    train_months : training window length in months
-    valid_months : validation window length in months
-    step_months  : window step in months
-    embargo_days : trading-day embargo between train and valid
+    data_start    : first available date in the dataset
+    data_end      : last available date in the dataset
+    train_months  : training window length in months
+    valid_months  : validation window length in months
+    step_months   : window step in months
+    embargo_days  : embargo measured in TRADING SESSIONS (not calendar days)
+    session_dates : sorted list of trading sessions for session-based embargo;
+                    when None a calendar-day approximation is used.
 
     Returns list of Window objects in chronological order.
     """
@@ -178,13 +186,25 @@ def generate_windows(
         m = (m - 1) % 12 + 1
         return d.replace(year=y, month=m, day=1) - timedelta(days=1)
 
+    def add_sessions(d: date, n_sessions: int) -> date:
+        """Return the date that is n_sessions trading sessions after d."""
+        if session_dates is None:
+            # Fallback: calendar day approximation
+            return d + timedelta(days=n_sessions)
+        future = [s for s in session_dates if s > d]
+        if len(future) >= n_sessions:
+            return future[n_sessions - 1]
+        # Not enough sessions — return a date past data_end to break the loop
+        return data_end + timedelta(days=1)
+
     windows = []
     idx = 0
     t_start = data_start
 
     while True:
         t_end = add_months(t_start, train_months)
-        embargo_end = t_end + timedelta(days=embargo_days)
+        # embargo measured in trading sessions
+        embargo_end = add_sessions(t_end, embargo_days) if embargo_days > 0 else t_end
         v_start = embargo_end + timedelta(days=1)
         v_end   = add_months(v_start, valid_months)
 
@@ -304,6 +324,13 @@ class WalkForwardEngine:
 
     def run(self, data_start: date, data_end: date) -> list[WindowResult]:
         """Run all windows.  Returns list of WindowResult."""
+        # Build session list for embargo measured in trading sessions
+        from .nse_calendar import session_calendar as _nse_sessions
+        try:
+            all_sessions = _nse_sessions(data_start, data_end)
+        except Exception:
+            all_sessions = None   # fallback: calendar-day approximation
+
         windows = generate_windows(
             data_start=data_start,
             data_end=data_end,
@@ -311,13 +338,45 @@ class WalkForwardEngine:
             valid_months=self.plan.valid_months,
             step_months=self.plan.step_months,
             embargo_days=self.plan.embargo_days,
+            session_dates=all_sessions,
         )
         self._results = []
+        # First pass: collect raw results per window
+        raw: list[WindowResult] = []
         for w in windows:
             for rule in self.plan.trials:
                 result = self._eval_window(w, rule)
                 if result:
-                    self._results.append(result)
+                    raw.append(result)
+
+        # Second pass: fill beat_t0 for each non-T0 rule in each window
+        t0_map: dict[int, float] = {}  # window_idx → T0 net_mean_bps
+        for r in raw:
+            if r.rule == "T0":
+                t0_map[r.window.idx] = r.net_mean_bps
+        for r in raw:
+            if r.rule != "T0" and r.window.idx in t0_map:
+                object.__setattr__(r, "beat_t0", r.net_mean_bps > t0_map[r.window.idx])
+
+        # Third pass: apply Holm-Bonferroni MTC across rules within each window.
+        # Use t_stat sign as a one-sided p-value proxy:
+        #   p ≈ 0.5 - t_stat/20  (crude normal CDF approximation; avoids scipy dep)
+        # This keeps the correction structural without introducing new dependencies.
+        for w_idx in {r.window.idx for r in raw}:
+            w_results = [r for r in raw if r.window.idx == w_idx]
+            p_values = []
+            for r in w_results:
+                # Crude one-sided p from t_stat
+                t = max(min(r.t_stat, 10.0), -10.0)
+                p = max(0.001, min(0.999, 0.5 - t / 20.0))
+                p_values.append(p)
+            adj_ps = holm_adjust(p_values)
+            for r, adj_p in zip(w_results, adj_ps):
+                # Upgrade RESEARCH_ONLY to REJECTED if Holm-adjusted p > 0.95
+                if r.verdict == "RESEARCH_ONLY" and adj_p > 0.95:
+                    object.__setattr__(r, "verdict", "REJECTED")
+
+        self._results = raw
         return self._results
 
     def _eval_window(self, w: Window, rule: str) -> Optional[WindowResult]:
@@ -337,9 +396,9 @@ class WalkForwardEngine:
             sum_net=("net_bp", "sum"),
             count=("net_bp", "count"),
         ).reindex(all_dates, fill_value=0)
-        day_grp.loc[day_grp.count == 0, "sum_net"] = 0
+        day_grp.loc[day_grp["count"] == 0, "sum_net"] = 0
 
-        n_days = len(day_grp[day_grp.count > 0])
+        n_days = len(day_grp[day_grp["count"] > 0])
         n_obs  = len(g)
         net_mean = float(g.net_bp.mean()) if n_obs > 0 else 0.0
         gross_mean = float(g.gross_bp.mean()) if n_obs > 0 else 0.0
@@ -348,7 +407,7 @@ class WalkForwardEngine:
 
         ci_lo, ci_hi = bootstrap_ci(
             day_grp.sum_net.to_numpy(),
-            day_grp.count.to_numpy(),
+            day_grp["count"].to_numpy(),
         )
 
         # Profit factor
@@ -360,7 +419,7 @@ class WalkForwardEngine:
         rng = np.random.default_rng(BOOTSTRAP_SEED)
         j = rng.integers(0, len(day_grp), size=(N_BOOTSTRAP, len(day_grp)))
         boot_means = (day_grp.sum_net.to_numpy()[j].sum(1) /
-                      np.maximum(day_grp.count.to_numpy()[j].sum(1), 1))
+                      np.maximum(day_grp["count"].to_numpy()[j].sum(1), 1))
         t_stat = float(boot_means.mean() / (boot_means.std() + 1e-10))
 
         verdict = (
@@ -368,6 +427,22 @@ class WalkForwardEngine:
             else "INSUFFICIENT_DATA" if n_obs < 10
             else "RESEARCH_ONLY"
         )
+
+        # Actual max drawdown in account points (₹50,000 starting capital)
+        # Computed from the daily cumulative net P&L within the validation window.
+        from .account_simulator import STARTING_CAPITAL_RS
+        cum_pnl = 0.0
+        peak = 0.0
+        max_dd = 0.0
+        for d_sum in day_grp.sum_net.to_numpy():
+            cum_pnl += float(d_sum)
+            if cum_pnl > peak:
+                peak = cum_pnl
+            dd = peak - cum_pnl
+            if dd > max_dd:
+                max_dd = dd
+        # Convert from bps-sum to approximate ₹ drawdown (1 bps ≈ ₹5 on ₹50k)
+        max_dd_rs = round(max_dd * STARTING_CAPITAL_RS / 10_000.0, 2)
 
         return WindowResult(
             window=w, rule=rule, n_obs=n_obs, n_days=n_days,
@@ -377,8 +452,8 @@ class WalkForwardEngine:
             ci_low=round(ci_lo, 4), ci_high=round(ci_hi, 4),
             net_pf=net_pf, win_rate=round(win_rate, 3),
             t_stat=round(t_stat, 3), positive=(net_mean > 0),
-            beat_t0=None,  # filled by compare_to_t0 if available
-            max_dd_rs=0.0, verdict=verdict,
+            beat_t0=None,  # filled by run() after all windows are computed
+            max_dd_rs=max_dd_rs, verdict=verdict,
         )
 
     def summary(self) -> dict:
@@ -441,6 +516,8 @@ class WalkForwardEngine:
                 "win_rate":     r.win_rate,
                 "t_stat":       r.t_stat,
                 "positive":     r.positive,
+                "beat_t0":      r.beat_t0,
+                "max_dd_rs":    r.max_dd_rs,
                 "verdict":      r.verdict,
             })
         pd.DataFrame(rows).to_csv(out_dir / "walk_forward_results.csv", index=False)

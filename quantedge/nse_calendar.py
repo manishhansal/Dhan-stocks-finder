@@ -32,13 +32,18 @@ NSE_HOLIDAYS: FrozenSet[date] = frozenset({
     date(2025, 12, 25),   # Christmas Day
 
     # --- January 2026 ---
+    date(2026, 1, 15),    # Makar Sankranti / Pongal (per NSE archive; 15 Jan is a Thursday)
     date(2026, 1, 26),    # Republic Day
 
     # --- February 2026 ---
-    date(2026, 2, 19),    # Chhatrapati Shivaji Maharaj Jayanti / Mahashivratri
+    # 2026-02-19 (Mahashivratri) is a TRADING day per NSE archive — not a holiday.
+    # Mahashivratri 2026 falls on 26 Feb (a Thursday); NSE chose not to close.
 
     # --- March 2026 ---
-    date(2026, 3, 25),    # Holi
+    date(2026, 3, 3),     # Holi (corrected: Holi 2026 is 3 March, not 25 March)
+    # 2026-03-25 is a regular Wednesday — not a holiday.
+    date(2026, 3, 26),    # Holi holiday carry (Thursday, exchange circular)
+    date(2026, 3, 31),    # Id-ul-Fitr (Ramzan Eid) — per NSE archive
 
     # --- April 2026 ---
     date(2026, 4, 3),     # Good Friday
@@ -46,26 +51,33 @@ NSE_HOLIDAYS: FrozenSet[date] = frozenset({
 
     # --- May 2026 ---
     date(2026, 5, 1),     # Maharashtra Day
+    date(2026, 5, 28),    # Buddha Purnima — per NSE archive (Thursday)
 
     # --- June 2026 ---
-    date(2026, 6, 19),    # Eid Ul Adha (Bakri Eid) — approximate moon-sighting date
+    # 2026-06-19 is a TRADING day per NSE archive; Eid Ul Adha falls on a weekend in 2026.
+    date(2026, 6, 26),    # Bakri Eid alternative (Friday) — per NSE archive
 
     # --- July 2026 ---
-    date(2026, 7, 7),     # Muharram (Islamic New Year) — approximate
+    # 2026-07-07 (Muharram) is a TRADING day per NSE archive.
 
     # --- August 2026 ---
-    # Independence Day (Aug 15) falls on Saturday — not a weekday issue
+    # Independence Day (Aug 15) falls on Saturday — no exchange impact.
 
     # --- September 2026 ---
-    date(2026, 9, 7),     # Ganesh Chaturthi
+    # 2026-09-07 is a TRADING day per NSE archive; Ganesh Chaturthi observed on 09-14.
+    date(2026, 9, 14),    # Ganesh Chaturthi (observed) — per NSE archive (Monday)
 
     # --- October 2026 ---
-    date(2026, 10, 2),    # Gandhi Jayanti / Mahatma Gandhi Jayanti
-    date(2026, 10, 23),   # Dussehra (Vijayadashami)
+    date(2026, 10, 2),    # Gandhi Jayanti / Mahatma Gandhi Jayanti (Friday)
+    date(2026, 10, 20),   # Dussehra / Vijayadashami — per NSE archive (Tuesday)
+    # 2026-10-23 is a TRADING day per NSE archive.
 
     # --- November 2026 ---
-    date(2026, 11, 3),    # Diwali – Balipratipada
-    date(2026, 11, 11),   # Guru Nanak Jayanti
+    # 2026-11-03 is a TRADING day per NSE archive (Diwali Laxmi Puja falls elsewhere).
+    # 2026-11-08 is a special session (see NSE_SPECIAL_SESSIONS below).
+    date(2026, 11, 10),   # Diwali – Balipratipada — per NSE archive (Tuesday)
+    # 2026-11-11 is a TRADING day per NSE archive.
+    date(2026, 11, 24),   # Guru Nanak Jayanti — per NSE archive (Tuesday)
 
     # --- December 2026 ---
     date(2026, 12, 25),   # Christmas Day
@@ -76,6 +88,7 @@ NSE_HOLIDAYS: FrozenSet[date] = frozenset({
 # ---------------------------------------------------------------------------
 NSE_SPECIAL_SESSIONS: FrozenSet[date] = frozenset({
     date(2026, 2, 1),    # Union Budget Day (Sunday special session)
+    date(2026, 11, 8),   # Special Saturday session (per NSE archive)
 })
 
 # ---------------------------------------------------------------------------

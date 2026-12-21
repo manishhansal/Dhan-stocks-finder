@@ -207,6 +207,151 @@ def _run_titan_backtest(client, cfg: Config,
         return 1
 
 
+# ── Cached data client for offline mode ──────────────────────────────────────
+
+
+def _make_cached_client(cache_dir: "Path | None"):
+    """Return a data client backed by a local stock_bars.jsonl cache.
+
+    The cache file must contain one JSON object per line:
+        {"symbol": "X", "isin": "X", "tick": 0.05, "lot": 100,
+         "bars": [[open_epoch_ms, open, high, low, close, volume], ...]}
+
+    Validates: timestamp unit (epoch-ms, 2024-2028 window), IST open-hours
+    consistency, and instrument identifier presence.  Fails with a readable
+    ValueError on structural errors; prints a warning and returns an empty
+    client on a missing cache file.
+    """
+    class _EmptyClient:
+        def intraday(self, *_a, **_kw):
+            return pd.DataFrame()
+
+    if cache_dir is None:
+        print(
+            "[Offline] No cache directory supplied. "
+            "Pass --kit pointing to a directory containing replay/stock_bars.jsonl.",
+            flush=True,
+        )
+        return _EmptyClient()
+
+    cache_file = Path(cache_dir) / "stock_bars.jsonl"
+    if not cache_file.exists():
+        print(
+            f"[Offline] Cache file not found: {cache_file}. "
+            "Continuing with zero coverage. "
+            "Supply a valid TITAN_Only_Kiro_Kit or equivalent cache.",
+            flush=True,
+        )
+        return _EmptyClient()
+
+    import json as _json
+
+    # Epoch-ms bounds for 2024-01-01 through 2028-01-01
+    _MS_LOW  = 1_704_067_200_000
+    _MS_HIGH = 1_830_384_000_000
+    _OPEN_MIN  = 9 * 60 + 15   # 09:15 IST
+    _CLOSE_MIN = 15 * 60 + 30  # 15:30 IST
+
+    index: dict[str, dict] = {}
+    sym_to_isin: dict[str, str] = {}
+
+    try:
+        raw_lines = cache_file.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        raise ValueError(f"[Offline] Cannot read cache {cache_file}: {exc}") from exc
+
+    for line_no, raw in enumerate(raw_lines, 1):
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            rec = _json.loads(raw)
+        except _json.JSONDecodeError as exc:
+            raise ValueError(f"[Offline] JSON error at {cache_file}:{line_no}: {exc}") from exc
+
+        sym  = str(rec.get("symbol") or "").strip().upper()
+        isin = str(rec.get("isin")   or rec.get("symbol") or "").strip().upper()
+        bars = rec.get("bars") or []
+
+        if not sym:
+            raise ValueError(f"[Offline] Record {line_no}: missing 'symbol'.")
+        if not bars:
+            raise ValueError(f"[Offline] Record {line_no} ({sym}): 'bars' is empty.")
+
+        first_bar = bars[0]
+        if not isinstance(first_bar, (list, tuple)) or len(first_bar) < 6:
+            raise ValueError(
+                f"[Offline] Record {line_no} ({sym}): bar must be "
+                "[open_epoch_ms, open, high, low, close, volume]. Got: {first_bar!r}"
+            )
+        t_ms = int(first_bar[0])
+        if not (_MS_LOW <= t_ms <= _MS_HIGH):
+            raise ValueError(
+                f"[Offline] Record {line_no} ({sym}): timestamp {t_ms}ms is outside "
+                "2024-2028. Check that bars use epoch-milliseconds (UTC)."
+            )
+        bar_ts = pd.Timestamp(t_ms, unit="ms", tz="UTC").tz_convert("Asia/Kolkata")
+        bar_min = bar_ts.hour * 60 + bar_ts.minute
+        if not (_OPEN_MIN <= bar_min <= _CLOSE_MIN):
+            raise ValueError(
+                f"[Offline] Record {line_no} ({sym}): first bar time "
+                f"{bar_ts.strftime('%H:%M')} IST is outside NSE session (09:15–15:30). "
+                "Verify provider timezone."
+            )
+
+        index[isin] = rec
+        sym_to_isin[sym] = isin
+
+    if not index:
+        print(f"[Offline] Cache {cache_file} contains no valid records.", flush=True)
+        return _EmptyClient()
+
+    n = len(index)
+    print(f"[Offline] Cache loaded: {n} symbols from {cache_file}.", flush=True)
+
+    class _CachedClient:
+        def intraday(self, security_id, exchange="NSE_EQ", instr_type="EQUITY",
+                     interval=5, from_dt=None, to_dt=None, oi=False):
+            if exchange not in ("NSE_EQ", "NSE", ""):
+                return pd.DataFrame()
+            key = str(security_id).strip().upper()
+            rec = index.get(key) or index.get(sym_to_isin.get(key, ""))
+            if rec is None:
+                return pd.DataFrame()
+            bars = rec.get("bars") or []
+            rows = []
+            for b in bars:
+                try:
+                    ts = pd.Timestamp(int(b[0]), unit="ms", tz="UTC").tz_convert("Asia/Kolkata")
+                    rows.append((ts, float(b[1]), float(b[2]), float(b[3]), float(b[4]), float(b[5])))
+                except (IndexError, TypeError, ValueError):
+                    continue
+            if not rows:
+                return pd.DataFrame()
+            idx_arr, o, h, lo, c, v = zip(*rows)
+            df = pd.DataFrame(
+                {"open": o, "high": h, "low": lo, "close": c, "volume": v},
+                index=pd.DatetimeIndex(idx_arr),
+            )
+            if from_dt is not None:
+                from_ts = pd.Timestamp(from_dt)
+                if from_ts.tzinfo is None:
+                    from_ts = from_ts.tz_localize("Asia/Kolkata")
+                else:
+                    from_ts = from_ts.tz_convert("Asia/Kolkata")
+                df = df[df.index >= from_ts]
+            if to_dt is not None:
+                to_ts = pd.Timestamp(to_dt)
+                if to_ts.tzinfo is None:
+                    to_ts = to_ts.tz_localize("Asia/Kolkata")
+                else:
+                    to_ts = to_ts.tz_convert("Asia/Kolkata")
+                df = df[df.index <= to_ts]
+            return df
+
+    return _CachedClient()
+
+
 # ── CLI entry point ───────────────────────────────────────────────────────────
 
 def main(argv: list[str] | None = None) -> int:
@@ -228,8 +373,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--probe", metavar="SYMBOL",
                     help="fetch one stock's equity candles + chain and print raw shape")
     ap.add_argument(
-        "--titan-mode", choices=["off", "review", "paper"], default="paper",
-        help="TITAN mode: off | review (signals only) | paper (default: auto CE/PE paper entries)",
+        "--titan-mode", choices=["off", "review", "paper"], default="off",
+        help=(
+            "TITAN mode: off (default) | review (signals, no paper entries) | "
+            "paper (CE/PE paper entries — must be explicitly requested). "
+            "A no-argument launch never starts automatic paper entries."
+        ),
     )
     ap.add_argument(
         "--titan-replay", metavar="REPLAY_DIR",
@@ -310,6 +459,46 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Replay failed: {e}", file=sys.stderr)
             return 1
         return 0
+
+    # ── Offline backtest — research run with no live API calls ────────────────
+    # Dispatch before dotenv/credential loading so the entire research path
+    # works without broker credentials (master prompt §1 requirement).
+    if getattr(a, "titan_backtest", False) and getattr(a, "offline", False):
+        today = pd.Timestamp.now(tz=IST).date()
+        to_date   = date.fromisoformat(a.to_date)   if a.to_date   else today - timedelta(days=1)
+        from_date = date.fromisoformat(a.from_date) if a.from_date else (to_date - timedelta(days=366))
+        stock_only   = getattr(a, "stock_only", False)
+        strategy_arg = getattr(a, "strategy", None)
+
+        cfg = Config(interval_min=a.interval)
+
+        # Determine cache directory: kit provides stock_bars.jsonl
+        kit_dir = getattr(a, "kit_dir", "") or os.environ.get("KIT", "")
+        cache_dir = Path(kit_dir) / "replay" if kit_dir else None
+
+        bt_client = _make_cached_client(cache_dir)
+
+        OUT_DIR.mkdir(parents=True, exist_ok=True)
+
+        if strategy_arg:
+            strategies = [s.strip() for s in strategy_arg.split(",") if s.strip()]
+            from .research_strategies import run_multi_strategy_backtest, KNOWN_STRATEGIES
+            invalid = [s for s in strategies if s not in KNOWN_STRATEGIES]
+            if invalid:
+                print(f"Unknown strategies: {invalid}. Valid: {KNOWN_STRATEGIES}",
+                      file=sys.stderr)
+                return 1
+            return run_multi_strategy_backtest(
+                bt_client, cfg, from_date, to_date, OUT_DIR,
+                strategies=strategies,
+                run_label=getattr(a, "run_label", "comparison"),
+                offline=True,
+            )
+        return _run_titan_backtest(
+            bt_client, cfg, from_date, to_date, OUT_DIR,
+            run_label=getattr(a, "run_label", "A"),
+            stock_only=stock_only,
+        )
 
     # ── All remaining paths need credentials ─────────────────────────────────
     _load_dotenv(ENV_PATH)
@@ -429,16 +618,20 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     # ── TITAN auto service loop ───────────────────────────────────────────────
-    if a.auto or a.titan_mode != "off":
-        # Shadow-only mode: read-only scan with research plan — no paper entries
-        if getattr(a, "shadow_only", False) or a.titan_mode == "review":
+    if a.auto or a.titan_mode in ("review", "paper"):
+        # Paper mode requires explicit --titan-mode paper; never auto-enabled.
+        # Shadow-only flag forces review (read-only) regardless of titan-mode.
+        if getattr(a, "shadow_only", False) or a.titan_mode in ("review", "off", ""):
             shadow_mode = "review"
+        elif a.titan_mode == "paper":
+            shadow_mode = "paper"
+            print(
+                "[TITAN] Paper mode active — paper entries will be recorded. "
+                "Pass --shadow-only or --titan-mode review for read-only.",
+                flush=True,
+            )
         else:
-            shadow_mode = a.titan_mode
-
-        if shadow_mode == "off":
-            print("No titan-mode set. Use --titan-mode paper or --titan-mode review.", file=sys.stderr)
-            return 2
+            shadow_mode = "review"
 
         phase = ScannerPhase.WAITING_FOR_PREPARE
         universe: list[FnoStock] | None = None

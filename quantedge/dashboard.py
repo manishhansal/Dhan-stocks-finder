@@ -1181,6 +1181,73 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send_error(404, f"Unknown API endpoint: /api/v1/{endpoint}")
 
+    def _handle_research(self, params: dict, out: Path) -> None:
+        """GET /api/v1/research — read-only research run results.
+
+        Returns a JSON object describing the current state of multi-strategy
+        research runs.  Responses are always read-only; no paper or live
+        writes are triggered.
+
+        Status values
+        -------------
+        empty    : no run directory exists yet
+        complete : run finished with a manifest.json
+        partial  : run directory exists but manifest.json is missing
+        failed   : run directory contains a failure marker
+
+        The response always includes the ``RESEARCH_ONLY`` flag per master
+        prompt §5 to prevent misuse as a trading signal.
+        """
+        import json as _json
+
+        backtest_root = BACKTEST_ROOT
+        run_id_filter = (params.get("run_id") or [None])[0]
+        rule_filter   = (params.get("rule")   or [None])[0]
+
+        # Collect available runs
+        runs: list[dict] = []
+        if backtest_root.exists():
+            for run_dir in sorted(backtest_root.iterdir()):
+                if not run_dir.is_dir():
+                    continue
+                manifest_path = run_dir / "manifest.json"
+                if manifest_path.exists():
+                    try:
+                        manifest = _json.loads(manifest_path.read_text())
+                        if run_id_filter and manifest.get("run_id") != run_id_filter:
+                            continue
+                        # Apply rule filter to multi-strategy runs
+                        if rule_filter:
+                            comp_path = run_dir / "comparison.json"
+                            if comp_path.exists():
+                                comp = _json.loads(comp_path.read_text())
+                                rows = [r for r in comp if r.get("rule") == rule_filter]
+                                manifest["comparison_filtered"] = rows
+                        manifest["status"] = "complete"
+                        runs.append(manifest)
+                    except Exception as exc:
+                        runs.append({
+                            "run_id":  run_dir.name,
+                            "status":  "partial",
+                            "error":   str(exc),
+                        })
+                elif (run_dir / "failed").exists():
+                    runs.append({"run_id": run_dir.name, "status": "failed"})
+                else:
+                    runs.append({"run_id": run_dir.name, "status": "partial"})
+
+        self._send_json(200, {
+            "RESEARCH_ONLY":  True,
+            "note":           (
+                "RESEARCH_ONLY: These results are for analysis and audit only. "
+                "They must not be used as automated trading signals. "
+                "All trading decisions require manual review per master prompt §5."
+            ),
+            "runs":           runs,
+            "run_count":      len(runs),
+            "backtest_root":  str(backtest_root),
+        })
+
     def _handle_titan(self, endpoint: str, params: dict, out: Path) -> None:
         """GET /api/v1/titan — TITAN 5m scanner state (read-only, no market data calls).
 

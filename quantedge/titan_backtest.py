@@ -308,6 +308,7 @@ def _run_one_symbol(
             "session_date": str(setup.session_date),
             "side": setup.side,
             "label_time": setup.label_bar_time.strftime("%H:%M"),
+            "label_bar": setup.label_bar_time.strftime("%H:%M"),   # alias required by research consumer
             "label_bar_open_ms": label_ms,
             "score": setup.score,
             "atr": round(setup.atr, 4),
@@ -335,6 +336,15 @@ def _run_one_symbol(
             ),
             "strict": (setup.t1 is not None and setup.t1.strict) or
                       (setup.t2 is not None and setup.t2.strict),
+            # Confirmation bar timestamp (HH:MM) — this is the CLOSE time of the
+            # stage-5 follow-up bar, which equals the OPEN time of the entry bar.
+            # E.g. a stage-5 bar opening at 09:50 closes at 09:55; confirmation='09:55'
+            # so that the entry bar (which opens at 09:55) is used for the fill.
+            "confirmation": (conf_fu.open_time + pd.Timedelta(minutes=5)).strftime("%H:%M") if conf_fu is not None else None,
+            # unit_r: price-risk distance from the confirming follow-up (D)
+            "unit_r": round(float(conf_fu.stop_distance), 6) if (conf_fu is not None and conf_fu.stop_distance) else None,
+            # confirmation_atr: 5-min ATR at the confirmation bar
+            "confirmation_atr": round(float(conf_fu.atr_now), 6) if (conf_fu is not None and conf_fu.atr_now) else None,
             # Tier-1 underlying simulation
             "sim_outcome": sim.get("outcome"),
             "sim_gross_r": sim.get("gross_r"),
@@ -528,7 +538,7 @@ def run_backtest(
     except Exception as e:
         print(f"[TITAN Backtest] NSE lot-size download skipped: {e}", flush=True)
 
-    uni = build_universe(today, cfg.roll_days)
+    uni = build_universe(to_date, cfg.roll_days)   # use to_date for closest-to-period membership
     titan_uni = [u for u in uni if not u.is_index and u.eq_security_id]
     # Apply NSE lot-sizes when available (overrides default from Dhan universe)
     if _nse_lots:
@@ -536,7 +546,11 @@ def run_backtest(
             if u.symbol in _nse_lots and _nse_lots[u.symbol] != u.lot_size:
                 # Update lot size from NSE's authoritative source
                 object.__setattr__(u, "lot_size", _nse_lots[u.symbol])
-    print(f"[TITAN Backtest] Universe: {len(titan_uni)} NSE equity F&O stocks (today's members — survivorship bias applies)", flush=True)
+    print(
+        f"[TITAN Backtest] Universe: {len(titan_uni)} NSE equity F&O stocks "
+        f"(members as of {to_date} — historical survivorship bias documented)",
+        flush=True,
+    )
 
     all_signals: list[dict] = []
     n_ok = n_missing = n_failed = 0

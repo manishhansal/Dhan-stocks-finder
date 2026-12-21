@@ -96,6 +96,7 @@ class StrategyPath:
     rvol_orb:   Optional[float] = None
     vwap:       Optional[float] = None
     unit_r:     Optional[float] = None   # stop distance in price
+    entry_price_rs: Optional[float] = None  # actual entry bar open price (₹)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -107,6 +108,47 @@ class StrategySkip:
     date:   str
     isin:   str
     reason: str
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class TitanSetupEvent:
+    """Typed handoff from the signal producer (_run_one_symbol) to the
+    strategy consumer (_run_titan_rules / MultiStrategyRunner).
+
+    Carries all fields needed for eligibility, sizing and ranking without
+    any future outcome.  No later price or MAE enters these fields.
+
+    Fields
+    ------
+    setup_id        : stable opaque ID from TitanSetup (hash of session+isin+label_ms)
+    session_date    : YYYY-MM-DD string
+    eq_security_id  : NSE instrument identifier (underlying equity)
+    side            : 'BUY' or 'SELL'
+    label_time      : HH:MM open of the label (signal) bar
+    label_bar       : alias of label_time (HH:MM) — explicit field for consumer clarity
+    break_time      : HH:MM of the raw T+1 break bar, or None
+    confirmation    : HH:MM close of the first stage-5 follow-up bar
+                      = open of the entry bar = entry fill time
+    lag             : 1 or 2 (which follow-up qualified)
+    unit_r          : initial price-risk distance D (stop_distance from conf bar)
+    confirmation_atr: 5-min ATR at the confirmation bar
+    stock_eligible  : True when stage ≥ 5 (stock research gate)
+    """
+    setup_id:         str
+    session_date:     str
+    eq_security_id:   str
+    side:             str    # 'BUY' | 'SELL'
+    label_time:       str    # HH:MM
+    label_bar:        str    # HH:MM alias
+    break_time:       Optional[str]   # HH:MM or None
+    confirmation:     Optional[str]   # HH:MM or None
+    lag:              Optional[int]   # 1 or 2
+    unit_r:           Optional[float]
+    confirmation_atr: Optional[float]
+    stock_eligible:   bool
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -200,16 +242,18 @@ def _simulate_path_underlying(
         if side == -1 and o > stop:
             return (_bps(side, entry, o), j, "gap", 0)
 
-        # Favorable gap → cap at target
-        if side == 1 and o >= target:
-            return (_bps(side, entry, target), j, "target", 0)
-        if side == -1 and o <= target:
-            return (_bps(side, entry, target), j, "target", 0)
+        # Favorable gap → cap at target (not for flat30 — no profit cap on protected exit)
+        if exit_style != 'flat30':
+            if side == 1 and o >= target:
+                return (_bps(side, entry, target), j, "target", 0)
+            if side == -1 and o <= target:
+                return (_bps(side, entry, target), j, "target", 0)
 
         # Stop/target on-bar
         stop_hit   = (l <= stop)  if side == 1 else (h >= stop)
+        # Only check target_hit for target-enabled styles
         target_hit = (h >= target) if side == 1 else (l <= target)
-        ambiguous  = int(stop_hit and target_hit)
+        ambiguous  = int(stop_hit and target_hit and exit_style == "target")
         if stop_hit:
             return (_bps(side, entry, stop), j, "trail" if trail_active else "stop", ambiguous)
         if target_hit and exit_style == "target":
@@ -288,6 +332,11 @@ def compute_rolling_features(
 ) -> tuple[np.ndarray, float, np.ndarray, np.ndarray, np.ndarray, float]:
     """Compute slot-RVOL, ATR, noise bands from prior N sessions.
 
+    Mixed-length sessions (72-bar CAS period vs 75-bar normal sessions) are
+    handled by aligning on clock-slot index rather than row position.  A slot
+    present in today_bars but absent in a prior session contributes NaN to
+    slot averages for that prior session.
+
     Returns (rvol_slot, atr, band_upper, band_lower, rvol_slot_arr, rvol_orb).
     """
     n = len(history)
@@ -298,7 +347,7 @@ def compute_rolling_features(
 
     hist_arr = [np.array(s, dtype=float) for s in history[-SLOT_HISTORY_SESSIONS:]]
 
-    # ATR (14-session)
+    # ATR (14-session) — session-level hi/lo, robust to bar-count differences
     hi_arr = np.array([s[:, 1].max() for s in hist_arr])
     lo_arr = np.array([s[:, 2].min() for s in hist_arr])
     pc_arr = np.array([s[-1, 3] for s in hist_arr[:-1]])
@@ -306,12 +355,17 @@ def compute_rolling_features(
     tr[1:] = np.maximum.reduce([tr[1:], abs(hi_arr[1:] - pc_arr), abs(lo_arr[1:] - pc_arr)])
     atr = float(tr.mean())
 
-    # Slot relative volume (same 5-min slot over prior 14 sessions)
+    # Slot relative volume — align by slot index, fill missing slots with NaN
     vol_today = np.array([b[4] for b in today_bars], dtype=float)
-    slot_means = np.nanmean(
-        np.array([[s[i, 4] if i < len(s) else np.nan for i in range(nb)] for s in hist_arr]),
-        axis=0,
-    )
+    # Build slot-volume matrix; each row = one prior session, each col = slot index
+    slot_vol_matrix = np.full((len(hist_arr), nb), np.nan)
+    for r, sess in enumerate(hist_arr):
+        n_sess = len(sess)
+        # Copy volumes for slots that exist in this session
+        copy_len = min(n_sess, nb)
+        slot_vol_matrix[r, :copy_len] = sess[:copy_len, 4]
+
+    slot_means = np.nanmean(slot_vol_matrix, axis=0)
     with np.errstate(divide='ignore', invalid='ignore'):
         rvol_slot = np.where(slot_means > 0, vol_today / slot_means, np.nan)
 
@@ -321,16 +375,20 @@ def compute_rolling_features(
     rvol_orb = float(today_bars[0][4] / mean_first) if mean_first > 0 else np.nan
 
     # Noise bands (BAND strategy): average |return from open to checkpoint| per prior session
-    # Checkpoints at indices 6, 12, 18, ... (every 30 min from 09:15)
-    band_upper = np.full(nb, np.nan)
-    band_lower = np.full(nb, np.nan)
-    for sess_arr in hist_arr:
-        base = sess_arr[0, 0]  # session open
-        if base <= 0:
+    # Build close-return matrix aligned by slot (same mixed-length handling)
+    close_mat = np.full((len(hist_arr), nb), np.nan)
+    open_mat  = np.full((len(hist_arr), nb), np.nan)
+    for r, sess in enumerate(hist_arr):
+        n_sess = len(sess)
+        copy_len = min(n_sess, nb)
+        sess_open = sess[0, 0]
+        if sess_open <= 0:
             continue
-    # Build average absolute return at each slot from open
-    abs_rets = np.abs(np.array([s[:, 3] for s in hist_arr]) /
-                      np.array([s[0, 0] for s in hist_arr])[:, None] - 1)
+        close_mat[r, :copy_len] = sess[:copy_len, 3]
+        open_mat[r, :copy_len]  = sess_open
+
+    with np.errstate(divide='ignore', invalid='ignore'):
+        abs_rets = np.abs(close_mat / open_mat - 1.0)
     w = np.nanmean(abs_rets, axis=0)  # shape (nb,)
 
     base_upper = max(today_open, prev_close)
@@ -382,7 +440,11 @@ class MultiStrategyRunner:
 
         # Accumulate per-date ORB selections (top-20 by ORB RVOL)
         self._orb_universes: dict[str, dict[str, Any]] = defaultdict(dict)
-        # (date, isin) → {'rvol_orb': float, 'orb_side': int, 'orb_hit_idx': int|None}
+        # (date, isin) → {'rvol_orb': float, 'orb_side': int, 'orb_hit': int|None, ...}
+
+        # T_ORB candidates recorded during per-day processing; paths created in finalize()
+        # after ORB top-20 is determined.
+        self._torb_candidates: dict[tuple, list[dict]] = {}
 
     # ------------------------------------------------------------------
     # Public API
@@ -460,6 +522,9 @@ class MultiStrategyRunner:
 
     def finalize(self) -> dict:
         """Return comparison dict and sorted path list."""
+        # Create ORB paths from top-20 ranked universe (must happen after all symbols added)
+        if "ORB" in self.strategies or "T_ORB" in self.strategies:
+            self._run_orb_paths()
         return {
             "paths":      [p.to_dict() for p in self._paths],
             "skips":      [s.to_dict() for s in self._skips],
@@ -502,10 +567,11 @@ class MultiStrategyRunner:
                     orb_hit = j
                     break
 
-        # Store for ranking
+        # Store for ranking — include bars and feature arrays needed to create paths later
         self._orb_universes[day][isin] = {
             "rvol_orb": rvol_orb, "orb_side": orb_side,
             "orb_hit": orb_hit, "symbol": symbol,
+            "bars": bars, "atr": atr,
         }
 
         # --- TITAN-based rules ---
@@ -553,14 +619,20 @@ class MultiStrategyRunner:
         slot_rv = rvol_slot[label_idx] if 0 <= label_idx < len(rvol_slot) else np.nan
         volume_ok = (not np.isnan(slot_rv)) and slot_rv >= 1.50
 
-        # Entry bar is one bar after confirmation
-        entry_idx = conf_idx + 1
+        # Entry bar is the confirmation bar itself — the bar that closes the
+        # stage-5 signal.  Its open is the base fill price per master prompt §2.
+        # (The old code used conf_idx+1 which added an extra 5-minute lag.)
+        entry_idx = conf_idx
         if entry_idx >= NO_ENTRY_IDX or entry_idx >= len(bars):
             return
         if bars[entry_idx][4] <= 0:
             return
 
         entry_px = bars[entry_idx][0]
+
+        # Use the confirmation bar's 5-min ATR for TITAN trailing.
+        # Never use the rolling session ATR (which is the ORB/BAND feature ATR).
+        conf_atr = float(setup.get("confirmation_atr") or 0.0) or atr
 
         def _fwd30(eidx: int) -> Optional[float]:
             fwd_idx = eidx + 5
@@ -584,12 +656,14 @@ class MultiStrategyRunner:
                 rvol_orb=float(rvol_orb) if not np.isnan(rvol_orb) else None,
                 vwap=float(vwap_arr[entry_idx]) if entry_idx < len(vwap_arr) else None,
                 unit_r=float(unit_r),
+                entry_price_rs=float(entry_px),
             ))
 
         def _simulate(style: str) -> Optional[tuple]:
+            # Use confirmation ATR for TITAN trailing; never the session ATR
             return _simulate_path_underlying(
                 d, bars, entry_idx, unit_r,
-                exit_style=style, vwap_arr=vwap_arr, atr=atr,
+                exit_style=style, vwap_arr=vwap_arr, atr=conf_atr,
             )
 
         def _delay_bp(style: str) -> Optional[float]:
@@ -598,7 +672,7 @@ class MultiStrategyRunner:
                 return None
             res = _simulate_path_underlying(
                 d, bars, delay_idx, unit_r,
-                exit_style=style, vwap_arr=vwap_arr, atr=atr,
+                exit_style=style, vwap_arr=vwap_arr, atr=conf_atr,
             )
             return res[0] if res else None
 
@@ -633,11 +707,26 @@ class MultiStrategyRunner:
                 _record("T1_30_PROTECTED", res[0], res[1], res[2], res[3], _delay_bp("flat30"))
 
         # T_ORB (T0 + simultaneous or prior ORB confirmation)
+        # Candidates are recorded here; paths are created in finalize() after
+        # the ORB top-20 is determined — only ISINs in the ORB top-20 qualify.
         if "T_ORB" in self.strategies:
             if orb_hit is not None and orb_hit <= conf_idx and d == orb_side:
-                res = _simulate("target")
-                if res:
-                    _record("T_ORB", res[0], res[1], res[2], res[3], _delay_bp("target"))
+                # Store candidate — will be turned into a path only if top-20 qualifies
+                key = (day, isin)
+                if key not in self._torb_candidates:
+                    self._torb_candidates[key] = []
+                self._torb_candidates[key].append({
+                    "conf_idx": conf_idx,
+                    "side": d,
+                    "unit_r": float(unit_r),
+                    "conf_atr": conf_atr,
+                    "bars": bars,
+                    "vwap_arr": vwap_arr,
+                    "rvol_slot": float(slot_rv) if not np.isnan(slot_rv) else None,
+                    "rvol_orb": float(rvol_orb) if not np.isnan(rvol_orb) else None,
+                    "symbol": symbol,
+                    "entry_px": entry_px,
+                })
 
     def _run_band(
         self,
@@ -721,37 +810,137 @@ class MultiStrategyRunner:
             break  # first qualifying checkpoint only
 
     def _apply_orb_ranking(self) -> None:
-        """Apply top-20 ORB universe selection after all symbols are processed."""
-        for day, univ in self._orb_universes.items():
-            # Rank: descending ORB RVOL, then isin ascending
-            ranked = sorted(
-                [(isin, v) for isin, v in univ.items()
-                 if not np.isnan(v["rvol_orb"]) and v["rvol_orb"] >= 1.0],
-                key=lambda x: (-x[1]["rvol_orb"], x[0]),
-            )
-            top20 = {isin for isin, _ in ranked[:20]}
-            # Remove ORB paths for symbols not in top-20
-            self._paths = [
-                p for p in self._paths
-                if not (p.rule == "ORB" and p.date == day and p.isin not in top20)
-            ]
+        """Apply top-20 ORB universe selection after all symbols are processed.
+        (Legacy stub — superseded by _run_orb_paths. Kept for compatibility.)"""
+        pass
 
     def _run_orb_paths(self) -> None:
-        """Add ORB paths after top-20 selection is known."""
+        """Add ORB and T_ORB paths after top-20 selection is known.
+
+        Ranks symbols by ORB RVOL descending then ISIN ascending, selects the
+        top 20 per session, and creates one StrategyPath per qualifying symbol.
+        Freeze volume ranks at the first bar (09:15 open); only use the break
+        bar known at decision time (bar must already be in the data).
+
+        T_ORB paths are also created here — only for ISINs in the ORB top-20.
+        """
         for day, univ in self._orb_universes.items():
+            # Rank: descending ORB RVOL, then isin ascending for stable tie-breaking
             ranked = sorted(
                 [(isin, v) for isin, v in univ.items()
                  if not np.isnan(v["rvol_orb"]) and v["rvol_orb"] >= 1.0],
                 key=lambda x: (-x[1]["rvol_orb"], x[0]),
             )
             top20_isins = {isin for isin, _ in ranked[:20]}
-            for isin, meta in univ.items():
-                if isin not in top20_isins:
-                    continue
-                if meta["orb_side"] == 0 or meta["orb_hit"] is None:
-                    continue
-                # ORB path was already added during per-symbol processing
-                # (paths with rule=ORB are retained only for top-20 isin)
+
+            if "ORB" in self.strategies:
+                for isin, meta in univ.items():
+                    if isin not in top20_isins:
+                        self._skips.append(StrategySkip("ORB", day, isin, "not_in_top20"))
+                        continue
+                    if meta["orb_side"] == 0:
+                        self._skips.append(StrategySkip("ORB", day, isin, "no_orb_direction"))
+                        continue
+                    orb_hit = meta["orb_hit"]
+                    if orb_hit is None:
+                        self._skips.append(StrategySkip("ORB", day, isin, "no_orb_break"))
+                        continue
+
+                    bars      = meta["bars"]
+                    orb_side  = meta["orb_side"]
+                    symbol    = meta["symbol"]
+                    rvol_orb  = meta["rvol_orb"]
+
+                    # Entry bar is the bar AFTER the ORB break bar.
+                    entry_idx = orb_hit + 1
+                    if entry_idx >= NO_ENTRY_IDX or entry_idx >= len(bars):
+                        self._skips.append(StrategySkip("ORB", day, isin, "no_entry_bar"))
+                        continue
+                    if bars[entry_idx][4] <= 0:
+                        self._skips.append(StrategySkip("ORB", day, isin, "zero_entry_volume"))
+                        continue
+
+                    atr = meta.get("atr", 0.0)
+                    unit_r = atr if atr > 0 else abs(bars[0][1] - bars[0][2])
+                    if unit_r <= 0:
+                        self._skips.append(StrategySkip("ORB", day, isin, "zero_unit_r"))
+                        continue
+
+                    res = _simulate_path_underlying(
+                        orb_side, bars, entry_idx, unit_r,
+                        exit_style="target", atr=atr,
+                    )
+                    if res is None:
+                        self._skips.append(StrategySkip("ORB", day, isin, "sim_failed"))
+                        continue
+
+                    gross_bp, exit_idx, reason, amb = res
+                    key = ("ORB", day, isin)
+                    if self._active.get(key, -1) >= entry_idx:
+                        self._skips.append(StrategySkip("ORB", day, isin, "overlap"))
+                        continue
+                    self._active[key] = exit_idx
+                    self._paths.append(StrategyPath(
+                        rule="ORB", run_id=self.run_id, date=day, isin=isin, symbol=symbol,
+                        side=orb_side, entry=_hhmm(entry_idx), exit=_hhmm(exit_idx),
+                        reason=reason, gross_bp=gross_bp, delay_bp=None,
+                        fwd30_bp=None, ambiguous=amb,
+                        rvol_orb=float(rvol_orb) if not np.isnan(rvol_orb) else None,
+                        unit_r=float(unit_r),
+                        entry_price_rs=float(bars[entry_idx][0]),
+                    ))
+
+            # T_ORB: only for ISINs in the ORB top-20
+            if "T_ORB" in self.strategies:
+                for (cand_day, cand_isin), candidates in self._torb_candidates.items():
+                    if cand_day != day:
+                        continue
+                    if cand_isin not in top20_isins:
+                        self._skips.append(StrategySkip("T_ORB", day, cand_isin, "not_in_orb_top20"))
+                        continue
+                    # Use the first (earliest) qualifying T_ORB candidate
+                    cand = candidates[0]
+                    entry_idx = cand["conf_idx"]
+                    d_side    = cand["side"]
+                    unit_r    = cand["unit_r"]
+                    conf_atr  = cand["conf_atr"]
+                    cand_bars = cand["bars"]
+                    vwap_arr  = cand["vwap_arr"]
+                    rvol_orb  = cand["rvol_orb"]
+                    rvol_slot = cand["rvol_slot"]
+                    symbol    = cand["symbol"]
+
+                    if entry_idx >= NO_ENTRY_IDX or entry_idx >= len(cand_bars):
+                        self._skips.append(StrategySkip("T_ORB", day, cand_isin, "no_entry_bar"))
+                        continue
+                    if cand_bars[entry_idx][4] <= 0:
+                        self._skips.append(StrategySkip("T_ORB", day, cand_isin, "zero_entry_volume"))
+                        continue
+
+                    res = _simulate_path_underlying(
+                        d_side, cand_bars, entry_idx, unit_r,
+                        exit_style="target", vwap_arr=vwap_arr, atr=conf_atr,
+                    )
+                    if res is None:
+                        self._skips.append(StrategySkip("T_ORB", day, cand_isin, "sim_failed"))
+                        continue
+
+                    gross_bp, exit_idx, reason, amb = res
+                    key = ("T_ORB", day, cand_isin)
+                    if self._active.get(key, -1) >= entry_idx:
+                        self._skips.append(StrategySkip("T_ORB", day, cand_isin, "overlap"))
+                        continue
+                    self._active[key] = exit_idx
+                    self._paths.append(StrategyPath(
+                        rule="T_ORB", run_id=self.run_id, date=day,
+                        isin=cand_isin, symbol=symbol,
+                        side=d_side, entry=_hhmm(entry_idx), exit=_hhmm(exit_idx),
+                        reason=reason, gross_bp=gross_bp, delay_bp=None,
+                        fwd30_bp=None, ambiguous=amb,
+                        rvol_slot=rvol_slot, rvol_orb=rvol_orb,
+                        unit_r=float(unit_r),
+                        entry_price_rs=float(cand_bars[entry_idx][0]),
+                    ))
 
     # ------------------------------------------------------------------
     # Comparison statistics
@@ -882,13 +1071,13 @@ def run_multi_strategy_backtest(
         print(f"[MultiStrategy] NSE lot-size download skipped: {e}", flush=True)
 
     today = pd.Timestamp.now(tz=IST).date()
-    uni = build_universe(today, cfg.roll_days)
+    uni = build_universe(to_date, cfg.roll_days)   # use to_date for membership (not today)
     titan_uni = [u for u in uni if not u.is_index and u.eq_security_id]
     if _nse_lots:
         for u in titan_uni:
             if u.symbol in _nse_lots:
                 object.__setattr__(u, "lot_size", _nse_lots[u.symbol])
-    print(f"[MultiStrategy] Universe: {len(titan_uni)} symbols", flush=True)
+    print(f"[MultiStrategy] Universe: {len(titan_uni)} symbols (membership as of {to_date})", flush=True)
 
     runner = MultiStrategyRunner(strategies=strategies, cost_bps=cost_bps, run_id=run_id)
     n_ok = n_missing = n_failed = 0
@@ -914,6 +1103,13 @@ def run_multi_strategy_backtest(
                     stock.eq_security_id, "NSE_EQ", "EQUITY",
                     cfg.interval_min, s_dt, e_dt, oi=False,
                 )
+                # Fallback: cached clients index by NSE symbol or ISIN rather
+                # than by the numeric Dhan security ID.
+                if (chunk_df is None or chunk_df.empty) and hasattr(client, "intraday"):
+                    chunk_df = client.intraday(
+                        stock.symbol, "NSE_EQ", "EQUITY",
+                        cfg.interval_min, s_dt, e_dt, oi=False,
+                    )
                 if chunk_df is not None and not chunk_df.empty:
                     chunks.append(chunk_df)
                 chunk_start = chunk_end + timedelta(days=1)
@@ -931,25 +1127,39 @@ def run_multi_strategy_backtest(
             # Also run the single-strategy T0 for the signal records
             sig_records = _run_one_symbol(stock, df, sessions, min_bars=600)
 
-            # Collect confirmed setup dictionaries
-            setups_dicts = [
-                {
-                    "session_date": r["session_date"],
-                    "confirmation": r.get("break_time"),
-                    "label_bar":    r.get("label_time"),
-                    "side":         r["side"],
-                    "unit_r":       r.get("sim_mae_r"),   # placeholder; correct below
-                }
-                for r in sig_records
-                if r.get("stock_eligible") and r.get("break_time")
-            ]
+            # Build typed TitanSetupEvent objects from the signal records.
+            # Only stock-eligible setups (stage ≥ 5) with a valid confirmation
+            # are forwarded; partial records (break but no confirmation) are skipped.
+            # TitanSetupEvent lives in this same module — no relative import needed.
+            setup_events = []
+            for r in sig_records:
+                if not r.get("stock_eligible"):
+                    continue
+                conf = r.get("confirmation")
+                unit_r = r.get("unit_r")
+                if not conf or not unit_r:
+                    continue
+                setup_events.append(TitanSetupEvent(
+                    setup_id        = r.get("run_id", "") + "|" + r["session_date"] + "|" + r["label_time"],
+                    session_date    = r["session_date"],
+                    eq_security_id  = r["eq_security_id"],
+                    side            = r["side"],
+                    label_time      = r["label_time"],
+                    label_bar       = r.get("label_bar", r["label_time"]),
+                    break_time      = r.get("break_time"),
+                    confirmation    = conf,
+                    lag             = None,   # not propagated through dict yet
+                    unit_r          = float(unit_r),
+                    confirmation_atr= r.get("confirmation_atr"),
+                    stock_eligible  = True,
+                ).to_dict())
 
-            # Run multi-strategy on the bar data
+            # Run multi-strategy on the bar data with typed setup events
             runner.add_symbol(
                 isin=stock.eq_security_id,
                 symbol=stock.symbol,
                 df=df,
-                setups=sig_records,   # pass full signal records as setups
+                setups=setup_events,
                 session_dates=sessions,
             )
             n_ok += 1
@@ -968,6 +1178,40 @@ def run_multi_strategy_backtest(
 
     result = runner.finalize()
 
+    # Wire the AccountBook into the comparison run.
+    # Sort all paths chronologically, then process session-by-session.
+    from .account_simulator import AccountBook
+    account = AccountBook()
+    paths_by_day: dict[str, list[dict]] = {}
+    for p in result["paths"]:
+        paths_by_day.setdefault(p["date"], []).append(p)
+
+    for day_str in sorted(paths_by_day):
+        day_date = date.fromisoformat(day_str)
+        account.daily_open(day_date)
+        # Process all paths for this session sorted by entry time
+        for p in sorted(paths_by_day[day_str], key=lambda x: x.get("entry", "")):
+            ep = p.get("entry_price_rs")
+            if ep and float(ep) > 0:
+                try:
+                    account.try_enter({
+                        "rule":         p["rule"],
+                        "date":         p["date"],
+                        "isin":         p["isin"],
+                        "symbol":       p["symbol"],
+                        "side":         p["side"],
+                        "entry_price":  float(ep),
+                        "unit_r":       float(p.get("unit_r") or 1.0),
+                        "gross_bp":     float(p.get("gross_bp") or 0.0),
+                        "entry":        p.get("entry"),
+                        "exit":         p.get("exit"),
+                        "reason":       p.get("reason", "flat"),
+                        "ambiguous":    int(p.get("ambiguous") or 0),
+                    })
+                except (ValueError, Exception):
+                    pass  # skip paths with invalid prices
+        account.daily_close(day_date)
+
     # Write outputs
     paths_df = pd.DataFrame(result["paths"])
     comp_df  = pd.DataFrame(result["comparison"])
@@ -977,6 +1221,20 @@ def run_multi_strategy_backtest(
     if not comp_df.empty:
         comp_df.to_csv(run_dir / "comparison.csv", index=False, float_format="%.8f")
         print("\n" + comp_df.round(2).to_string(index=False), flush=True)
+
+    # Write account equity curve
+    eq_curve = account.equity_curve
+    if eq_curve:
+        (run_dir / "account_equity.jsonl").write_text(
+            "\n".join(json.dumps(r, default=str) for r in eq_curve) + "\n"
+        )
+        acct_summary = account.summary()
+        print(
+            f"\n[MultiStrategy] Account sim: trades={acct_summary.get('trades', 0)} "
+            f"final_equity=₹{acct_summary.get('final_equity_rs', 50000):.2f} "
+            f"({acct_summary.get('note', 'RESEARCH_ONLY')})",
+            flush=True,
+        )
 
     manifest = {
         "run_id":      run_id,

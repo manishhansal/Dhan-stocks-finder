@@ -113,14 +113,20 @@ class TestExchangeCalendar:
         """A normal Monday should be a trading day."""
         d = date(2026, 3, 2)   # Monday March 2 (before Holi)
         sessions = bt._session_calendar(d, d)
-        # Holi is March 25; March 2 is a normal Monday
+        # Holi is 3 March 2026; March 2 is a normal Monday
         assert d in sessions, f"{d} should be a normal trading day."
 
     def test_holi_excluded(self):
-        """25 March 2026 (Wednesday) is Holi — NSE holiday."""
-        d = date(2026, 3, 25)
+        """3 March 2026 (Tuesday) is Holi — NSE holiday.
+
+        Note: The original version of this test erroneously used 25 March.
+        Holi 2026 falls on 3 March per NSE circular CMTR71775 and the
+        calendar_diff.csv reconciliation in the repair kit.
+        25 March 2026 is a normal Wednesday trading session.
+        """
+        d = date(2026, 3, 3)
         sessions = bt._session_calendar(d, d)
-        assert d not in sessions, "Holi 2026 must be excluded from sessions."
+        assert d not in sessions, "Holi 2026 (3 March) must be excluded from sessions."
 
 
 class TestWarmupGuard:

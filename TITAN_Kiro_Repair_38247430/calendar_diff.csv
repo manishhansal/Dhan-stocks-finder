@@ -1,0 +1,20 @@
+date,app_session,archive_session,action
+2026-01-15,1,0,verify exclusion
+2026-02-19,0,1,verify inclusion
+2026-03-03,1,0,verify exclusion
+2026-03-25,0,1,verify inclusion
+2026-03-26,1,0,verify exclusion
+2026-03-31,1,0,verify exclusion
+2026-05-28,1,0,verify exclusion
+2026-06-19,0,1,verify inclusion
+2026-06-26,1,0,verify exclusion
+2026-07-07,0,1,verify inclusion
+2026-09-07,0,1,verify inclusion
+2026-09-14,1,0,verify exclusion
+2026-10-20,1,0,verify exclusion
+2026-10-23,0,1,verify inclusion
+2026-11-03,0,1,verify inclusion
+2026-11-08,0,1,special session
+2026-11-10,1,0,verify exclusion
+2026-11-11,0,1,verify inclusion
+2026-11-24,1,0,verify exclusion
