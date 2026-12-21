@@ -1,0 +1,32 @@
+{
+  "version": "d31e5e32f4e21a86",
+  "registered_at": "2026-12-21T00:00:00Z",
+  "data_sha": "",
+  "universe": "NSE F&O underlying stocks (point-in-time eligible)",
+  "primary_metric": "net_daily_return_bps",
+  "primary_rule": "T1_30_PROTECTED",
+  "trials": [
+    "T0",
+    "T1",
+    "T2",
+    "T12",
+    "T1_30_PROTECTED",
+    "ORB",
+    "BAND",
+    "T_ORB"
+  ],
+  "costs_bps": 10.0,
+  "train_months": 12,
+  "valid_months": 3,
+  "step_months": 3,
+  "embargo_days": 5,
+  "promotion_tests": [
+    "positive_net_return",
+    "positive_improvement",
+    "positive_ci_lower",
+    "net_pf_above_1",
+    "positive_at_extra_5bps"
+  ],
+  "stopping_rule": "Stop after one independent follow-up test per rule. Do not add filters after inspecting validation results.",
+  "notes": "Pre-registered plan for TITAN strategy family. Priority hypothesis: T1_30_PROTECTED. All other strategies are exploratory comparison. Master prompt \u00a77 stopping rule applies. Created 2026-12-21. Freeze date before opening any additional test window."
+}
