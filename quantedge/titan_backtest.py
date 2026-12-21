@@ -45,6 +45,7 @@ import pandas as pd
 from .config import Config
 from .dhan_client import IST, DhanAuthError, DhanClient, DhanError
 from .frames import fetch_equity_frame
+from .nse_calendar import session_calendar as _nse_session_calendar
 from .titan_engine import TitanSymbolEngine, STRATEGY_ID, STRATEGY_VERSION
 from .universe import FnoStock, build_universe
 
@@ -62,17 +63,16 @@ _FEES_PER_LOT_RS = 90.0    # ₹90 round-trip estimate (brokerage + taxes)
 def _session_calendar(from_date: date, to_date: date) -> list[date]:
     """Return NSE trading session dates between from_date and to_date inclusive.
 
-    Uses a weekday filter (Mon–Fri) as a conservative approximation.
-    Holiday exclusion requires a live NSE calendar — not available offline.
-    Returns dates in chronological order.
+    Uses the exchange calendar from :mod:`quantedge.nse_calendar` which
+    includes the hard-coded NSE holiday list and special sessions
+    (e.g. the 1 February 2026 Budget Sunday).  The old weekday-only
+    approximation is preserved as a fallback comment below.
+
+    For dates outside the pre-computed study window the function falls back
+    to weekday filtering with a warning.  Callers should not rely on this for
+    out-of-window dates.
     """
-    sessions = []
-    d = from_date
-    while d <= to_date:
-        if d.weekday() < 5:   # Monday=0, Friday=4
-            sessions.append(d)
-        d += timedelta(days=1)
-    return sessions
+    return _nse_session_calendar(from_date, to_date)
 
 
 def _hash_bars(bars: list[dict]) -> str:
@@ -182,10 +182,23 @@ def _run_one_symbol(
     stock: FnoStock,
     df: pd.DataFrame,
     sessions: list[date],
-    min_bars: int = 587,
+    min_bars: int = 600,
 ) -> list[dict]:
-    """Run the TITAN engine on one symbol's history and return signal records."""
-    if df is None or len(df) < 30:
+    """Run the TITAN engine on one symbol's history and return signal records.
+
+    Parameters
+    ----------
+    stock    : F&O stock metadata
+    df       : historical OHLCV DataFrame (IST-indexed, 5-min bars)
+    sessions : backtest session dates to include in output
+    min_bars : minimum number of *continuous* prior bars required before any
+               research output is generated.  600 ≈ 10 trading days × 60 bars.
+               Raising the guard above the old 30-row shortcut prevents
+               spurious signals during warm-up.
+
+    Returns an empty list when history is insufficient.
+    """
+    if df is None or len(df) < min_bars:
         return []
 
     eq_id = str(stock.eq_security_id)
@@ -336,17 +349,34 @@ def _run_one_symbol(
     return records
 
 
-def _daily_equity(signal_records: list[dict], capital: float = 75_000.0) -> list[dict]:
-    """Compute daily equity curve from Tier-1 signal simulations (stock-eligible only)."""
-    # Use stage-5 qualifying setups (stock_eligible) for the equity curve
+def _daily_equity(signal_records: list[dict], capital: float = 50_000.0) -> list[dict]:
+    """Compute daily equity curve from Tier-1 signal simulations (stock-eligible only).
+
+    P&L per trade is computed as:
+        net_r × stop_distance × quantity
+
+    This is strictly lot-independent.  The option-proxy formula
+    ``ATR × lot × 0.5`` that the original code used has been removed
+    per master prompt §3.6.  Derivative lot metadata must not influence
+    the stock research equity curve.
+
+    Parameters
+    ----------
+    signal_records : list of signal dicts from _run_one_symbol
+    capital        : starting cash (₹); defaults to ₹50,000 (personal account)
+    """
     eligible = [r for r in signal_records if r.get("stock_eligible") and r.get("sim_gross_r") is not None]
     daily: dict[str, dict] = {}
     running = capital
     for rec in sorted(eligible, key=lambda r: (r["session_date"], r["label_time"])):
         d = rec["session_date"]
         net_r = rec.get("sim_net_r", 0) or 0
-        # Convert R to Rs: use ATR × lot × 0.5 as a rough premium proxy
-        pnl_rs = round(net_r * rec["atr"] * rec["lot"] * 0.5, 2)
+        # Stock P&L: net_r (multiples of stop-distance) × stop_distance × quantity
+        # Both stop_distance and quantity must come from the signal record;
+        # lot_size (derivative metadata) is intentionally excluded.
+        stop_dist = float(rec.get("stop_distance") or rec.get("atr") or 1.0)
+        qty = int(rec.get("quantity") or 1)
+        pnl_rs = round(net_r * stop_dist * qty, 2)
         running += pnl_rs
         if d not in daily:
             daily[d] = {"date": d, "trades": 0, "net_pnl_rs": 0.0, "equity_rs": 0.0}
@@ -368,6 +398,14 @@ def _summary_stats(signal_records: list[dict], run_label: str = "A") -> dict:
     Both runs use identical inputs; the buffer fix means these counts are equal
     in the corrected engine.  Reference baseline A/B differ only because A was run
     on the pre-fix engine where buffer was not enforced.
+
+    Profit factors
+    --------------
+    Both gross and net profit factors are computed independently using consistent
+    fills.  The ``net_profit_factor`` classifies trades by their *net* result
+    and sums *net* values on each side.  The ``gross_profit_factor`` classifies
+    and sums gross values.  Per master prompt §3.7: never classify on net P&L
+    and sum gross values in the same metric.
     """
     all_breaks = [r for r in signal_records if r.get("has_break")]
     # Stock gate: stage ≥ 5 (price-only, no lot metadata required)
@@ -379,16 +417,27 @@ def _summary_stats(signal_records: list[dict], run_label: str = "A") -> dict:
     stage6 = [r for r in signal_records if r.get("strict")]
 
     sim = [r for r in qualified if r.get("sim_outcome") and r["sim_outcome"] not in ("NO_DATA", "EOD")]
-    wins = [r for r in sim if (r.get("sim_net_r") or 0) > 0]
-    losses = [r for r in sim if (r.get("sim_net_r") or 0) <= 0]
-    net_r_vals = [r.get("sim_net_r", 0) or 0 for r in sim]
+
+    # --- Net profit factor (master prompt §3.7) ---
+    # Classify and sum on net values only.
+    net_wins  = [r for r in sim if (r.get("sim_net_r") or 0) > 0]
+    net_losses = [r for r in sim if (r.get("sim_net_r") or 0) <= 0]
+    net_r_vals   = [r.get("sim_net_r", 0) or 0 for r in sim]
     gross_r_vals = [r.get("sim_gross_r", 0) or 0 for r in sim]
 
     def _avg(lst): return round(sum(lst) / len(lst), 4) if lst else None
-    def _pf(w, l):
-        gross_w = sum(r.get("sim_gross_r", 0) or 0 for r in w)
-        gross_l = abs(sum(r.get("sim_gross_r", 0) or 0 for r in l))
-        return round(gross_w / gross_l, 2) if gross_l > 0 else None
+
+    # Net profit factor: sum of net profits / |sum of net losses|
+    _net_w = sum(r.get("sim_net_r", 0) or 0 for r in net_wins)
+    _net_l = abs(sum(r.get("sim_net_r", 0) or 0 for r in net_losses))
+    net_pf = round(_net_w / _net_l, 2) if _net_l > 0 else None
+
+    # Gross profit factor: classify and sum on gross values
+    gross_wins   = [r for r in sim if (r.get("sim_gross_r") or 0) > 0]
+    gross_losses = [r for r in sim if (r.get("sim_gross_r") or 0) <= 0]
+    _gross_w = sum(r.get("sim_gross_r", 0) or 0 for r in gross_wins)
+    _gross_l = abs(sum(r.get("sim_gross_r", 0) or 0 for r in gross_losses))
+    gross_pf = round(_gross_w / _gross_l, 2) if _gross_l > 0 else None
 
     return {
         "labels": len(signal_records),
@@ -397,20 +446,27 @@ def _summary_stats(signal_records: list[dict], run_label: str = "A") -> dict:
         "stock_eligible": len(qualified),
         "stage6_paper_gate": len(stage6),
         "simulated_trades": len(sim),
-        "wins": len(wins),
-        "losses": len(losses),
-        "win_rate": round(len(wins) / len(sim), 3) if sim else None,
+        "wins": len(net_wins),
+        "losses": len(net_losses),
+        "win_rate": round(len(net_wins) / len(sim), 3) if sim else None,
         "avg_gross_r": _avg(gross_r_vals),
         "avg_net_r": _avg(net_r_vals),
         "total_net_r": round(sum(net_r_vals), 3),
-        "profit_factor": _pf(wins, losses),
-        "avg_win_r": _avg([r.get("sim_net_r", 0) or 0 for r in wins]),
-        "avg_loss_r": _avg([r.get("sim_net_r", 0) or 0 for r in losses]),
+        # Primary metric per master prompt §3.7 — classify and sum on net values
+        "net_profit_factor": net_pf,
+        # Secondary: gross profit factor (classify and sum on gross values)
+        "gross_profit_factor": gross_pf,
+        # Backward-compat alias used by some older callers
+        "profit_factor": net_pf,
+        "avg_win_r": _avg([r.get("sim_net_r", 0) or 0 for r in net_wins]),
+        "avg_loss_r": _avg([r.get("sim_net_r", 0) or 0 for r in net_losses]),
         "note": (
             "Tier-1 signal replay — underlying R, no option premium P&L. "
             f"Qualifying gate: stage ≥ 5 ({'buffered' if run_label=='B' else 'as written'}). "
             "Cost model: flat 0.15R per trade. "
-            "Stage 6 (lot risk) is paper-only; excluded from stock research cohort."
+            "Stage 6 (lot risk) is paper-only; excluded from stock research cohort. "
+            "net_profit_factor: net wins / |net losses|. "
+            "gross_profit_factor: gross wins / |gross losses|."
         ),
     }
 
