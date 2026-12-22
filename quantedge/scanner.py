@@ -225,6 +225,8 @@ def _make_cached_client(cache_dir: "Path | None"):
     class _EmptyClient:
         def intraday(self, *_a, **_kw):
             return pd.DataFrame()
+        def get_offline_symbols(self):
+            return []
 
     if cache_dir is None:
         print(
@@ -348,6 +350,25 @@ def _make_cached_client(cache_dir: "Path | None"):
                     to_ts = to_ts.tz_convert("Asia/Kolkata")
                 df = df[df.index <= to_ts]
             return df
+
+        def get_offline_symbols(self):
+            """Return offline universe as SimpleNamespace objects (like FnoStock).
+
+            Used by run_multi_strategy_backtest when offline=True to avoid any
+            network call to build_universe() or get_fo_universe_on_date().
+            """
+            from types import SimpleNamespace as _NS
+            result = []
+            for isin, rec in index.items():
+                sym = str(rec.get("symbol") or isin).strip().upper()
+                result.append(_NS(
+                    symbol=sym,
+                    eq_security_id=isin,
+                    tick_size=float(rec.get("tick", 0.05)),
+                    is_index=False,
+                    lot_size=int(rec.get("lot", 1)),
+                ))
+            return result
 
     return _CachedClient()
 
@@ -488,12 +509,48 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"Unknown strategies: {invalid}. Valid: {KNOWN_STRATEGIES}",
                       file=sys.stderr)
                 return 1
-            return run_multi_strategy_backtest(
+            # An explicitly supplied --research-plan path must already exist.
+            offline_plan_path = getattr(a, "research_plan", None)
+            if offline_plan_path and not Path(offline_plan_path).exists():
+                print(
+                    f"[Research] Research plan not found: {offline_plan_path}\n"
+                    "Create a frozen plan with --walk-forward on a first run, "
+                    "then supply that plan file with --research-plan.",
+                    file=sys.stderr,
+                )
+                return 1
+            run_dir_ref: list = []
+            rc = run_multi_strategy_backtest(
                 bt_client, cfg, from_date, to_date, OUT_DIR,
                 strategies=strategies,
                 run_label=getattr(a, "run_label", "comparison"),
                 offline=True,
+                out_dir_ref=run_dir_ref,
             )
+            # Walk-forward in offline mode — uses the precise run directory
+            # (not a filename glob) so stale CSVs from previous runs are ignored.
+            walk_fwd_offline = getattr(a, "walk_forward", False)
+            if rc == 0 and walk_fwd_offline and offline_plan_path and run_dir_ref:
+                from .walk_forward import load_or_create_plan, WalkForwardEngine
+                plan = load_or_create_plan(Path(offline_plan_path))
+                wf_csv = run_dir_ref[0] / "candidate_paths.csv"
+                if wf_csv.exists():
+                    wf_paths = pd.read_csv(wf_csv)
+                    engine = WalkForwardEngine(plan=plan, paths_df=wf_paths)
+                    engine.run(from_date, to_date)
+                    engine.to_csv(run_dir_ref[0])
+                    summary = engine.summary()
+                    print("\n--- Walk-Forward Summary (offline) ---")
+                    for row in summary.get("rules", []):
+                        print(f"  {row['rule']:20s}  "
+                              f"windows={row['n_windows']}  "
+                              f"positive={row['n_positive_windows']}  "
+                              f"mean_net={row['mean_net_bps']:+.2f}bps  "
+                              f"{row['verdict']}")
+                else:
+                    print("[Walk-forward] No candidate_paths.csv found after backtest.",
+                          file=sys.stderr)
+            return rc
         return _run_titan_backtest(
             bt_client, cfg, from_date, to_date, OUT_DIR,
             run_label=getattr(a, "run_label", "A"),
@@ -579,26 +636,37 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
             # Also create/load research plan
             plan_path = Path(research_plan_path) if research_plan_path else OUT_DIR / "research-plan.json"
+            # An explicitly supplied --research-plan path must already exist.
+            # We never auto-create a frozen plan from a path the user provided
+            # explicitly — that would silently ignore a missing pre-registered plan.
+            if research_plan_path and not plan_path.exists():
+                print(
+                    f"[Research] Research plan not found: {plan_path}\n"
+                    "Create a frozen plan with --walk-forward on a first run, "
+                    "then supply that plan file with --research-plan.",
+                    file=sys.stderr,
+                )
+                return 1
             from .walk_forward import load_or_create_plan
             plan = load_or_create_plan(plan_path, notes="Created by CLI on first run")
             print(f"[Research] Plan version: {plan.version}  ({plan_path})", flush=True)
+            run_dir_ref_online: list = []
             rc = run_multi_strategy_backtest(
                 bt_client, cfg, from_date, to_date, OUT_DIR,
                 strategies=strategies,
                 run_label=getattr(a, "run_label", "comparison"),
                 offline=offline,
+                out_dir_ref=run_dir_ref_online,
             )
-            if rc == 0 and walk_fwd:
-                # Walk-forward on paths CSV
-                run_dir_glob = sorted(
-                    (OUT_DIR / "backtesting").glob(f"multi_{a.run_label}_*/candidate_paths.csv")
-                )
-                if run_dir_glob:
-                    paths_df = pd.read_csv(run_dir_glob[-1])
+            if rc == 0 and walk_fwd and run_dir_ref_online:
+                # Use the precise run directory — never glob for the last CSV.
+                wf_dir = run_dir_ref_online[0]
+                wf_csv = wf_dir / "candidate_paths.csv"
+                if wf_csv.exists():
+                    paths_df = pd.read_csv(wf_csv)
                     from .walk_forward import WalkForwardEngine
                     engine = WalkForwardEngine(plan=plan, paths_df=paths_df)
                     results = engine.run(from_date, to_date)
-                    wf_dir = run_dir_glob[-1].parent
                     engine.to_csv(wf_dir)
                     summary = engine.summary()
                     print("\n--- Walk-Forward Summary ---")
@@ -632,6 +700,21 @@ def main(argv: list[str] | None = None) -> int:
             )
         else:
             shadow_mode = "review"
+
+        # When --shadow-only is requested with an explicit --research-plan, the
+        # plan file must already exist.  A missing plan is a configuration error —
+        # never start the service and risk orphaned signal logs.
+        research_plan_path = getattr(a, "research_plan", None)
+        if getattr(a, "shadow_only", False) and research_plan_path:
+            _plan_path = Path(research_plan_path)
+            if not _plan_path.exists():
+                print(
+                    f"[Shadow] Research plan not found: {_plan_path}\n"
+                    "Shadow mode requires a valid frozen research plan. "
+                    "Run --walk-forward first to create one.",
+                    file=sys.stderr,
+                )
+                return 1
 
         phase = ScannerPhase.WAITING_FOR_PREPARE
         universe: list[FnoStock] | None = None

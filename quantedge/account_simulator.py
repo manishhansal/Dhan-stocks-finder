@@ -370,7 +370,17 @@ class AccountBook:
         entry_price = float(raw_entry_price)
         exit_price  = entry_price * (1 + side * gross_bp / 10_000.0)
 
-        # Eligibility checks
+        # --- Advance simulation clock ----------------------------------------
+        # Close any open positions whose scheduled exit is at or before the
+        # new entry time.  This releases reserved cash before we size the new
+        # order, without touching any future outcome information.
+        if entry_hhmm:
+            for pos in list(self._open):
+                if pos.get("exit_hhmm", "") <= entry_hhmm:
+                    self._close_position(pos, pos["last_price"])
+                    self._open.remove(pos)
+
+        # Re-check eligibility after the clock advance
         if self._daily_locked:
             return self._skip(rule, day, isin, symbol, "daily_loss_locked")
 
@@ -380,7 +390,7 @@ class AccountBook:
         if any(p["isin"] == isin for p in self._open):
             return self._skip(rule, day, isin, symbol, "duplicate_underlying")
 
-        # Size the position
+        # Re-compute remaining_budget after closes
         remaining_budget = MAX_CONCURRENT_RISK_RS - self.open_planned_risk
         qty, sizing = compute_max_shares(
             entry_price=entry_price,
@@ -392,40 +402,45 @@ class AccountBook:
         if qty < 1:
             return self._skip(rule, day, isin, symbol, "cannot_afford_1_share")
 
-        # Compute costs
+        # --- Compute costs for the fill record (actual exit from gross_bp) --
         cm = DhanEquityCostModel(entry_price, exit_price, qty, "BUY" if side == 1 else "SELL")
         total_cost = cm.total_rs
         notional   = entry_price * qty
-        planned_loss = unit_r * qty + total_cost
 
-        # Reserve cash
-        self._reserved += notional + total_cost
+        # --- Reservation uses stop-exit so it is independent of gross_bp ----
+        # This ensures that a future outcome (gross_bp) cannot change the
+        # buying power seen by subsequent same-session entries.
+        stop_exit_price = entry_price - side * unit_r
+        cm_stop = DhanEquityCostModel(
+            entry_price, stop_exit_price, qty, "BUY" if side == 1 else "SELL"
+        )
+        reserved_cost = cm_stop.total_rs
+        # Planned loss is also stop-based so open_planned_risk is outcome-neutral
+        planned_loss = unit_r * qty + reserved_cost
+
+        # Reserve cash: notional + worst-case (stop) cost estimate
+        self._reserved += notional + reserved_cost
+
+        # --- Add to open positions (cash stays reserved until exit) ----------
         pos_record = {
-            "rule":           rule,
-            "date":           day,
-            "isin":           isin,
-            "symbol":         symbol,
-            "side":           side,
-            "entry_price":    entry_price,
-            "qty":            qty,
-            "unit_r":         unit_r,
+            "rule":            rule,
+            "date":            day,
+            "isin":            isin,
+            "symbol":          symbol,
+            "side":            side,
+            "entry_price":     entry_price,
+            "qty":             qty,
+            "unit_r":          unit_r,
             "planned_loss_rs": planned_loss,
-            "last_price":     exit_price,
+            "last_price":      exit_price,     # actual exit (from gross_bp)
+            "exit_hhmm":       exit_hhmm,      # used by advance-clock on next entry
+            "reserved_cost":   reserved_cost,  # exact amount reserved for release
         }
-        # Simulate the full outcome immediately (all paths come with pre-computed gross_bp).
-        # Do NOT add to _open — the position is fully closed in this same call.
-        # Adding to _open and then calling _close_position inside try_enter would
-        # cause daily_close to realize the P&L a second time.
+        self._open.append(pos_record)
+
+        # --- Fill record (P&L computable now since gross_bp is pre-known) ----
         gross_pnl = side * (exit_price - entry_price) * qty
         net_pnl   = gross_pnl - total_cost
-
-        # Directly update cash (bypass _close_position to avoid double-accounting)
-        self._reserved = max(0.0, self._reserved - (notional + total_cost))
-        self._cash += net_pnl
-        if net_pnl < 0:
-            self._daily_loss += abs(net_pnl)
-        if self._daily_loss >= DAILY_LOSS_LOCK_RS:
-            self._daily_locked = True
 
         gross_bps = gross_bp
         net_bps   = gross_bps - cm.cost_bps_entry
@@ -453,17 +468,25 @@ class AccountBook:
         return fill
 
     def _close_position(self, pos: dict, exit_price: float) -> None:
-        """Release reservation for a closed position."""
-        entry_px = pos["entry_price"]
-        qty = pos["qty"]
-        notional = entry_px * qty
-        cm = DhanEquityCostModel(entry_px, exit_price, qty)
-        total_cost = cm.total_rs
-        reserved = notional + total_cost
+        """Release reservation and settle P&L for a closed position.
 
-        self._reserved = max(0.0, self._reserved - reserved)
-        gross_pnl = pos["side"] * (exit_price - entry_px) * qty
-        net_pnl   = gross_pnl - total_cost
+        Releases exactly the amount that was reserved at entry (stop-based cost),
+        then applies actual P&L using the actual exit price.
+        """
+        entry_px      = pos["entry_price"]
+        qty           = pos["qty"]
+        side          = pos.get("side", 1)
+        notional      = entry_px * qty
+        reserved_cost = pos.get("reserved_cost", 0.0)
+
+        # Release exactly what was reserved (stop-based cost estimate)
+        self._reserved = max(0.0, self._reserved - notional - reserved_cost)
+
+        # Compute actual P&L at the actual exit price
+        cm = DhanEquityCostModel(entry_px, exit_price, qty, "BUY" if side == 1 else "SELL")
+        actual_cost = cm.total_rs
+        gross_pnl   = side * (exit_price - entry_px) * qty
+        net_pnl     = gross_pnl - actual_cost
 
         self._cash += net_pnl
         if net_pnl < 0:

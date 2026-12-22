@@ -1,0 +1,16 @@
+revision,test,outcome,reproduction
+43639126,test_cash_stays_reserved_until_exit,FAIL,499 + 498 + 497 + 496 shares at INR 100 simultaneously
+43639126,test_position_limit_binds_even_when_cash_is_available,FAIL,Four concurrent positions of 49 shares each
+43639126,test_second_position_in_same_underlying_is_blocked,FAIL,Overlapping order in the same stock accepted
+43639126,test_future_outcome_cannot_change_earlier_buying_power,FAIL,09:40 qty 503 versus 494 when only the 11:50 outcome changed
+43639126,test_cash_reusable_after_actual_exit,PASS,Settled cash can be reused later
+43639126,test_closed_position_is_counted_once,PASS,Single close leaves expected end-of-day equity
+43639126,test_offline_cli_never_attempts_http,FAIL,Two requests attempted with HTTP blocked
+43639126,test_eight_sessions_cannot_pass_as_annual_validation,FAIL,Successful exit code on only eight synthetic sessions
+43639126,test_nonexistent_frozen_plan_stops_before_comparison,FAIL,Comparison dispatched despite a missing explicit plan
+43639126,test_later_orb_close_cannot_confirm_a_past_titan_entry,FAIL,09:40 close approved 09:35 entry
+43639126,test_simultaneous_confirmation_is_allowed,PASS,09:35 close can confirm at 09:35
+43639126,test_low_prior_daily_volume_is_excluded_before_ranking,FAIL,Opening path created below volume minimum
+43639126,test_normalized_atr_at_or_below_one_percent_is_excluded,FAIL,Opening path created for 0.8 percent normalized range
+43639126,test_orb_hard_stop_uses_tenth_of_prior_daily_atr,FAIL,Stop distance 2.0 instead of 0.2
+43639126,test_shadow_rejects_missing_plan_before_starting_service,FAIL,Missing plan still started mocked review service

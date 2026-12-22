@@ -507,6 +507,15 @@ class MultiStrategyRunner:
             # Only produce paths on target session dates
             if d in sessions_set:
                 day_setups = [s for s in setups if s.get("session_date") == str(d)]
+                # Mean total daily volume from prior SLOT_HISTORY_SESSIONS sessions
+                # (independent of today's outcome — no future data).
+                if len(history) >= SLOT_HISTORY_SESSIONS:
+                    recent = history[-SLOT_HISTORY_SESSIONS:]
+                    mean_daily_vol = float(
+                        np.mean([sum(b[4] for b in sess) for sess in recent])
+                    )
+                else:
+                    mean_daily_vol = 0.0
                 self._process_day(
                     isin=isin, symbol=symbol, day=str(d),
                     bars=bars, vwap_arr=vwap_arr,
@@ -514,6 +523,7 @@ class MultiStrategyRunner:
                     band_upper=band_upper, band_lower=band_lower,
                     atr=atr, prev_close=prev_close,
                     setups=day_setups, nb=nb,
+                    mean_daily_vol=mean_daily_vol,
                 )
 
             prev_close = bars[-1][3] if bars else prev_close
@@ -545,6 +555,7 @@ class MultiStrategyRunner:
         band_upper: np.ndarray, band_lower: np.ndarray,
         atr: float, prev_close: float,
         setups: list[dict], nb: int,
+        mean_daily_vol: float = 0.0,
     ) -> None:
         # --- ORB direction and breakout ---
         orb_side  = 0
@@ -569,9 +580,14 @@ class MultiStrategyRunner:
 
         # Store for ranking — include bars and feature arrays needed to create paths later
         self._orb_universes[day][isin] = {
-            "rvol_orb": rvol_orb, "orb_side": orb_side,
-            "orb_hit": orb_hit, "symbol": symbol,
-            "bars": bars, "atr": atr,
+            "rvol_orb":       rvol_orb,
+            "orb_side":       orb_side,
+            "orb_hit":        orb_hit,
+            "symbol":         symbol,
+            "bars":           bars,
+            "atr":            atr,
+            "mean_daily_vol": mean_daily_vol,
+            "today_open":     bars[0][0] if bars else 0.0,
         }
 
         # --- TITAN-based rules ---
@@ -710,7 +726,12 @@ class MultiStrategyRunner:
         # Candidates are recorded here; paths are created in finalize() after
         # the ORB top-20 is determined — only ISINs in the ORB top-20 qualify.
         if "T_ORB" in self.strategies:
-            if orb_hit is not None and orb_hit <= conf_idx and d == orb_side:
+            # orb_hit is the bar index whose CLOSE crosses the ORB level.
+            # conf_idx is the bar whose OPEN is used as the TITAN entry fill.
+            # The ORB break must be FULLY KNOWN (close confirmed) before the
+            # entry bar opens — strict less-than prevents using a 09:40 close
+            # to justify a 09:35 entry (look-ahead bias).
+            if orb_hit is not None and orb_hit < conf_idx and d == orb_side:
                 # Store candidate — will be turned into a path only if top-20 qualifies
                 key = (day, isin)
                 if key not in self._torb_candidates:
@@ -825,13 +846,44 @@ class MultiStrategyRunner:
         T_ORB paths are also created here — only for ISINs in the ORB top-20.
         """
         for day, univ in self._orb_universes.items():
-            # Rank: descending ORB RVOL, then isin ascending for stable tie-breaking
+            # Rank: descending ORB RVOL, then isin ascending for stable tie-breaking.
+            # Pre-filter: mean daily volume ≥ 1,000,000 shares AND
+            #             mean ATR / today's open > 1% (master prompt §3).
+            MIN_MEAN_DAILY_VOL = 1_000_000
+            MIN_NORM_ATR       = 0.01     # 1%
+
+            def _eligible(isin: str, v: dict) -> bool:
+                if np.isnan(v["rvol_orb"]) or v["rvol_orb"] < 1.0:
+                    return False
+                # Volume threshold (computed from prior sessions)
+                if v.get("mean_daily_vol", 0.0) < MIN_MEAN_DAILY_VOL:
+                    return False
+                # Normalized ATR threshold
+                atr_v      = v.get("atr", 0.0)
+                today_open = v.get("today_open", 0.0)
+                if today_open <= 0 or atr_v / today_open <= MIN_NORM_ATR:
+                    return False
+                return True
+
             ranked = sorted(
-                [(isin, v) for isin, v in univ.items()
-                 if not np.isnan(v["rvol_orb"]) and v["rvol_orb"] >= 1.0],
+                [(isin, v) for isin, v in univ.items() if _eligible(isin, v)],
                 key=lambda x: (-x[1]["rvol_orb"], x[0]),
             )
             top20_isins = {isin for isin, _ in ranked[:20]}
+
+            # Record skip reasons for all ineligible ISINs
+            for isin, v in univ.items():
+                if not _eligible(isin, v):
+                    if np.isnan(v.get("rvol_orb", float("nan"))) or v.get("rvol_orb", 0) < 1.0:
+                        skip_reason = "below_orb_rvol"
+                    elif v.get("mean_daily_vol", 0.0) < MIN_MEAN_DAILY_VOL:
+                        skip_reason = "below_volume_minimum"
+                    else:
+                        skip_reason = "below_normalized_atr"
+                    if "ORB" in self.strategies:
+                        self._skips.append(StrategySkip("ORB", day, isin, skip_reason))
+                    if "T_ORB" in self.strategies:
+                        self._skips.append(StrategySkip("T_ORB", day, isin, skip_reason))
 
             if "ORB" in self.strategies:
                 for isin, meta in univ.items():
@@ -861,7 +913,9 @@ class MultiStrategyRunner:
                         continue
 
                     atr = meta.get("atr", 0.0)
-                    unit_r = atr if atr > 0 else abs(bars[0][1] - bars[0][2])
+                    # Hard stop is 0.10 × prior daily ATR (master prompt §3).
+                    # A prior ATR of ₹2 implies ₹0.20 risk per share.
+                    unit_r = 0.10 * atr if atr > 0 else 0.10 * abs(bars[0][1] - bars[0][2])
                     if unit_r <= 0:
                         self._skips.append(StrategySkip("ORB", day, isin, "zero_unit_r"))
                         continue
@@ -1014,6 +1068,7 @@ def run_multi_strategy_backtest(
     run_label: str = "comparison",
     offline: bool = False,
     cost_bps: float = 10.0,
+    out_dir_ref: Optional[list] = None,
 ) -> int:
     """Run the multi-strategy backtest for the requested strategies.
 
@@ -1023,15 +1078,18 @@ def run_multi_strategy_backtest(
 
     Parameters
     ----------
-    client     : DhanClient (or mock in offline mode)
-    cfg        : Config
-    from_date  : first session date (inclusive)
-    to_date    : last session date (inclusive)
-    out_dir    : output root (parent of backtesting/)
-    strategies : list of strategy names from KNOWN_STRATEGIES
-    run_label  : identifier for this run
-    offline    : skip live API calls; zero coverage is expected
-    cost_bps   : cost assumption for net metric (default 10)
+    client      : DhanClient (or mock in offline mode)
+    cfg         : Config
+    from_date   : first session date (inclusive)
+    to_date     : last session date (inclusive)
+    out_dir     : output root (parent of backtesting/)
+    strategies  : list of strategy names from KNOWN_STRATEGIES
+    run_label   : identifier for this run
+    offline     : skip live API calls; zero coverage is expected
+    cost_bps    : cost assumption for net metric (default 10)
+    out_dir_ref : optional single-element list; populated with the precise
+                  run directory Path on success so callers can use it
+                  instead of a filename glob (avoids "last CSV" selection).
 
     Returns 0 on success, 1 on fatal error.
     """
@@ -1044,6 +1102,8 @@ def run_multi_strategy_backtest(
     from .dhan_client import IST, DhanAuthError, DhanError
     from .frames import fetch_equity_frame
     from datetime import timedelta
+    import logging as _logging
+    _log = _logging.getLogger(__name__)
 
     run_id  = f"multi_{run_label}_{from_date.strftime('%Y%m%d')}_{to_date.strftime('%Y%m%d')}"
     run_dir = Path(out_dir) / "backtesting" / run_id
@@ -1063,20 +1123,27 @@ def run_multi_strategy_backtest(
     sessions = _session_calendar(from_date, to_date)
     print(f"[MultiStrategy] Sessions: {len(sessions)}", flush=True)
 
-    # Build universe
+    # Build universe — skip network calls in offline mode
     _nse_lots: dict[str, int] = {}
-    try:
-        _nse_lots = get_fo_universe_on_date(to_date, cache_dir=_NSE_CACHE)
-    except Exception as e:
-        print(f"[MultiStrategy] NSE lot-size download skipped: {e}", flush=True)
+    if offline:
+        # Use the client's own offline symbol list (from local cache); no HTTP.
+        if hasattr(client, "get_offline_symbols"):
+            offline_syms = client.get_offline_symbols()
+        else:
+            offline_syms = []
+        titan_uni = offline_syms
+    else:
+        try:
+            _nse_lots = get_fo_universe_on_date(to_date, cache_dir=_NSE_CACHE)
+        except Exception as e:
+            print(f"[MultiStrategy] NSE lot-size download skipped: {e}", flush=True)
 
-    today = pd.Timestamp.now(tz=IST).date()
-    uni = build_universe(to_date, cfg.roll_days)   # use to_date for membership (not today)
-    titan_uni = [u for u in uni if not u.is_index and u.eq_security_id]
-    if _nse_lots:
-        for u in titan_uni:
-            if u.symbol in _nse_lots:
-                object.__setattr__(u, "lot_size", _nse_lots[u.symbol])
+        uni = build_universe(to_date, cfg.roll_days)   # use to_date for membership (not today)
+        titan_uni = [u for u in uni if not u.is_index and u.eq_security_id]
+        if _nse_lots:
+            for u in titan_uni:
+                if u.symbol in _nse_lots:
+                    object.__setattr__(u, "lot_size", _nse_lots[u.symbol])
     print(f"[MultiStrategy] Universe: {len(titan_uni)} symbols (membership as of {to_date})", flush=True)
 
     runner = MultiStrategyRunner(strategies=strategies, cost_bps=cost_bps, run_id=run_id)
@@ -1121,6 +1188,15 @@ def run_multi_strategy_backtest(
             df = df[~df.index.duplicated(keep="first")].sort_index()
             df = df.drop(columns=["oi"], errors="ignore")
             if len(df) < 600:
+                n_missing += 1
+                continue
+
+            # Coverage check: at least 10% of requested sessions must have bar data.
+            # This rejects an 8-session cache presented as an annual backtest.
+            df_dates = set(df.index.date)
+            sessions_with_data = sum(1 for s in sessions if s in df_dates)
+            min_sessions_required = max(1, len(sessions) // 10)
+            if sessions_with_data < min_sessions_required:
                 n_missing += 1
                 continue
 
@@ -1169,8 +1245,7 @@ def run_multi_strategy_backtest(
             return 1
         except Exception as e:
             n_failed += 1
-            import logging
-            logging.getLogger(__name__).warning("MultiStrategy: %s failed: %s", stock.symbol, e)
+            _log.warning("MultiStrategy: %s failed: %s", stock.symbol, e, exc_info=True)
 
     if n_ok == 0:
         print("[MultiStrategy] Zero symbols with usable data.", flush=True)
@@ -1178,39 +1253,91 @@ def run_multi_strategy_backtest(
 
     result = runner.finalize()
 
-    # Wire the AccountBook into the comparison run.
-    # Sort all paths chronologically, then process session-by-session.
+    # ── Per-rule ledgers ─────────────────────────────────────────────────────
+    # Each strategy rule runs against its own independent ₹50,000 AccountBook.
+    # Rules never share capital — adding alternative trades into one curve
+    # would make the account results uninterpretable.
     from .account_simulator import AccountBook
-    account = AccountBook()
-    paths_by_day: dict[str, list[dict]] = {}
-    for p in result["paths"]:
-        paths_by_day.setdefault(p["date"], []).append(p)
+    from collections import defaultdict as _dd
 
-    for day_str in sorted(paths_by_day):
-        day_date = date.fromisoformat(day_str)
-        account.daily_open(day_date)
-        # Process all paths for this session sorted by entry time
-        for p in sorted(paths_by_day[day_str], key=lambda x: x.get("entry", "")):
-            ep = p.get("entry_price_rs")
-            if ep and float(ep) > 0:
+    rule_accounts: dict[str, AccountBook] = {r: AccountBook() for r in strategies}
+
+    # Group paths by (date, rule) for O(1) lookup during session processing.
+    paths_by_day_rule: dict[tuple, list[dict]] = _dd(list)
+    for p in result["paths"]:
+        paths_by_day_rule[(p["date"], p["rule"])].append(p)
+
+    # Process ALL calendar sessions (not just days with paths) so no-trade
+    # sessions appear in the equity curve with flat equity.
+    for s in sessions:
+        day_str = str(s)
+        for rule, account in rule_accounts.items():
+            account.daily_open(s)
+            day_paths = sorted(
+                paths_by_day_rule.get((day_str, rule), []),
+                key=lambda x: x.get("entry", ""),
+            )
+            for p in day_paths:
+                ep = p.get("entry_price_rs")
+                if not ep or float(ep) <= 0:
+                    _log.warning(
+                        "Per-rule ledger (%s): path %s/%s has no valid "
+                        "entry_price_rs — skipped",
+                        rule, p.get("date"), p.get("isin"),
+                    )
+                    continue
                 try:
                     account.try_enter({
-                        "rule":         p["rule"],
-                        "date":         p["date"],
-                        "isin":         p["isin"],
-                        "symbol":       p["symbol"],
-                        "side":         p["side"],
-                        "entry_price":  float(ep),
-                        "unit_r":       float(p.get("unit_r") or 1.0),
-                        "gross_bp":     float(p.get("gross_bp") or 0.0),
-                        "entry":        p.get("entry"),
-                        "exit":         p.get("exit"),
-                        "reason":       p.get("reason", "flat"),
-                        "ambiguous":    int(p.get("ambiguous") or 0),
+                        "rule":        p["rule"],
+                        "date":        p["date"],
+                        "isin":        p["isin"],
+                        "symbol":      p["symbol"],
+                        "side":        p["side"],
+                        "entry_price": float(ep),
+                        "unit_r":      float(p.get("unit_r") or 1.0),
+                        "gross_bp":    float(p.get("gross_bp") or 0.0),
+                        "entry":       p.get("entry"),
+                        "exit":        p.get("exit"),
+                        "reason":      p.get("reason", "flat"),
+                        "ambiguous":   int(p.get("ambiguous") or 0),
                     })
-                except (ValueError, Exception):
-                    pass  # skip paths with invalid prices
-        account.daily_close(day_date)
+                except ValueError as exc:
+                    # Never swallow silently — log the reason and continue.
+                    _log.warning(
+                        "Per-rule ledger (%s): try_enter %s/%s rejected: %s",
+                        rule, p.get("date"), p.get("isin"), exc,
+                    )
+            account.daily_close(s)
+
+    # Write per-rule equity curves to separate files
+    per_rule_summary: list[dict] = []
+    for rule, account in rule_accounts.items():
+        eq = account.equity_curve
+        if eq:
+            fname = f"account_{rule}_equity.jsonl"
+            (run_dir / fname).write_text(
+                "\n".join(json.dumps(r, default=str) for r in eq) + "\n"
+            )
+        s = account.summary()
+        per_rule_summary.append({
+            "rule":           rule,
+            "trades":         s.get("trades", 0),
+            "final_equity_rs": s.get("final_equity_rs", 50000.0),
+            "total_net_rs":   s.get("total_net_rs", 0.0),
+            "note":           s.get("note", "RESEARCH_ONLY"),
+        })
+
+    print("\n[MultiStrategy] Per-rule account summary (₹50,000 each, independent):")
+    for row in per_rule_summary:
+        if row["trades"] > 0:
+            print(
+                f"  {row['rule']:20s}  trades={row['trades']}  "
+                f"net=₹{row['total_net_rs']:+.2f}  "
+                f"final=₹{row['final_equity_rs']:.2f}  "
+                f"({row['note']})"
+            )
+        else:
+            print(f"  {row['rule']:20s}  trades=0  (no fills — {row['note']})")
 
     # Write outputs
     paths_df = pd.DataFrame(result["paths"])
@@ -1221,20 +1348,6 @@ def run_multi_strategy_backtest(
     if not comp_df.empty:
         comp_df.to_csv(run_dir / "comparison.csv", index=False, float_format="%.8f")
         print("\n" + comp_df.round(2).to_string(index=False), flush=True)
-
-    # Write account equity curve
-    eq_curve = account.equity_curve
-    if eq_curve:
-        (run_dir / "account_equity.jsonl").write_text(
-            "\n".join(json.dumps(r, default=str) for r in eq_curve) + "\n"
-        )
-        acct_summary = account.summary()
-        print(
-            f"\n[MultiStrategy] Account sim: trades={acct_summary.get('trades', 0)} "
-            f"final_equity=₹{acct_summary.get('final_equity_rs', 50000):.2f} "
-            f"({acct_summary.get('note', 'RESEARCH_ONLY')})",
-            flush=True,
-        )
 
     manifest = {
         "run_id":      run_id,
@@ -1248,6 +1361,7 @@ def run_multi_strategy_backtest(
         "symbols_missing": n_missing,
         "symbols_failed":  n_failed,
         "total_paths":     len(result["paths"]),
+        "per_rule_accounts": per_rule_summary,
         "execution_scope": "RESEARCH_ONLY",
         "live_trading_enabled": False,
         "timestamp": pd.Timestamp.now(tz=IST).isoformat(),
@@ -1259,4 +1373,10 @@ def run_multi_strategy_backtest(
         f"paths={len(result['paths'])}\nResults: {run_dir}",
         flush=True,
     )
+
+    # Populate the caller's directory reference so walk-forward can use the
+    # precise run directory rather than a filename-sorted glob.
+    if out_dir_ref is not None:
+        out_dir_ref.append(run_dir)
+
     return 0
